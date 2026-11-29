@@ -1,0 +1,25 @@
+### IDE и редакторы ###
+.idea/
+*.iws
+*.iml
+*.ipr
+.vscode/
+
+### Rust / Cargo ###
+/target/
+**/*.rs.bk
+
+### Сборки и временные файлы ###
+/dist/
+/builds/
+/runs/
+*.tmp
+*.swp
+*.log
+*.exe
+*.dll
+*.a
+*.o
+*.pdb
+.DS_Store
+Thumbs.db

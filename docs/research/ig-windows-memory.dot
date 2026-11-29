@@ -1,0 +1,14 @@
+digraph WindowsMemory {
+    graph [rankdir=TB, bgcolor="white", pad=0.25, nodesep=0.5, ranksep=0.32];
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=14,
+          color="#46627b", fillcolor="#eef5fa", margin="0.22,0.14"];
+    edge [fontname="Helvetica", fontsize=12, color="#46627b", fontcolor="#253f54"];
+
+    game [label="Процесс игрового клиента · C++\nСобытие изменения эффектов → коллекция эффектов\n→ описание изменений → строка для отправки"];
+    pipe [label="Windows · экземпляр именованного канала\nУчитывает буферы и завершает операции ввода-вывода",
+          fillcolor="#fcf4df", color="#96732c"];
+    panel [label="Процесс панели · C#\nБуфер чтения → накопитель сообщения → строка JSON\n→ обработчик сущности → модель интерфейса",
+           fillcolor="#eaf5ee", color="#52735c"];
+    game -> pipe [label="Запись сообщения по дескриптору компонента"];
+    pipe -> panel [label="Чтение сообщения по дескриптору панели"];
+}

@@ -1,0 +1,19 @@
+digraph LocalChannel {
+    graph [bgcolor="white", pad=0.22, nodesep=0.45, ranksep=0.35, fontname="Arial"]
+    node [shape=box, style="rounded,filled", color="#8298aa", fillcolor="#f3f7fa",
+          fontname="Arial", fontsize=13, fontcolor="#182c38", margin="0.16,0.11"]
+    edge [color="#476b85", arrowsize=0.72]
+    panel [label="Панель C#\nКлиент именованного канала"]
+    adapter [label="Компонент C++\nСервер именованного канала", fillcolor="#eaf4ed"]
+    { rank=same; panel; adapter }
+    setup [label="Служебное соединение\nПанель получает имя рабочего канала", fillcolor="#fcf3db"]
+    work [label="Рабочее соединение\nОдин двусторонний канал с границами сообщений", fillcolor="#fcf3db"]
+    state [label="C++ → C#\nИзменения модели → очередь интерфейса"]
+    command [label="C# → C++\nНамерение → диспетчер локальных операций"]
+    panel -> setup
+    adapter -> setup
+    setup -> work
+    work -> state
+    work -> command
+    { rank=same; state; command }
+}

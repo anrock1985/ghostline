@@ -1,0 +1,835 @@
+//! Zero-dependency binary codec for the `ghostline` v1 IPC contract (`magic = 0x2501`).
+
+use std::fmt;
+
+pub const MAGIC: u16 = 0x2501;
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const ABI_VERSION: u16 = 1;
+
+pub const HEADER_LEN: usize = 16;
+pub const MAX_FRAME_LEN: usize = 65_536;
+pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - HEADER_LEN;
+
+pub const FLAG_ACK_REQUIRED: u16 = 0x0001;
+pub const FLAG_TRUNCATED: u16 = 0x0002;
+
+pub const CAP_WINDOW_EVENTS: u32 = 0x0001;
+pub const CAP_VISIBLE_MARKER: u32 = 0x0002;
+pub const CAP_PACKET_IN: u32 = 0x0004;
+pub const CAP_PACKET_OUT: u32 = 0x0008;
+pub const CAP_SEND_PACKET: u32 = 0x0010;
+
+pub const PKT_DECRYPTED: u8 = 0x01;
+pub const PKT_SYNTHETIC: u8 = 0x02;
+
+pub fn pipe_name_for_pid(pid: u32) -> String {
+    format!(r"\\.\pipe\ghostline-{pid}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum FrameKind {
+    Hello = 0x0001,
+    HelloAck = 0x0002,
+    Ping = 0x0003,
+    Pong = 0x0004,
+    Error = 0x000F,
+
+    SetMarker = 0x0010,
+    SetMarkerAck = 0x0011,
+    Snapshot = 0x0012,
+    SnapshotAck = 0x0013,
+
+    WindowEvent = 0x0020,
+    SessionState = 0x0021,
+
+    PacketIn = 0x0030,
+    PacketOut = 0x0031,
+    SendPacket = 0x0032,
+    SendPacketAck = 0x0033,
+}
+
+impl FrameKind {
+    pub fn from_u16(raw: u16) -> Result<Self, ProtoError> {
+        match raw {
+            0x0001 => Ok(Self::Hello),
+            0x0002 => Ok(Self::HelloAck),
+            0x0003 => Ok(Self::Ping),
+            0x0004 => Ok(Self::Pong),
+            0x000F => Ok(Self::Error),
+            0x0010 => Ok(Self::SetMarker),
+            0x0011 => Ok(Self::SetMarkerAck),
+            0x0012 => Ok(Self::Snapshot),
+            0x0013 => Ok(Self::SnapshotAck),
+            0x0020 => Ok(Self::WindowEvent),
+            0x0021 => Ok(Self::SessionState),
+            0x0030 => Ok(Self::PacketIn),
+            0x0031 => Ok(Self::PacketOut),
+            0x0032 => Ok(Self::SendPacket),
+            0x0033 => Ok(Self::SendPacketAck),
+            other => Err(ProtoError::UnsupportedKind(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ErrorCode {
+    InvalidMagicOrVersion = 1,
+    FrameTooLarge = 2,
+    ShortFrame = 3,
+    UnsupportedKind = 4,
+    InvalidPayload = 5,
+    CapabilityNotSupported = 10,
+    SessionNotReady = 11,
+    SendQueueFull = 12,
+    AccessDenied = 20,
+    ArchMismatch = 21,
+    ConflictingModule = 22,
+    WindowNotFound = 23,
+    Timeout = 24,
+}
+
+impl ErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidMagicOrVersion => "ERR-GL-001",
+            Self::FrameTooLarge => "ERR-GL-002",
+            Self::ShortFrame => "ERR-GL-003",
+            Self::UnsupportedKind => "ERR-GL-004",
+            Self::InvalidPayload => "ERR-GL-005",
+            Self::CapabilityNotSupported => "ERR-GL-010",
+            Self::SessionNotReady => "ERR-GL-011",
+            Self::SendQueueFull => "ERR-GL-012",
+            Self::AccessDenied => "ERR-GL-020",
+            Self::ArchMismatch => "ERR-GL-021",
+            Self::ConflictingModule => "ERR-GL-022",
+            Self::WindowNotFound => "ERR-GL-023",
+            Self::Timeout => "ERR-GL-024",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtoError {
+    InvalidMagic(u16),
+    UnsupportedVersion(u16),
+    FrameTooLarge(usize),
+    ShortFrame { expected: usize, actual: usize },
+    UnsupportedKind(u16),
+    InvalidPayload(&'static str),
+}
+
+impl ProtoError {
+    pub const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidMagic(_) | Self::UnsupportedVersion(_) => ErrorCode::InvalidMagicOrVersion,
+            Self::FrameTooLarge(_) => ErrorCode::FrameTooLarge,
+            Self::ShortFrame { .. } => ErrorCode::ShortFrame,
+            Self::UnsupportedKind(_) => ErrorCode::UnsupportedKind,
+            Self::InvalidPayload(_) => ErrorCode::InvalidPayload,
+        }
+    }
+}
+
+impl fmt::Display for ProtoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic(m) => write!(f, "{} invalid magic: 0x{m:04x}", self.error_code().as_str()),
+            Self::UnsupportedVersion(v) => write!(f, "{} unsupported version: {v}", self.error_code().as_str()),
+            Self::FrameTooLarge(n) => write!(f, "{} frame too large: {n} bytes", self.error_code().as_str()),
+            Self::ShortFrame { expected, actual } => {
+                write!(f, "{} short frame: expected {expected}, got {actual}", self.error_code().as_str())
+            }
+            Self::UnsupportedKind(k) => write!(f, "{} unsupported kind: 0x{k:04x}", self.error_code().as_str()),
+            Self::InvalidPayload(msg) => write!(f, "{} invalid payload: {msg}", self.error_code().as_str()),
+        }
+    }
+}
+
+impl std::error::Error for ProtoError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub magic: u16,
+    pub version: u16,
+    pub kind: FrameKind,
+    pub flags: u16,
+    pub seq: u32,
+    pub payload_len: u32,
+}
+
+impl FrameHeader {
+    pub fn new(kind: FrameKind, flags: u16, seq: u32, payload_len: usize) -> Result<Self, ProtoError> {
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(ProtoError::FrameTooLarge(HEADER_LEN + payload_len));
+        }
+        Ok(Self {
+            magic: MAGIC,
+            version: PROTOCOL_VERSION,
+            kind,
+            flags,
+            seq,
+            payload_len: payload_len as u32,
+        })
+    }
+
+    pub fn to_bytes(self) -> [u8; HEADER_LEN] {
+        let mut buf = [0_u8; HEADER_LEN];
+        buf[0..2].copy_from_slice(&self.magic.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.version.to_le_bytes());
+        buf[4..6].copy_from_slice(&(self.kind as u16).to_le_bytes());
+        buf[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(ProtoError::ShortFrame {
+                expected: HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let magic = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if magic != MAGIC {
+            return Err(ProtoError::InvalidMagic(magic));
+        }
+        let version = u16::from_le_bytes([bytes[2], bytes[3]]);
+        if version != PROTOCOL_VERSION {
+            return Err(ProtoError::UnsupportedVersion(version));
+        }
+        let kind = FrameKind::from_u16(u16::from_le_bytes([bytes[4], bytes[5]]))?;
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let seq = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let payload_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if (payload_len as usize) > MAX_PAYLOAD_LEN {
+            return Err(ProtoError::FrameTooLarge(HEADER_LEN + payload_len as usize));
+        }
+        Ok(Self {
+            magic,
+            version,
+            kind,
+            flags,
+            seq,
+            payload_len,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StreamKind {
+    Unknown = 0,
+    Login = 1,
+    Game = 2,
+}
+
+impl StreamKind {
+    pub fn from_u8(raw: u8) -> Result<Self, ProtoError> {
+        match raw {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Login),
+            2 => Ok(Self::Game),
+            _ => Err(ProtoError::InvalidPayload("unknown stream kind")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SessionPhase {
+    Disconnected = 0,
+    Login = 1,
+    CharSelect = 2,
+    InGame = 3,
+    Closing = 4,
+}
+
+impl SessionPhase {
+    pub fn from_u8(raw: u8) -> Result<Self, ProtoError> {
+        match raw {
+            0 => Ok(Self::Disconnected),
+            1 => Ok(Self::Login),
+            2 => Ok(Self::CharSelect),
+            3 => Ok(Self::InGame),
+            4 => Ok(Self::Closing),
+            _ => Err(ProtoError::InvalidPayload("unknown session phase")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Hello {
+        client_protocol: u16,
+        client_abi: u16,
+        client_flags: u32,
+        client_pid: u32,
+    },
+    HelloAck {
+        protocol: u16,
+        abi: u16,
+        capabilities: u32,
+        host_pid: u32,
+        generation: u32,
+        session_id: u32,
+        hwnd: u64,
+    },
+    Ping {
+        client_tick_ms: u64,
+    },
+    Pong {
+        client_tick_ms: u64,
+        bridge_tick_ms: u64,
+    },
+    Error {
+        error_code: u32,
+        related_seq: u32,
+        message: String,
+    },
+    SetMarker {
+        marker: u32,
+    },
+    SetMarkerAck {
+        marker: u32,
+        applied: u32,
+    },
+    Snapshot,
+    SnapshotAck {
+        marker: u32,
+        minimized: u32,
+        focused: u32,
+        generation: u32,
+        session_id: u32,
+    },
+    WindowEvent {
+        tick_ms: u64,
+        minimized: bool,
+        focused: bool,
+    },
+    SessionState {
+        tick_ms: u64,
+        state: SessionPhase,
+        reason_code: u32,
+    },
+    PacketIn {
+        tick_ms: u64,
+        stream: StreamKind,
+        pkt_flags: u8,
+        raw: Vec<u8>,
+    },
+    PacketOut {
+        tick_ms: u64,
+        stream: StreamKind,
+        pkt_flags: u8,
+        raw: Vec<u8>,
+    },
+    SendPacket {
+        stream: StreamKind,
+        pkt_flags: u8,
+        raw: Vec<u8>,
+    },
+    SendPacketAck {
+        status: u32,
+        bridge_tick_ms: u64,
+    },
+}
+
+impl Message {
+    pub const fn kind(&self) -> FrameKind {
+        match self {
+            Self::Hello { .. } => FrameKind::Hello,
+            Self::HelloAck { .. } => FrameKind::HelloAck,
+            Self::Ping { .. } => FrameKind::Ping,
+            Self::Pong { .. } => FrameKind::Pong,
+            Self::Error { .. } => FrameKind::Error,
+            Self::SetMarker { .. } => FrameKind::SetMarker,
+            Self::SetMarkerAck { .. } => FrameKind::SetMarkerAck,
+            Self::Snapshot => FrameKind::Snapshot,
+            Self::SnapshotAck { .. } => FrameKind::SnapshotAck,
+            Self::WindowEvent { .. } => FrameKind::WindowEvent,
+            Self::SessionState { .. } => FrameKind::SessionState,
+            Self::PacketIn { .. } => FrameKind::PacketIn,
+            Self::PacketOut { .. } => FrameKind::PacketOut,
+            Self::SendPacket { .. } => FrameKind::SendPacket,
+            Self::SendPacketAck { .. } => FrameKind::SendPacketAck,
+        }
+    }
+
+    pub fn encode_frame(&self, flags: u16, seq: u32) -> Result<Vec<u8>, ProtoError> {
+        let mut payload = Vec::new();
+        match self {
+            Self::Hello {
+                client_protocol,
+                client_abi,
+                client_flags,
+                client_pid,
+            } => {
+                payload.extend_from_slice(&client_protocol.to_le_bytes());
+                payload.extend_from_slice(&client_abi.to_le_bytes());
+                payload.extend_from_slice(&client_flags.to_le_bytes());
+                payload.extend_from_slice(&client_pid.to_le_bytes());
+            }
+            Self::HelloAck {
+                protocol,
+                abi,
+                capabilities,
+                host_pid,
+                generation,
+                session_id,
+                hwnd,
+            } => {
+                payload.extend_from_slice(&protocol.to_le_bytes());
+                payload.extend_from_slice(&abi.to_le_bytes());
+                payload.extend_from_slice(&capabilities.to_le_bytes());
+                payload.extend_from_slice(&host_pid.to_le_bytes());
+                payload.extend_from_slice(&generation.to_le_bytes());
+                payload.extend_from_slice(&session_id.to_le_bytes());
+                payload.extend_from_slice(&hwnd.to_le_bytes());
+            }
+            Self::Ping { client_tick_ms } => {
+                payload.extend_from_slice(&client_tick_ms.to_le_bytes());
+            }
+            Self::Pong {
+                client_tick_ms,
+                bridge_tick_ms,
+            } => {
+                payload.extend_from_slice(&client_tick_ms.to_le_bytes());
+                payload.extend_from_slice(&bridge_tick_ms.to_le_bytes());
+            }
+            Self::Error {
+                error_code,
+                related_seq,
+                message,
+            } => {
+                let bytes = message.as_bytes();
+                let msg_len = u16::try_from(bytes.len())
+                    .map_err(|_| ProtoError::FrameTooLarge(HEADER_LEN + 10 + bytes.len()))?;
+                payload.extend_from_slice(&error_code.to_le_bytes());
+                payload.extend_from_slice(&related_seq.to_le_bytes());
+                payload.extend_from_slice(&msg_len.to_le_bytes());
+                payload.extend_from_slice(bytes);
+            }
+            Self::SetMarker { marker } => {
+                payload.extend_from_slice(&marker.to_le_bytes());
+            }
+            Self::SetMarkerAck { marker, applied } => {
+                payload.extend_from_slice(&marker.to_le_bytes());
+                payload.extend_from_slice(&applied.to_le_bytes());
+            }
+            Self::Snapshot => {}
+            Self::SnapshotAck {
+                marker,
+                minimized,
+                focused,
+                generation,
+                session_id,
+            } => {
+                payload.extend_from_slice(&marker.to_le_bytes());
+                payload.extend_from_slice(&minimized.to_le_bytes());
+                payload.extend_from_slice(&focused.to_le_bytes());
+                payload.extend_from_slice(&generation.to_le_bytes());
+                payload.extend_from_slice(&session_id.to_le_bytes());
+            }
+            Self::WindowEvent {
+                tick_ms,
+                minimized,
+                focused,
+            } => {
+                payload.extend_from_slice(&tick_ms.to_le_bytes());
+                payload.push(u8::from(*minimized));
+                payload.push(u8::from(*focused));
+                payload.extend_from_slice(&0_u16.to_le_bytes());
+            }
+            Self::SessionState {
+                tick_ms,
+                state,
+                reason_code,
+            } => {
+                payload.extend_from_slice(&tick_ms.to_le_bytes());
+                payload.push(*state as u8);
+                payload.extend_from_slice(&[0_u8; 3]);
+                payload.extend_from_slice(&reason_code.to_le_bytes());
+            }
+            Self::PacketIn {
+                tick_ms,
+                stream,
+                pkt_flags,
+                raw,
+            }
+            | Self::PacketOut {
+                tick_ms,
+                stream,
+                pkt_flags,
+                raw,
+            } => {
+                let raw_len = u32::try_from(raw.len())
+                    .map_err(|_| ProtoError::FrameTooLarge(MAX_FRAME_LEN + 1))?;
+                payload.extend_from_slice(&tick_ms.to_le_bytes());
+                payload.push(*stream as u8);
+                payload.push(*pkt_flags);
+                payload.extend_from_slice(&0_u16.to_le_bytes());
+                payload.extend_from_slice(&raw_len.to_le_bytes());
+                payload.extend_from_slice(raw);
+            }
+            Self::SendPacket {
+                stream,
+                pkt_flags,
+                raw,
+            } => {
+                let raw_len = u32::try_from(raw.len())
+                    .map_err(|_| ProtoError::FrameTooLarge(MAX_FRAME_LEN + 1))?;
+                payload.push(*stream as u8);
+                payload.push(*pkt_flags);
+                payload.extend_from_slice(&0_u16.to_le_bytes());
+                payload.extend_from_slice(&raw_len.to_le_bytes());
+                payload.extend_from_slice(raw);
+            }
+            Self::SendPacketAck {
+                status,
+                bridge_tick_ms,
+            } => {
+                payload.extend_from_slice(&status.to_le_bytes());
+                payload.extend_from_slice(&bridge_tick_ms.to_le_bytes());
+            }
+        }
+
+        let header = FrameHeader::new(self.kind(), flags, seq, payload.len())?;
+        let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+        frame.extend_from_slice(&header.to_bytes());
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), ProtoError> {
+        if bytes.len() > MAX_FRAME_LEN {
+            return Err(ProtoError::FrameTooLarge(bytes.len()));
+        }
+        let header = FrameHeader::from_bytes(bytes)?;
+        let expected_len = HEADER_LEN + header.payload_len as usize;
+        if bytes.len() != expected_len {
+            return Err(ProtoError::ShortFrame {
+                expected: expected_len,
+                actual: bytes.len(),
+            });
+        }
+        let p = &bytes[HEADER_LEN..expected_len];
+        let msg = match header.kind {
+            FrameKind::Hello => {
+                require_exact(p, 12)?;
+                Self::Hello {
+                    client_protocol: read_u16(p, 0),
+                    client_abi: read_u16(p, 2),
+                    client_flags: read_u32(p, 4),
+                    client_pid: read_u32(p, 8),
+                }
+            }
+            FrameKind::HelloAck => {
+                require_exact(p, 28)?;
+                Self::HelloAck {
+                    protocol: read_u16(p, 0),
+                    abi: read_u16(p, 2),
+                    capabilities: read_u32(p, 4),
+                    host_pid: read_u32(p, 8),
+                    generation: read_u32(p, 12),
+                    session_id: read_u32(p, 16),
+                    hwnd: read_u64(p, 20),
+                }
+            }
+            FrameKind::Ping => {
+                require_exact(p, 8)?;
+                Self::Ping {
+                    client_tick_ms: read_u64(p, 0),
+                }
+            }
+            FrameKind::Pong => {
+                require_exact(p, 16)?;
+                Self::Pong {
+                    client_tick_ms: read_u64(p, 0),
+                    bridge_tick_ms: read_u64(p, 8),
+                }
+            }
+            FrameKind::Error => {
+                if p.len() < 10 {
+                    return Err(ProtoError::InvalidPayload("error payload too short"));
+                }
+                let error_code = read_u32(p, 0);
+                let related_seq = read_u32(p, 4);
+                let msg_len = read_u16(p, 8) as usize;
+                if p.len() != 10 + msg_len {
+                    return Err(ProtoError::InvalidPayload("error message length mismatch"));
+                }
+                let message = std::str::from_utf8(&p[10..])
+                    .map_err(|_| ProtoError::InvalidPayload("error message is not valid utf-8"))?
+                    .to_owned();
+                Self::Error {
+                    error_code,
+                    related_seq,
+                    message,
+                }
+            }
+            FrameKind::SetMarker => {
+                require_exact(p, 4)?;
+                Self::SetMarker {
+                    marker: read_u32(p, 0),
+                }
+            }
+            FrameKind::SetMarkerAck => {
+                require_exact(p, 8)?;
+                Self::SetMarkerAck {
+                    marker: read_u32(p, 0),
+                    applied: read_u32(p, 4),
+                }
+            }
+            FrameKind::Snapshot => {
+                require_exact(p, 0)?;
+                Self::Snapshot
+            }
+            FrameKind::SnapshotAck => {
+                require_exact(p, 20)?;
+                Self::SnapshotAck {
+                    marker: read_u32(p, 0),
+                    minimized: read_u32(p, 4),
+                    focused: read_u32(p, 8),
+                    generation: read_u32(p, 12),
+                    session_id: read_u32(p, 16),
+                }
+            }
+            FrameKind::WindowEvent => {
+                require_exact(p, 12)?;
+                if p[8] > 1 || p[9] > 1 {
+                    return Err(ProtoError::InvalidPayload("boolean flag > 1 in WindowEvent"));
+                }
+                Self::WindowEvent {
+                    tick_ms: read_u64(p, 0),
+                    minimized: p[8] == 1,
+                    focused: p[9] == 1,
+                }
+            }
+            FrameKind::SessionState => {
+                require_exact(p, 16)?;
+                Self::SessionState {
+                    tick_ms: read_u64(p, 0),
+                    state: SessionPhase::from_u8(p[8])?,
+                    reason_code: read_u32(p, 12),
+                }
+            }
+            FrameKind::PacketIn => {
+                let (tick_ms, stream, pkt_flags, raw) = decode_observed_packet(p)?;
+                Self::PacketIn {
+                    tick_ms,
+                    stream,
+                    pkt_flags,
+                    raw,
+                }
+            }
+            FrameKind::PacketOut => {
+                let (tick_ms, stream, pkt_flags, raw) = decode_observed_packet(p)?;
+                Self::PacketOut {
+                    tick_ms,
+                    stream,
+                    pkt_flags,
+                    raw,
+                }
+            }
+            FrameKind::SendPacket => {
+                if p.len() < 8 {
+                    return Err(ProtoError::InvalidPayload("SendPacket payload too short"));
+                }
+                let stream = StreamKind::from_u8(p[0])?;
+                let pkt_flags = p[1];
+                let raw_len = read_u32(p, 4) as usize;
+                if p.len() != 8 + raw_len {
+                    return Err(ProtoError::InvalidPayload("SendPacket raw_len mismatch"));
+                }
+                Self::SendPacket {
+                    stream,
+                    pkt_flags,
+                    raw: p[8..].to_vec(),
+                }
+            }
+            FrameKind::SendPacketAck => {
+                require_exact(p, 12)?;
+                Self::SendPacketAck {
+                    status: read_u32(p, 0),
+                    bridge_tick_ms: read_u64(p, 4),
+                }
+            }
+        };
+        Ok((header, msg))
+    }
+}
+
+fn require_exact(p: &[u8], expected: usize) -> Result<(), ProtoError> {
+    if p.len() != expected {
+        return Err(ProtoError::InvalidPayload("unexpected fixed payload length"));
+    }
+    Ok(())
+}
+
+fn decode_observed_packet(p: &[u8]) -> Result<(u64, StreamKind, u8, Vec<u8>), ProtoError> {
+    if p.len() < 16 {
+        return Err(ProtoError::InvalidPayload("observed packet payload too short"));
+    }
+    let tick_ms = read_u64(p, 0);
+    let stream = StreamKind::from_u8(p[8])?;
+    let pkt_flags = p[9];
+    let raw_len = read_u32(p, 12) as usize;
+    if p.len() != 16 + raw_len {
+        return Err(ProtoError::InvalidPayload("observed packet raw_len mismatch"));
+    }
+    Ok((tick_ms, stream, pkt_flags, p[16..].to_vec()))
+}
+
+fn read_u16(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([buf[offset], buf[offset + 1]])
+}
+
+fn read_u32(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+fn read_u64(buf: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+        buf[offset + 4],
+        buf[offset + 5],
+        buf[offset + 6],
+        buf[offset + 7],
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_all_messages() {
+        let cases = vec![
+            Message::Hello {
+                client_protocol: PROTOCOL_VERSION,
+                client_abi: ABI_VERSION,
+                client_flags: 0,
+                client_pid: 4242,
+            },
+            Message::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                abi: ABI_VERSION,
+                capabilities: CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN | CAP_SEND_PACKET,
+                host_pid: 26592,
+                generation: 2,
+                session_id: 0xDEAD_BEEF,
+                hwnd: 0x0012_04A0,
+            },
+            Message::Ping { client_tick_ms: 123_456 },
+            Message::Pong {
+                client_tick_ms: 123_456,
+                bridge_tick_ms: 123_460,
+            },
+            Message::Error {
+                error_code: ErrorCode::CapabilityNotSupported as u32,
+                related_seq: 7,
+                message: "CAP_SEND_PACKET is not enabled".to_owned(),
+            },
+            Message::SetMarker { marker: 485_220 },
+            Message::SetMarkerAck {
+                marker: 485_220,
+                applied: 1,
+            },
+            Message::Snapshot,
+            Message::SnapshotAck {
+                marker: 485_220,
+                minimized: 0,
+                focused: 1,
+                generation: 2,
+                session_id: 0xDEAD_BEEF,
+            },
+            Message::WindowEvent {
+                tick_ms: 987_654,
+                minimized: true,
+                focused: false,
+            },
+            Message::SessionState {
+                tick_ms: 987_655,
+                state: SessionPhase::InGame,
+                reason_code: 0,
+            },
+            Message::PacketIn {
+                tick_ms: 1_000_001,
+                stream: StreamKind::Game,
+                pkt_flags: PKT_DECRYPTED,
+                raw: vec![0x04, 0x10, 0x20, 0x30],
+            },
+            Message::PacketOut {
+                tick_ms: 1_000_002,
+                stream: StreamKind::Game,
+                pkt_flags: PKT_DECRYPTED | PKT_SYNTHETIC,
+                raw: vec![0x01, 0xAA, 0xBB],
+            },
+            Message::SendPacket {
+                stream: StreamKind::Game,
+                pkt_flags: PKT_DECRYPTED,
+                raw: vec![0x04, 0x77, 0x88, 0x99],
+            },
+            Message::SendPacketAck {
+                status: 0,
+                bridge_tick_ms: 1_000_005,
+            },
+        ];
+
+        for (idx, msg) in cases.into_iter().enumerate() {
+            let seq = (idx + 1) as u32;
+            let raw = msg.encode_frame(FLAG_ACK_REQUIRED, seq).expect("encode");
+            assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), MAGIC);
+            assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), PROTOCOL_VERSION);
+            let (header, decoded) = Message::decode_frame(&raw).expect("decode");
+            assert_eq!(header.magic, MAGIC);
+            assert_eq!(header.version, PROTOCOL_VERSION);
+            assert_eq!(header.flags, FLAG_ACK_REQUIRED);
+            assert_eq!(header.seq, seq);
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_magic_version_and_oversize() {
+        let mut frame = Message::Snapshot.encode_frame(0, 1).unwrap();
+        frame[0] = 0xFF;
+        assert_eq!(
+            Message::decode_frame(&frame).unwrap_err().error_code(),
+            ErrorCode::InvalidMagicOrVersion
+        );
+
+        let mut frame = Message::Snapshot.encode_frame(0, 1).unwrap();
+        frame[2] = 99;
+        assert_eq!(
+            Message::decode_frame(&frame).unwrap_err().error_code(),
+            ErrorCode::InvalidMagicOrVersion
+        );
+
+        let oversize = Message::SendPacket {
+            stream: StreamKind::Game,
+            pkt_flags: PKT_DECRYPTED,
+            raw: vec![0_u8; MAX_PAYLOAD_LEN],
+        };
+        assert_eq!(
+            oversize.encode_frame(0, 1).unwrap_err().error_code(),
+            ErrorCode::FrameTooLarge
+        );
+    }
+
+    #[test]
+    fn pipe_name_matches_contract() {
+        assert_eq!(pipe_name_for_pid(26592), r"\\.\pipe\ghostline-26592");
+    }
+}

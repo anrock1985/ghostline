@@ -1,0 +1,33 @@
+digraph RoundTrip {
+    graph [bgcolor="white", fontname="Arial", nodesep=1.15, ranksep=0.46, pad=0.22]
+    node [shape=box, style="rounded,filled", fontname="Arial", fontsize=13,
+          color="#8298aa", fillcolor="#f3f7fa", fontcolor="#182c38", margin="0.15,0.10"]
+    edge [color="#476b85", arrowsize=0.75, penwidth=1.4]
+
+    subgraph cluster_panel {
+        label="Процесс панели IG"
+        color="#b1c4d1"
+        style=rounded
+        request [label="Выбрать NPC 42"]
+        observed [label="Цель героя обновлена: 42"]
+        { rank=same; request; observed }
+    }
+    subgraph cluster_game {
+        label="Процесс игрового клиента"
+        color="#84a998"
+        style=rounded
+        accept [label="Адаптер принимает\nлокальную команду", fillcolor="#eaf4ed"]
+        publish [label="Адаптер публикует\nнаблюдение", fillcolor="#eaf4ed"]
+        action [label="Игровое действие\nв текущей сессии"]
+        reply [label="Клиент обрабатывает ответ,\nменяется цель героя"]
+        { rank=same; accept; publish }
+        { rank=same; action; reply }
+    }
+    server [label="GameServer проверяет действие", fillcolor="#fcf3db"]
+    request -> accept
+    accept -> action
+    action -> server
+    reply -> server [dir=back]
+    publish -> reply [dir=back]
+    observed -> publish [dir=back]
+}

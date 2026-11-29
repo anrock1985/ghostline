@@ -1,0 +1,238 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+typedef struct {
+    DWORD pid;
+    HWND hwnd;
+    long long best_area;
+} EnumData;
+
+static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
+{
+    EnumData *data = (EnumData *)lParam;
+    DWORD pid;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != data->pid || !IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    wchar_t title[512];
+    if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) == 0) {
+        return TRUE;
+    }
+    RECT rect;
+    if (!GetWindowRect(hwnd, &rect)) {
+        return TRUE;
+    }
+    const long long area = (long long)(rect.right - rect.left) * (rect.bottom - rect.top);
+    if (area > data->best_area) {
+        data->best_area = area;
+        data->hwnd = hwnd;
+    }
+    return TRUE;
+}
+
+static void print_utf8(const wchar_t *text)
+{
+    char buffer[1024];
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, buffer, sizeof(buffer), NULL, NULL);
+    if (size > 0) {
+        printf("%s", buffer);
+    }
+}
+
+static BOOL is_64bit_os(void)
+{
+    SYSTEM_INFO info;
+    GetNativeSystemInfo(&info);
+    return info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64
+        || info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64;
+}
+
+static const char *process_architecture(HANDLE process)
+{
+    BOOL wow64 = FALSE;
+    if (!IsWow64Process(process, &wow64)) {
+        return "unknown";
+    }
+    if (wow64) {
+        return "x86";
+    }
+    return is_64bit_os() ? "x64" : "x86";
+}
+
+static BOOL find_remote_adapter(
+    DWORD pid,
+    const wchar_t *target_name,
+    DWORD *same_base,
+    wchar_t *conflict_name,
+    size_t conflict_cap)
+{
+    *same_base = 0;
+    conflict_name[0] = L'\0';
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+    MODULEENTRY32W entry;
+    entry.dwSize = sizeof(entry);
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szModule, target_name) == 0) {
+                *same_base = (DWORD)(uintptr_t)entry.modBaseAddr;
+            } else if (_wcsnicmp(entry.szModule, L"ghostline_adapter", 17) == 0) {
+                wcsncpy(conflict_name, entry.szModule, conflict_cap - 1);
+                conflict_name[conflict_cap - 1] = L'\0';
+            }
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return TRUE;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    if (argc != 3) {
+        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH>\n");
+        return 2;
+    }
+    wchar_t *end = NULL;
+    const DWORD pid = wcstoul(argv[1], &end, 10);
+    if (pid == 0 || end == argv[1] || *end != L'\0') {
+        printf("Invalid PID\n");
+        return 2;
+    }
+    wchar_t abs_path[MAX_PATH];
+    if (GetFullPathNameW(argv[2], MAX_PATH, abs_path, NULL) == 0) {
+        printf("GetFullPathNameW failed: %lu\n", GetLastError());
+        return 1;
+    }
+
+    const DWORD access = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
+        | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
+    HANDLE process = OpenProcess(access, FALSE, pid);
+    if (process == NULL) {
+        const DWORD err = GetLastError();
+        printf("OpenProcess failed: %lu (run as administrator)\n", err);
+        return err == ERROR_ACCESS_DENIED ? 5 : 1;
+    }
+    const char *arch = process_architecture(process);
+    printf("target_pid=%lu architecture=%s dll=", pid, arch);
+    print_utf8(abs_path);
+    printf("\n");
+    if (strcmp(arch, "x86") != 0) {
+        printf("Target process is not 32-bit; x86 attach refused\n");
+        CloseHandle(process);
+        return 3;
+    }
+
+    const wchar_t *dll_name = wcsrchr(abs_path, L'\\');
+    dll_name = dll_name == NULL ? abs_path : dll_name + 1;
+
+    DWORD remote_base = 0;
+    wchar_t conflict_name[MAX_MODULE_NAME32 + 1];
+    if (find_remote_adapter(pid, dll_name, &remote_base, conflict_name, ARRAYSIZE(conflict_name))) {
+        if (conflict_name[0] != L'\0') {
+            printf("ERR-GL-022 conflicting adapter already loaded: ");
+            print_utf8(conflict_name);
+            printf("\n");
+            CloseHandle(process);
+            return 4;
+        }
+    }
+
+    if (remote_base != 0) {
+        printf("adapter_already_loaded=1 base=0x%08lx\n", remote_base);
+    } else {
+        const size_t path_bytes = (wcslen(abs_path) + 1) * sizeof(wchar_t);
+        void *remote_path = VirtualAllocEx(process, NULL, path_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (remote_path == NULL) {
+            printf("VirtualAllocEx failed: %lu\n", GetLastError());
+            CloseHandle(process);
+            return 1;
+        }
+        if (!WriteProcessMemory(process, remote_path, abs_path, path_bytes, NULL)) {
+            printf("WriteProcessMemory failed: %lu\n", GetLastError());
+            VirtualFreeEx(process, remote_path, 0, MEM_RELEASE);
+            CloseHandle(process);
+            return 1;
+        }
+
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        LPTHREAD_START_ROUTINE load_library =
+            (LPTHREAD_START_ROUTINE)(void *)GetProcAddress(kernel32, "LoadLibraryW");
+        HANDLE thread = CreateRemoteThread(process, NULL, 0, load_library, remote_path, 0, NULL);
+        if (thread == NULL) {
+            printf("CreateRemoteThread (LoadLibraryW) failed: %lu\n", GetLastError());
+            VirtualFreeEx(process, remote_path, 0, MEM_RELEASE);
+            CloseHandle(process);
+            return 1;
+        }
+        const DWORD wait_rc = WaitForSingleObject(thread, 15000);
+        DWORD remote_module = 0;
+        GetExitCodeThread(thread, &remote_module);
+        CloseHandle(thread);
+        VirtualFreeEx(process, remote_path, 0, MEM_RELEASE);
+        if (wait_rc != WAIT_OBJECT_0 || remote_module == 0) {
+            printf("Remote LoadLibraryW failed wait=%lu module=0x%08lx\n", wait_rc, remote_module);
+            CloseHandle(process);
+            return 1;
+        }
+        remote_base = remote_module;
+    }
+
+    EnumData window = {pid, NULL, 0};
+    for (int attempt = 0; attempt < 50 && window.hwnd == NULL; ++attempt) {
+        EnumWindows(EnumWindowsProc, (LPARAM)&window);
+        if (window.hwnd == NULL) {
+            Sleep(100);
+        }
+    }
+    if (window.hwnd == NULL) {
+        printf("ERR-GL-023 Window not found\n");
+        CloseHandle(process);
+        return 1;
+    }
+
+    HMODULE local_module = LoadLibraryExW(abs_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (local_module == NULL) {
+        printf("Local LoadLibraryExW failed: %lu\n", GetLastError());
+        CloseHandle(process);
+        return 1;
+    }
+    FARPROC local_init = GetProcAddress(local_module, "GhostlineInit");
+    if (local_init == NULL) {
+        printf("GhostlineInit not found locally\n");
+        FreeLibrary(local_module);
+        CloseHandle(process);
+        return 1;
+    }
+    const DWORD init_rva = (DWORD)((BYTE *)local_init - (BYTE *)local_module);
+    FreeLibrary(local_module);
+
+    const DWORD remote_init = remote_base + init_rva;
+    HANDLE init_thread = CreateRemoteThread(process, NULL, 0,
+        (LPTHREAD_START_ROUTINE)(uintptr_t)remote_init, (LPVOID)(uintptr_t)window.hwnd, 0, NULL);
+    if (init_thread == NULL) {
+        printf("CreateRemoteThread (GhostlineInit) failed: %lu\n", GetLastError());
+        CloseHandle(process);
+        return 1;
+    }
+    const DWORD init_wait = WaitForSingleObject(init_thread, 15000);
+    DWORD init_exit = 0;
+    GetExitCodeThread(init_thread, &init_exit);
+    CloseHandle(init_thread);
+    if (init_wait != WAIT_OBJECT_0 || init_exit != 0) {
+        printf("GhostlineInit failed wait=%lu exit=%lu\n", init_wait, init_exit);
+        CloseHandle(process);
+        return 1;
+    }
+
+    printf("Attach successful pid=%lu hwnd=%p base=0x%08lx\n", pid, (void *)window.hwnd, remote_base);
+    CloseHandle(process);
+    return 0;
+}

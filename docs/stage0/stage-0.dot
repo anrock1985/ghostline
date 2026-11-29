@@ -1,0 +1,18 @@
+digraph StageZero {
+    graph [rankdir=TB, bgcolor="white", pad=0.22, nodesep=0.45, ranksep=0.38];
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=13,
+          fillcolor="#eef4fa", color="#47647a", margin="0.18,0.12"];
+    edge [color="#47647a", arrowsize=0.7];
+    session [label="Одна сессия Windows\nIG и DLL связаны с процессом выбранного окна"];
+    command [label="IG отправляет запрос с меткой"];
+    local [label="DLL показывает метку в окне\nи возвращает результат с ID запроса"];
+    event [label="Оператор меняет состояние окна"];
+    report [label="DLL публикует событие окна\nIG показывает изменение этой сессии"];
+    evidence [label="Отчёт прогона\nДва журнала и наблюдение в том же окне", fillcolor="#e6f3ea"];
+    session -> command;
+    session -> event;
+    command -> local;
+    event -> report;
+    local -> evidence;
+    report -> evidence;
+}

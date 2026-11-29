@@ -1,0 +1,19 @@
+digraph ModuleLifetime {
+    graph [rankdir=TB, bgcolor="white", pad=0.2, nodesep=0.35, ranksep=0.45];
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=14,
+          margin="0.2,0.12", color="#496780", fillcolor="#edf4fa"];
+    edge [color="#496780", arrowsize=0.75];
+
+    library [label="Один файл DLL на диске", fillcolor="#faf0db"];
+    panel [label="Процесс панели\nСобственное отображение DLL"];
+    game [label="Процесс игры\nСобственное отображение DLL"];
+    world [label="Игровой адаптер готов\nПолучено состояние героя", fillcolor="#e6f4eb"];
+    display [label="Панель получила состояние\nМодель героя обновлена", fillcolor="#e6f4eb"];
+    library -> panel;
+    library -> game;
+    {rank=same; panel; game}
+    {rank=same; display; world}
+    game -> world;
+    panel -> display [style=invis];
+    world -> display [label="  локальный канал  ", fontname="Helvetica", fontsize=12];
+}
