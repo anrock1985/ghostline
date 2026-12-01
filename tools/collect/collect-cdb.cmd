@@ -30,8 +30,9 @@ if not defined PID (
 echo [+] Найден %PROCESS_NAME%.exe, PID=%PID%
 
 echo.
-echo [+] Лог cdb: C:\ghostline-data\cdb.log
-echo     Для выхода из cdb: q  (клиент останется работать).
+echo [+] Журнал CDB появится в C:\ghostline-data. В имени будут PID, дата и время.
+echo     Для выхода нажмите Ctrl+C в окне CDB. Когда появится приглашение, введите qd и нажмите Enter.
+echo     CDB отсоединится, и игра продолжит работу.
 echo.
 call "%~dp0cdb\run-collect.cmd" "%PID%"
 set "RESULT=%errorlevel%"
