@@ -1,0 +1,2 @@
+# Храним CRLF в Git, чтобы эти окончания строк попадали в архивы исходников.
+*.cmd -text diff whitespace=cr-at-eol
