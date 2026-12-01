@@ -21,11 +21,7 @@ echo.
 echo === ghostline: cdb collector ===
 echo.
 
-set "PID_FILE=%TEMP%\ghostline-pid.txt"
-powershell -NoProfile -Command "$p = Get-Process %PROCESS_NAME% -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { $p.Id }" > "%PID_FILE%" 2>nul
-set /p PID=<"%PID_FILE%"
-del "%PID_FILE%" >nul 2>&1
-
+call :pick_pid
 if not defined PID (
     echo [!] Процесс %PROCESS_NAME%.exe не запущен.
     goto :finish
@@ -48,3 +44,22 @@ call "%~dp0cdb\run-collect.cmd" %PID%
 echo.
 pause
 endlocal
+exit /b
+
+rem ===========================================================================
+rem  Подпрограммы
+rem ===========================================================================
+
+:pick_pid
+set "PID="
+set "PID_FILE=%TEMP%\ghostline-pid.txt"
+if exist "%PID_FILE%" del "%PID_FILE%" >nul 2>&1
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lib\select-process.ps1" -Name %PROCESS_NAME% -OutFile "%PID_FILE%"
+if errorlevel 1 exit /b 1
+if not exist "%PID_FILE%" exit /b 1
+
+set /p PID=<"%PID_FILE%"
+del "%PID_FILE%" >nul 2>&1
+if not defined PID exit /b 1
+exit /b 0

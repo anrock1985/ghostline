@@ -13,10 +13,10 @@
     Клиент при этом не изменяется: скрипт только читает файлы и память процесса.
 
 .PARAMETER L2Path
-    Путь к l2.exe.
+    Путь к l2.exe. Если не задан, берётся у запущенного клиента.
 
 .PARAMETER EnginePath
-    Путь к Engine.dll.
+    Путь к Engine.dll. Если не задан, берётся из каталога l2.exe.
 
 .PARAMETER OutDir
     Каталог для результатов.
@@ -32,13 +32,29 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$L2Path = 'E:\L2CAT\system\l2.exe',
-    [string]$EnginePath = 'E:\L2CAT\system\Engine.dll',
+    [string]$L2Path = '',
+    [string]$EnginePath = '',
     [string]$OutDir = 'C:\ghostline-data',
     [string]$ProcessName = 'l2'
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Прямой запуск без параметров: берём путь у запущенного клиента.
+if (-not $L2Path) {
+    $runningClient = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path } |
+        Select-Object -First 1
+    if (-not $runningClient) {
+        throw "Укажите -L2Path 'путь\к\l2.exe' или запустите клиент, либо используйте collect-static.cmd."
+    }
+    $L2Path = $runningClient.Path
+}
+
+# Engine.dll всегда лежит рядом с l2.exe, если не задан явно.
+if (-not $EnginePath) {
+    $EnginePath = Join-Path (Split-Path -Parent $L2Path) 'Engine.dll'
+}
 
 # Модули, по которым узнаётся активная защита клиента.
 $protectionPattern = 'GameGuard|nProtect|XignCode|xigncode|SmartGuard|npgg|LGUARD|LameGuard|Strix|HackShield|Protect'

@@ -16,11 +16,7 @@ echo.
 echo === ghostline: Python-коллектор пакетов ===
 echo.
 
-set "PID_FILE=%TEMP%\ghostline-pid.txt"
-powershell -NoProfile -Command "$p = Get-Process %PROCESS_NAME% -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { $p.Id }" > "%PID_FILE%" 2>nul
-set /p PID=<"%PID_FILE%"
-del "%PID_FILE%" >nul 2>&1
-
+call :pick_pid
 if not defined PID (
     echo [!] Процесс %PROCESS_NAME%.exe не запущен.
     echo     Сначала запустите клиент и войдите в мир.
@@ -28,9 +24,16 @@ if not defined PID (
 )
 echo [+] Найден %PROCESS_NAME%.exe, PID=%PID%
 
-if not exist "%X32DBG%" (
-    set /p "X32DBG=Путь к x32dbg.exe [%X32DBG%]: "
-)
+if exist "%X32DBG%" goto :x32dbg_ready
+
+echo.
+echo [!] x32dbg не найден в стандартном месте. Открываю выбор файла...
+call :pick_x32dbg
+if errorlevel 1 set /p "X32DBG=Путь к x32dbg.exe: "
+
+:x32dbg_ready
+rem Пользователь может вставить путь вместе с кавычками - убираем их.
+set "X32DBG=%X32DBG:"=%"
 if not exist "%X32DBG%" (
     echo [!] x32dbg не найден. Выход.
     goto :finish
@@ -74,3 +77,37 @@ if exist "%OUT_DIR%" start "" explorer "%OUT_DIR%"
 echo.
 pause
 endlocal
+exit /b
+
+rem ===========================================================================
+rem  Подпрограммы
+rem ===========================================================================
+
+:pick_pid
+set "PID="
+set "PID_FILE=%TEMP%\ghostline-pid.txt"
+if exist "%PID_FILE%" del "%PID_FILE%" >nul 2>&1
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lib\select-process.ps1" -Name %PROCESS_NAME% -OutFile "%PID_FILE%"
+if errorlevel 1 exit /b 1
+if not exist "%PID_FILE%" exit /b 1
+
+set /p PID=<"%PID_FILE%"
+del "%PID_FILE%" >nul 2>&1
+if not defined PID exit /b 1
+exit /b 0
+
+:pick_x32dbg
+set "PICK_RESULT=%TEMP%\ghostline-x32dbg.txt"
+if exist "%PICK_RESULT%" del "%PICK_RESULT%" >nul 2>&1
+
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0lib\pick-path.ps1" -Kind x32dbg -OutFile "%PICK_RESULT%"
+if errorlevel 1 exit /b 1
+if not exist "%PICK_RESULT%" exit /b 1
+
+set "X32DBG="
+set /p X32DBG=<"%PICK_RESULT%"
+del "%PICK_RESULT%" >nul 2>&1
+
+if not defined X32DBG exit /b 1
+exit /b 0
