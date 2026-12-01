@@ -78,8 +78,16 @@ if not defined SCRIPT_FILE set "SCRIPT_FILE=collect-both.txt"
 set "SCRIPT_PATH=%~dp0x64dbg\%SCRIPT_FILE%"
 echo.
 echo [+] Скрипт: "%SCRIPT_PATH%"
+if not exist "%SCRIPT_PATH%" (
+    echo Файл сценария отсутствует. Распакуйте архив проекта целиком и повторите запуск.
+    goto :finish
+)
 powershell -NoProfile -Command "Set-Clipboard -Value $env:SCRIPT_PATH -ErrorAction Stop"
-if not errorlevel 1 echo     Путь скопирован в буфер обмена. Вставьте его в поле имени файла при открытии сценария.
+if errorlevel 1 (
+    echo     Буфер обмена недоступен. Выберите файл по пути, указанному выше.
+) else (
+    echo     Полный путь скопирован в буфер обмена. Сам файл уже лежит в папке x64dbg рядом с ярлыком.
+)
 
 echo [+] Запускаю x32dbg и присоединяюсь к PID=%PID%...
 start "" "%X32DBG%" -p "%PID%"
@@ -90,11 +98,11 @@ echo.
 echo Дальше в отладчике:
 echo   1. Дождитесь подключения к PID=%PID%. Если внизу Running, выберите Debug -^> Pause.
 echo      Продолжайте, когда внизу появится Paused.
-echo      Если осталось Running, проверьте конец журнала во вкладке Log.
+echo      Если осталось Running, запишите новые строки в Log после Debug -^> Pause и статус внизу.
 echo      Если пауза не сработала, выберите File -^> Detach. Проверьте, что окно игры отвечает.
-echo      На Windows ARM64 остановка может не сработать. Для сценария используйте Windows x64.
 echo   2. Во вкладке Script щёлкните правой кнопкой: Load Script -^> Open...
-echo      Вставьте путь скрипта в поле имени файла и нажмите Open. Появятся строки скрипта.
+echo      Вставьте путь в поле имени файла или выберите "%SCRIPT_PATH%". Нажмите Open.
+echo      Во вкладке Script появятся команды из %SCRIPT_FILE%.
 echo   3. Щёлкните правой кнопкой по строкам скрипта и выберите Run. Откройте вкладку Log.
 echo      Когда увидите ready в Log и Running внизу, щёлкните по заголовку окна игры.
 echo      Один раз щёлкните левой кнопкой по свободному полу в нескольких шагах от персонажа.
