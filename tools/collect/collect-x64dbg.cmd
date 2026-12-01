@@ -1,0 +1,88 @@
+@echo off
+chcp 65001 >nul
+rem ===========================================================================
+rem  ghostline: открыть x32dbg и присоединиться к запущенному l2.exe
+rem  Двойной клик. Права администратора запрашиваются сами.
+rem  После запуска останется только загрузить нужный скрипт из папки x64dbg.
+rem ===========================================================================
+setlocal EnableExtensions
+cd /d "%~dp0"
+
+set "X32DBG=C:\tools\x64dbg\release\x32\x32dbg.exe"
+set "PROCESS_NAME=l2"
+set "OUT_DIR=C:\ghostline-data"
+
+fltmc >nul 2>&1
+if errorlevel 1 (
+    echo Требуются права администратора. Открываю запрос UAC...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+
+echo.
+echo === ghostline: x32dbg + l2.exe ===
+echo.
+
+set "PID_FILE=%TEMP%\ghostline-pid.txt"
+powershell -NoProfile -Command "$p = Get-Process %PROCESS_NAME% -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { $p.Id }" > "%PID_FILE%" 2>nul
+set /p PID=<"%PID_FILE%"
+del "%PID_FILE%" >nul 2>&1
+
+if not defined PID (
+    echo [!] Процесс %PROCESS_NAME%.exe не запущен.
+    echo     Сначала запустите клиент и войдите в мир, потом повторите.
+    goto :finish
+)
+
+echo [+] Найден %PROCESS_NAME%.exe, PID=%PID%
+
+if not exist "%X32DBG%" (
+    echo.
+    echo [!] x32dbg не найден: %X32DBG%
+    set /p "X32DBG=Укажите полный путь к x32dbg.exe: "
+    if not exist "%X32DBG%" (
+        echo [!] Файл не найден. Выход.
+        goto :finish
+    )
+)
+
+rem --- Что загрузить в отладчике --------------------------------------------
+echo.
+echo Выберите сценарий и запомните файл:
+echo   1. collect-both.txt    - лог отправки и приёма (начать с него)
+echo   2. collect-send.txt    - лог только отправки
+echo   3. collect-recv.txt    - лог только приёма
+echo   4. capture-send.txt    - остановка и полный буфер отправки
+echo   5. capture-recv.txt    - остановка и полный буфер приёма
+echo   6. dump-stack.txt      - остановка и стек вызовов
+echo.
+set "CHOICE=1"
+set /p "CHOICE=Номер сценария [1]: "
+
+if "%CHOICE%"=="2" set "SCRIPT_FILE=collect-send.txt"
+if "%CHOICE%"=="3" set "SCRIPT_FILE=collect-recv.txt"
+if "%CHOICE%"=="4" set "SCRIPT_FILE=capture-send.txt"
+if "%CHOICE%"=="5" set "SCRIPT_FILE=capture-recv.txt"
+if "%CHOICE%"=="6" set "SCRIPT_FILE=dump-stack.txt"
+if not defined SCRIPT_FILE set "SCRIPT_FILE=collect-both.txt"
+
+set "SCRIPT_PATH=%~dp0x64dbg\%SCRIPT_FILE%"
+echo.
+echo [+] Скрипт: %SCRIPT_PATH%
+echo     Путь скопирован в буфер обмена - вставьте его в окне Load отладчика.
+(echo %SCRIPT_PATH%)| clip
+
+echo [+] Запускаю x32dbg и присоединяюсь к PID=%PID%...
+start "" "%X32DBG%" -p %PID%
+
+echo.
+echo Дальше в отладчике:
+echo   1. Дождитесь остановки и нажмите F9.
+echo   2. Вкладка Script -^> Load -^> вставьте путь (Ctrl+V) -^> Run.
+echo   3. Выполните действие в игре и нажмите F12.
+echo   4. Скопируйте панель Log (Alt+L) в %OUT_DIR%.
+
+:finish
+echo.
+pause
+endlocal

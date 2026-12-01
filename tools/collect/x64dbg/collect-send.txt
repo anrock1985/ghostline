@@ -1,0 +1,9 @@
+log "=== ghostline: send collector ==="
+log "=== stop with Pause (F12), then copy the Log panel ==="
+
+bp ws2_32.send
+SetBreakpointCondition ws2_32.send, 0
+SetBreakpointLog ws2_32.send, "SND tid={x:tid()} len={d:[esp+C]} ret={a:[esp]} buf={mem;48@[esp+8]}"
+
+log "=== ready: do the action in game, then Pause (F12) ==="
+run

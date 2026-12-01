@@ -1,0 +1,4 @@
+.logopen /t C:\ghostline-data\cdb.log
+sxe -c "" 0
+bp ws2_32!send ".printf \"SND len=%d ret=%p\\n\", poi(@esp+0xc), poi(@esp); db poi(@esp+8) L poi(@esp+0xc); g"
+g

@@ -4,6 +4,8 @@
 
 Результат выполнения документа — заполненные паспорта T1–T5 из `04-xarkes-case-study-and-x32dbg-data.md` и, как следствие, детализированный план работающего инжекта.
 
+> Когда ручной прогон один раз получится, повторять его вручную не нужно: `06-automation.md` описывает, как снимать те же данные скриптом, с логом сразу в файл.
+
 ---
 
 ## 0. Что мы вообще ищем и зачем
@@ -700,6 +702,7 @@ RVA / абсолют / указатель на кучу:
 
 ## 16. Источники
 
+- `06-automation.md` — как автоматизировать всё описанное здесь: лог в файл, скрипты x64dbg, Python-клиент, `cdb`.
 - Официальная документация x64dbg: `https://help.x64dbg.com/en/latest/` — разделы `Introduction`, `Conditional Breakpoints`, `Conditional Tracing`, `String Formatting`, `Commands`.
 - `docs/stage1/04-xarkes-case-study-and-x32dbg-data.md` — что именно искать и почему.
 - `docs/stage1/03-injection-and-control-flow.md` — куда эти данные попадут в архитектуре.
