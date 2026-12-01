@@ -3,12 +3,15 @@
 use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, pipe_name_for_pid};
 use std::env;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 struct Options {
     pid: Option<u32>,
-    process: String,
+    process: Option<String>,
     timeout_ms: u64,
     json: bool,
 }
@@ -56,7 +59,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            emit_error(opts.json, "ERR-GL-004", &format!("unknown command: {other}"));
+            emit_error(
+                opts.json,
+                "ERR-GL-004",
+                &format!("unknown command: {other}"),
+            );
             ExitCode::from(2)
         }
     }
@@ -65,7 +72,7 @@ fn main() -> ExitCode {
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
         pid: None,
-        process: "l2.exe".to_owned(),
+        process: None,
         timeout_ms: 15_000,
         json: false,
     };
@@ -85,7 +92,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--process" => {
                 i += 1;
                 let val = args.get(i).ok_or("--process requires a value")?;
-                opts.process = val.clone();
+                if val.is_empty() || val.starts_with("--") {
+                    return Err("--process requires a name".to_owned());
+                }
+                opts.process = Some(val.clone());
             }
             "--timeout-ms" => {
                 i += 1;
@@ -98,26 +108,86 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         }
         i += 1;
     }
+    if opts.pid.is_some() && opts.process.is_some() {
+        return Err("--pid and --process are mutually exclusive".to_owned());
+    }
     Ok(opts)
 }
 
+#[cfg(windows)]
+fn status_pid_by_name(name: &str) -> Result<u32, (&'static str, &'static str)> {
+    let lookup_error = ("ERR-GL-005", "cannot enumerate Windows processes");
+    let windows_dir = env::var_os("SystemRoot").ok_or(lookup_error)?;
+    let powershell =
+        PathBuf::from(windows_dir).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = concat!(
+        "$ErrorActionPreference = 'Stop'; ",
+        "Get-Process | Where-Object { $_.ProcessName -eq $env:GHOSTLINE_STATUS_NAME ",
+        "-or ($_.ProcessName + '.exe') -eq $env:GHOSTLINE_STATUS_NAME } ",
+        "| ForEach-Object { $_.Id }"
+    );
+    let output = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("GHOSTLINE_STATUS_NAME", name)
+        .output()
+        .map_err(|_| lookup_error)?;
+    if !output.status.success() {
+        return Err(lookup_error);
+    }
+    unique_status_pid(std::str::from_utf8(&output.stdout).map_err(|_| lookup_error)?)
+}
+
+#[cfg(any(windows, test))]
+fn unique_status_pid(output: &str) -> Result<u32, (&'static str, &'static str)> {
+    let mut lines = output.split_whitespace();
+    let first = lines.next().ok_or(("ERR-GL-006", "process not found"))?;
+    if lines.next().is_some() {
+        return Err(("ERR-GL-007", "multiple matching processes; specify --pid"));
+    }
+    first
+        .parse()
+        .map_err(|_| ("ERR-GL-005", "invalid process ID"))
+}
+
+#[cfg(not(windows))]
+fn status_pid_by_name(_: &str) -> Result<u32, (&'static str, &'static str)> {
+    Err(("ERR-GL-005", "process lookup requires Windows"))
+}
+
+#[cfg(windows)]
+fn pipe_ready(name: &str) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitNamedPipeW(name: *const u16, timeout_ms: u32) -> i32;
+    }
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe { WaitNamedPipeW(name.as_ptr(), 1) != 0 }
+}
+
+#[cfg(not(windows))]
+fn pipe_ready(_: &str) -> bool {
+    false
+}
+
 fn handle_status(opts: &Options) -> ExitCode {
-    let Some(pid) = opts.pid else {
-        emit_error(
-            opts.json,
-            "ERR-GL-005",
-            "status requires --pid <PID> (auto-lookup will be wired via Win32 snapshot)",
-        );
-        return ExitCode::from(2);
+    let pid = match opts.pid {
+        Some(pid) => pid,
+        None => match status_pid_by_name(opts.process.as_deref().unwrap_or("l2.exe")) {
+            Ok(pid) => pid,
+            Err((code, message)) => {
+                emit_error(opts.json, code, message);
+                return ExitCode::from(2);
+            }
+        },
     };
     let pipe = pipe_name_for_pid(pid);
-    let pipe_exists = std::fs::metadata(&pipe).is_ok();
+    let ready = pipe_ready(&pipe);
     if opts.json {
         println!(
             "{{\"status\":\"ok\",\"pid\":{},\"pipe\":\"{}\",\"pipe_ready\":{},\"protocol\":{},\"abi\":{}}}",
             pid,
             escape_json(&pipe),
-            pipe_exists,
+            ready,
             PROTOCOL_VERSION,
             ABI_VERSION
         );
@@ -125,7 +195,7 @@ fn handle_status(opts: &Options) -> ExitCode {
         println!("status=ok");
         println!("pid={pid}");
         println!("pipe={pipe}");
-        println!("pipe_ready={}", u8::from(pipe_exists));
+        println!("pipe_ready={}", u8::from(ready));
         println!("protocol={PROTOCOL_VERSION}");
         println!("abi={ABI_VERSION}");
     }
@@ -134,11 +204,7 @@ fn handle_status(opts: &Options) -> ExitCode {
 
 fn handle_attach(opts: &Options) -> ExitCode {
     let Some(pid) = opts.pid else {
-        emit_error(
-            opts.json,
-            "ERR-GL-005",
-            "attach currently requires explicit --pid <PID> (default process lookup pending)",
-        );
+        emit_error(opts.json, "ERR-GL-005", "attach requires --pid <PID>");
         return ExitCode::from(2);
     };
 
@@ -162,12 +228,21 @@ fn handle_attach(opts: &Options) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let output = match Command::new(&loader)
+    let started = Instant::now();
+    let timeout = Duration::from_millis(opts.timeout_ms);
+    if timeout.is_zero() {
+        emit_error(opts.json, "ERR-GL-024", "attach timed out before launch");
+        return ExitCode::from(1);
+    }
+    let child = match Command::new(&loader)
         .arg(pid.to_string())
         .arg(&dll)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(out) => out,
+        Ok(child) => child,
         Err(err) => {
             emit_error(
                 opts.json,
@@ -178,6 +253,25 @@ fn handle_attach(opts: &Options) -> ExitCode {
         }
     };
 
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    let output = match receiver.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            emit_error(
+                opts.json,
+                "ERR-GL-024",
+                &format!("loader wait failed: {err}"),
+            );
+            return ExitCode::from(1);
+        }
+        Err(_) => {
+            emit_error(opts.json, "ERR-GL-024", "loader did not finish in time");
+            return ExitCode::from(1);
+        }
+    };
     let code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);
     if code != 0 {
@@ -198,6 +292,18 @@ fn handle_attach(opts: &Options) -> ExitCode {
         .find_map(|tok| tok.strip_prefix("hwnd="))
         .unwrap_or("0x0");
     let pipe = pipe_name_for_pid(pid);
+
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            emit_error(opts.json, "ERR-GL-024", "pipe did not become ready in time");
+            return ExitCode::from(1);
+        }
+        if pipe_ready(&pipe) {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 
     if opts.json {
         println!(
@@ -255,5 +361,27 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
-    eprintln!("  ghostline-ctl attach [--pid <PID> | --process <name>] [--timeout-ms <MS>] [--json]");
+    eprintln!("  ghostline-ctl attach --pid <PID> [--timeout-ms <MS>] [--json]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_requires_a_unique_match() {
+        assert_eq!(unique_status_pid("123\r\n"), Ok(123));
+        assert_eq!(unique_status_pid("").unwrap_err().0, "ERR-GL-006");
+        assert_eq!(
+            unique_status_pid("123\r\n456\r\n").unwrap_err().0,
+            "ERR-GL-007"
+        );
+        assert_eq!(unique_status_pid("invalid").unwrap_err().0, "ERR-GL-005");
+    }
+
+    #[test]
+    fn conflicting_selectors_are_rejected() {
+        let args = ["--pid", "123", "--process", "app.exe"].map(String::from);
+        assert!(parse_options(&args).is_err());
+    }
 }

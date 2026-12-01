@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 from x64dbg_automate import X64DbgClient
@@ -39,7 +42,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect packet buffers via x64dbg Automate")
     parser.add_argument("--pid", type=int, required=True, help="PID of the running l2.exe")
     parser.add_argument("--x64dbg", required=True, help="Path to x32dbg.exe")
-    parser.add_argument("--out", default=r"C:\ghostline-data\packets", help="Directory for .bin files")
+    parser.add_argument("--out", default=r"C:\ghostline-data\packets", help="Parent directory for collection runs")
     parser.add_argument("--symbol", default="ws2_32.send", help="Breakpoint symbol (send or recv)")
     parser.add_argument("--count", type=int, default=50, help="How many hits to capture")
     parser.add_argument("--timeout", type=float, default=120.0, help="Overall wait limit in seconds")
@@ -77,8 +80,12 @@ def write_log(client: X64DbgClient, out_dir: Path) -> None:
 def main() -> int:
     args = parse_args()
 
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    results_root = Path(args.out)
+    results_root.mkdir(parents=True, exist_ok=True)
+    run_prefix = datetime.now().strftime("run-%Y%m%d-%H%M%S-")
+    out_dir = Path(tempfile.mkdtemp(prefix=run_prefix, dir=results_root))
+    print(f"[+] Каталог результатов: {out_dir}", flush=True)
+    file_prefix = re.sub(r"[^A-Za-z0-9_-]", "-", args.symbol)
     summary_path = out_dir / "packets.jsonl"
 
     client = X64DbgClient(x64dbg_path=args.x64dbg)
@@ -127,7 +134,7 @@ def main() -> int:
             module_name, module_base = module_base_for_return_address(memmap, return_address)
             rva = return_address - module_base if module_base is not None else None
 
-            file_name = f"{args.symbol.replace('.', '-')}-{captured:03d}-len{size}.bin"
+            file_name = f"{file_prefix}-{captured:03d}-len{size}.bin"
             file_path = out_dir / file_name
             file_path.write_bytes(data)
 
