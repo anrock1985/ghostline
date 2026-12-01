@@ -13,6 +13,7 @@
 | Путь | Назначение |
 |---|---|
 | `docs/requirements.md` | Релевантные требования к `ghostline` (`REQUIREMENT-*`, перенесены из `eidolon` для сквозной трассируемости) |
+| [Среда разработки на Windows](docs/development/windows-environment.md) | Установка зависимостей, сборка и проверка на чистой Windows 11 ARM64 в VMware Fusion |
 | `docs/protocol-v1.md` | Эталонная спецификация бинарного IPC-контракта `ghostline` v1 (`magic = 0x2501`) и CLI `ghostline-ctl` |
 | `docs/stage0/` | План, матрица, диаграмма и результаты приёмки этапа 0 (`v0.4.9`), паспорт клиента `l2.exe` (LS [x10]) |
 | `docs/research/` | Низкоуровневые исследования клиентского слоя Windows (DLL, оконные хуки, память процессов, IPC) |

@@ -38,7 +38,7 @@ function Read-SavedClientPath {
         return $null
     }
 
-    foreach ($line in Get-Content -LiteralPath $configPath -ErrorAction SilentlyContinue) {
+    foreach ($line in Get-Content -LiteralPath $configPath -Encoding UTF8 -ErrorAction SilentlyContinue) {
         # Windows PowerShell может добавить BOM в первую строку файла.
         $cleanLine = $line.TrimStart([char]0xFEFF)
         if ($cleanLine.StartsWith('client=')) {

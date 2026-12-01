@@ -11,11 +11,13 @@ cd /d "%~dp0"
 set "X32DBG=C:\tools\x64dbg\release\x32\x32dbg.exe"
 set "PROCESS_NAME=l2"
 set "OUT_DIR=C:\ghostline-data"
+set "COLLECT_LAUNCHER=%~f0"
+set "RESULT=1"
 
 fltmc >nul 2>&1
 if errorlevel 1 (
     echo Требуются права администратора. Открываю запрос UAC...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:COLLECT_LAUNCHER -Verb RunAs"
     exit /b
 )
 
@@ -60,21 +62,24 @@ echo.
 set "CHOICE=1"
 set /p "CHOICE=Номер сценария [1]: "
 
-if "%CHOICE%"=="2" set "SCRIPT_FILE=collect-send.txt"
-if "%CHOICE%"=="3" set "SCRIPT_FILE=collect-recv.txt"
-if "%CHOICE%"=="4" set "SCRIPT_FILE=capture-send.txt"
-if "%CHOICE%"=="5" set "SCRIPT_FILE=capture-recv.txt"
-if "%CHOICE%"=="6" set "SCRIPT_FILE=dump-stack.txt"
+set "SCRIPT_FILE="
+if "%CHOICE:"=%"=="2" set "SCRIPT_FILE=collect-send.txt"
+if "%CHOICE:"=%"=="3" set "SCRIPT_FILE=collect-recv.txt"
+if "%CHOICE:"=%"=="4" set "SCRIPT_FILE=capture-send.txt"
+if "%CHOICE:"=%"=="5" set "SCRIPT_FILE=capture-recv.txt"
+if "%CHOICE:"=%"=="6" set "SCRIPT_FILE=dump-stack.txt"
 if not defined SCRIPT_FILE set "SCRIPT_FILE=collect-both.txt"
 
 set "SCRIPT_PATH=%~dp0x64dbg\%SCRIPT_FILE%"
 echo.
-echo [+] Скрипт: %SCRIPT_PATH%
-echo     Путь скопирован в буфер обмена - вставьте его в окне Load отладчика.
-(echo %SCRIPT_PATH%)| clip
+echo [+] Скрипт: "%SCRIPT_PATH%"
+powershell -NoProfile -Command "Set-Clipboard -Value $env:SCRIPT_PATH -ErrorAction Stop"
+if not errorlevel 1 echo     Путь скопирован в буфер обмена - вставьте его в окне Load отладчика.
 
 echo [+] Запускаю x32dbg и присоединяюсь к PID=%PID%...
-start "" "%X32DBG%" -p %PID%
+start "" "%X32DBG%" -p "%PID%"
+if errorlevel 1 goto :finish
+set "RESULT=0"
 
 echo.
 echo Дальше в отладчике:
@@ -86,8 +91,7 @@ echo   4. Скопируйте панель Log (Alt+L) в %OUT_DIR%.
 :finish
 echo.
 pause
-endlocal
-exit /b
+exit /b %RESULT%
 
 rem ===========================================================================
 rem  Подпрограммы

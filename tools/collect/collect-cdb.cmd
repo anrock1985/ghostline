@@ -7,13 +7,14 @@ rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
 
-set "CDB_PATH=C:\Program Files (x86)\Windows Kits\10\Debuggers\x86\cdb.exe"
 set "PROCESS_NAME=l2"
+set "COLLECT_LAUNCHER=%~f0"
+set "RESULT=1"
 
 fltmc >nul 2>&1
 if errorlevel 1 (
     echo Требуются права администратора. Открываю запрос UAC...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:COLLECT_LAUNCHER -Verb RunAs"
     exit /b
 )
 
@@ -28,23 +29,17 @@ if not defined PID (
 )
 echo [+] Найден %PROCESS_NAME%.exe, PID=%PID%
 
-if not exist "%CDB_PATH%" (
-    echo [!] cdb.exe не найден: %CDB_PATH%
-    echo     Установите Debugging Tools for Windows или укажите путь в cdb\run-collect.cmd.
-    goto :finish
-)
-
 echo.
-echo [+] Запускаю cdb. Лог: C:\ghostline-data\cdb.log
+echo [+] Лог cdb: C:\ghostline-data\cdb.log
 echo     Для выхода из cdb: q  (клиент останется работать).
 echo.
-call "%~dp0cdb\run-collect.cmd" %PID%
+call "%~dp0cdb\run-collect.cmd" "%PID%"
+set "RESULT=%errorlevel%"
 
 :finish
 echo.
 pause
-endlocal
-exit /b
+exit /b %RESULT%
 
 rem ===========================================================================
 rem  Подпрограммы

@@ -30,7 +30,9 @@ from pathlib import Path
 from x64dbg_automate import X64DbgClient
 from x64dbg_automate.events import EventType
 
-MODULE_NAME = "engine.dll"
+
+def parse_length(value: str) -> int:
+    return int(value, 16) if value.lower().startswith("0x") else int(value)
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,14 +45,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=120.0, help="Overall wait limit in seconds")
     parser.add_argument(
         "--stop-on-len",
-        default=None,
+        type=parse_length,
         help="Only stop on packets of this length, decimal or 0x-prefixed hex",
     )
     return parser.parse_args()
-
-
-def parse_length(value: str) -> int:
-    return int(value, 16) if value.lower().startswith("0x") else int(value)
 
 
 def module_base_for_return_address(memmap, return_address: int):
@@ -84,24 +82,32 @@ def main() -> int:
     summary_path = out_dir / "packets.jsonl"
 
     client = X64DbgClient(x64dbg_path=args.x64dbg)
-    client.start_session_attach(args.pid)
-    client.wait_until_stopped()
-
-    client.set_breakpoint(args.symbol)
-
-    if args.stop_on_len is not None:
-        expected = parse_length(args.stop_on_len)
-        client.cmd_sync(f'SetBreakpointCondition {args.symbol}, "[esp+C]=={expected:X}"')
-        print(f"[+] stopping only on length {expected} (0x{expected:X})")
-
-    memmap = client.memmap()
-    client.go()
-
-    deadline = time.monotonic() + args.timeout
+    attached = False
+    collecting = False
     captured = 0
     summary_lines = []
 
     try:
+        client.start_session_attach(args.pid)
+        attached = True
+
+        if not client.wait_until_stopped():
+            raise RuntimeError("Debugger did not stop after attach")
+        if not client.set_breakpoint(args.symbol):
+            raise RuntimeError(f"Cannot set breakpoint: {args.symbol}")
+
+        if args.stop_on_len is not None:
+            expected = args.stop_on_len
+            if not client.cmd_sync(f'SetBreakpointCondition {args.symbol}, "[esp+C]=={expected:X}"'):
+                raise RuntimeError("Cannot set the breakpoint condition")
+            print(f"[+] stopping only on length {expected} (0x{expected:X})")
+
+        memmap = client.memmap()
+        if not client.go():
+            raise RuntimeError("Debugger did not resume the process")
+
+        collecting = True
+        deadline = time.monotonic() + args.timeout
         while captured < args.count and time.monotonic() < deadline:
             event = client.wait_for_debug_event(EventType.EVENT_BREAKPOINT, timeout=5)
             if event is None:
@@ -143,22 +149,26 @@ def main() -> int:
             client.go()
     except KeyboardInterrupt:
         print("[!] interrupted by user", file=sys.stderr)
+        return 130
     finally:
-        summary_path.write_text(
-            "\n".join(json.dumps(line, ensure_ascii=False) for line in summary_lines),
-            encoding="utf-8",
-        )
-        write_log(client, out_dir)
-
         try:
-            client.detach()
-        except Exception as error:  # noqa: BLE001 - detaching is best effort
-            print(f"[!] detach failed: {error}", file=sys.stderr)
+            if collecting:
+                summary_path.write_text(
+                    "\n".join(json.dumps(line, ensure_ascii=False) for line in summary_lines),
+                    encoding="utf-8",
+                )
+                write_log(client, out_dir)
+        finally:
+            try:
+                if attached and not client.detach():
+                    print("[!] debugger did not detach", file=sys.stderr)
+            except Exception as error:  # noqa: BLE001 - detaching is best effort
+                print(f"[!] detach failed: {error}", file=sys.stderr)
 
-        try:
-            client.detach_session()
-        except Exception as error:  # noqa: BLE001
-            print(f"[!] session detach failed: {error}", file=sys.stderr)
+            try:
+                client.detach_session()
+            except Exception as error:  # noqa: BLE001
+                print(f"[!] session detach failed: {error}", file=sys.stderr)
 
     print(f"[+] captured {captured} packet(s), summary: {summary_path}")
     return 0
