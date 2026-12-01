@@ -119,6 +119,35 @@ function Get-DumpbinPath {
     return $null
 }
 
+function Read-ClientModules {
+    param([int]$ClientId)
+
+    $readModules = {
+        param([int]$TargetId)
+        $ErrorActionPreference = 'Stop'
+        foreach ($module in (Get-Process -Id $TargetId -ErrorAction Stop).Modules) {
+            # На x86 старший бит адреса входит в знаковый Int32. Форматируем до передачи в другой процесс.
+            $address = if ([IntPtr]::Size -eq 4) { $module.BaseAddress.ToInt32() } else { $module.BaseAddress.ToInt64() }
+            [pscustomobject]@{
+                ModuleName = $module.ModuleName
+                ModuleMemorySize = $module.ModuleMemorySize
+                Address = '0x{0:X8}' -f $address
+                FileName = $module.FileName
+            }
+        }
+    }
+
+    $modules = @(& $readModules $ClientId)
+    if ([Environment]::Is64BitProcess -and $modules.ModuleName -contains 'wow64.dll') {
+        $powershell32 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+        $modules = @(& $powershell32 -NoProfile -NonInteractive -Command $readModules -Args $ClientId)
+        if ($LASTEXITCODE -ne 0) {
+            throw "32-разрядный PowerShell завершился с кодом $LASTEXITCODE."
+        }
+    }
+    $modules | Sort-Object ModuleName
+}
+
 function Add-Lines {
     param(
         [string]$Path,
@@ -262,20 +291,27 @@ else {
 
     $modules = @()
     try {
-        $modules = $process.Modules | Sort-Object ModuleName
+        $modules = @(Read-ClientModules -ClientId $process.Id)
     }
     catch {
-        $summary.Add("модули недоступны: запустите PowerShell от имени администратора")
+        $summary.Add("Не удалось прочитать список модулей: $($_.Exception.Message)")
     }
 
     foreach ($module in $modules) {
         Add-Lines -Path $modulesFile -Lines @(
-            ("{0,-32} {1,10} 0x{2:X8}  {3}" -f $module.ModuleName, $module.ModuleMemorySize, $module.BaseAddress, $module.FileName)
+            ("{0,-32} {1,10} {2}  {3}" -f $module.ModuleName, $module.ModuleMemorySize, $module.Address, $module.FileName)
         )
     }
 
     $summary.Add("модулей всего: $($modules.Count)")
 
+    # Работающий игровой клиент использует kernel32.dll. Одних модулей среды WoW64 недостаточно для проверки.
+    $incomplete = $modules.ModuleName -notcontains 'kernel32.dll'
+    if ($incomplete) {
+        $warning = "Список модулей неполный: kernel32.dll не видна. Проверка модулей защиты не завершена."
+        $summary.Add($warning)
+        Add-Lines -Path $modulesFile -Lines @($warning)
+    }
     $suspicious = $modules | Where-Object { $_.ModuleName -match $protectionPattern }
     if ($suspicious) {
         $summary.Add("")
@@ -284,8 +320,8 @@ else {
             $summary.Add("  $($module.ModuleName)")
         }
     }
-    else {
-        $summary.Add("подозрительных модулей защиты не найдено")
+    elseif (-not $incomplete) {
+        $summary.Add("Среди перечисленных модулей совпадений по именам модулей защиты не найдено.")
     }
 }
 
