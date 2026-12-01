@@ -12,12 +12,14 @@ set "L2_PATH="
 set "ENGINE_PATH="
 set "GAME_DIR="
 set "OUT_DIR=C:\ghostline-data"
+set "COLLECT_LAUNCHER=%~f0"
+set "RESULT=1"
 
 rem --- Самоподъём прав -------------------------------------------------------
 fltmc >nul 2>&1
 if errorlevel 1 (
     echo Требуются права администратора. Открываю запрос UAC...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:COLLECT_LAUNCHER -Verb RunAs"
     exit /b
 )
 
@@ -30,6 +32,7 @@ call :pick_client
 if errorlevel 1 (
     echo [!] Клиент не выбран. Введите путь вручную.
     set /p "L2_PATH=Путь к l2.exe: "
+    if not defined L2_PATH goto :finish
     call :derive_engine
 )
 
@@ -38,27 +41,32 @@ set "CLIENT_OK=1"
 if not exist "%L2_PATH%" set "CLIENT_OK="
 if exist "%L2_PATH%\" set "CLIENT_OK="
 if not defined CLIENT_OK (
-    echo [!] Нужен файл l2.exe, а не каталог: %L2_PATH%
+    echo [!] Нужен файл l2.exe, а не каталог: "%L2_PATH%"
+    set "L2_PATH="
     set /p "L2_PATH=Укажите путь к l2.exe: "
+    if not defined L2_PATH goto :finish
     call :derive_engine
     goto :confirm_client
 )
 
 echo.
-echo   l2.exe:     %L2_PATH%
-echo   Engine.dll: %ENGINE_PATH%
+echo   l2.exe:     "%L2_PATH%"
+echo   Engine.dll: "%ENGINE_PATH%"
 if not exist "%ENGINE_PATH%" (
     echo   [!] Engine.dll рядом с l2.exe не найден. Продолжаю без его хеша.
 )
 echo.
 set "ANSWER="
 set /p "ANSWER=Enter - начать сбор, B - выбрать другой l2.exe: "
-if /i "%ANSWER%"=="B" (
+if not defined ANSWER goto :collect
+if /i "%ANSWER:"=%"=="B" (
     call :pick_client browse
     goto :confirm_client
 )
 
+:collect
 set /p "OUT_DIR=Каталог результатов [%OUT_DIR%]: "
+set "OUT_DIR=%OUT_DIR:"=%"
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0collect-static.ps1" ^
@@ -73,18 +81,18 @@ if errorlevel 1 (
 )
 
 echo.
-echo [+] Готово. Результат: %OUT_DIR%
+echo [+] Готово. Результат: "%OUT_DIR%"
 if exist "%OUT_DIR%\00-summary.txt" (
     echo [+] Открываю 00-summary.txt - читать начинайте с него.
     start "" notepad "%OUT_DIR%\00-summary.txt"
     start "" explorer "%OUT_DIR%"
 )
+set "RESULT=0"
 
 :finish
 echo.
 pause
-endlocal
-exit /b
+exit /b %RESULT%
 
 rem ===========================================================================
 rem  Подпрограммы

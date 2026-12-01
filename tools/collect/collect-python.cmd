@@ -11,10 +11,18 @@ cd /d "%~dp0"
 set "X32DBG=C:\tools\x64dbg\release\x32\x32dbg.exe"
 set "OUT_DIR=C:\ghostline-data\packets"
 set "PROCESS_NAME=l2"
+set "RESULT=1"
 
 echo.
 echo === ghostline: Python-коллектор пакетов ===
 echo.
+
+python -c "from x64dbg_automate import X64DbgClient; from x64dbg_automate.events import EventType"
+if errorlevel 1 (
+    echo [!] Не удалось загрузить Python-коллектор. На Windows ARM64 используйте Python 3.13 x64.
+    echo     Установка зависимостей: python -m pip install -r automate\requirements.txt
+    goto :finish
+)
 
 call :pick_pid
 if not defined PID (
@@ -49,24 +57,22 @@ echo и заметно замедлит клиент.
 set "PACKET_LEN="
 set /p "PACKET_LEN=Останавливаться только на длине (Enter = все): "
 
-if defined PACKET_LEN (
-    set "LEN_ARGS=--stop-on-len %PACKET_LEN%"
-) else (
-    set "LEN_ARGS="
-)
+set "LEN_ARGS="
+if not defined PACKET_LEN goto :collect
+set LEN_ARGS=--stop-on-len "%PACKET_LEN:"=%"
 
-if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
-
+:collect
 echo.
 echo [+] Запускаю коллектор. Attach занимает несколько секунд...
-python "%~dp0automate\collect_packets.py" --pid %PID% --x64dbg "%X32DBG%" --symbol "%SYMBOL%" --out "%OUT_DIR%" %LEN_ARGS%
+python "%~dp0automate\collect_packets.py" --pid "%PID%" --x64dbg "%X32DBG%" --symbol "%SYMBOL:"=%" --out "%OUT_DIR%" %LEN_ARGS%
+set "RESULT=%errorlevel%"
 
-if errorlevel 1 (
+if not "%RESULT%"=="0" (
     echo.
     echo [!] Коллектор завершился с ошибкой. Проверьте:
     echo     - установлен ли плагин x64dbg-automate в plugins x32dbg;
-    echo     - установлен ли пакет: pip install -r automate\requirements.txt;
     echo     - запущен ли клиент под теми же правами, что и отладчик.
+    goto :finish
 )
 
 echo.
@@ -76,8 +82,7 @@ if exist "%OUT_DIR%" start "" explorer "%OUT_DIR%"
 :finish
 echo.
 pause
-endlocal
-exit /b
+exit /b %RESULT%
 
 rem ===========================================================================
 rem  Подпрограммы

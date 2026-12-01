@@ -65,6 +65,43 @@ function Get-DumpbinPath {
         return $command.Source
     }
 
+    $installerRoot = ${env:ProgramFiles(x86)}
+    if (-not $installerRoot) {
+        $installerRoot = $env:ProgramFiles
+    }
+
+    if ($installerRoot) {
+        $vswhere = Join-Path $installerRoot 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            try {
+                $installedDumpbins = & $vswhere -products '*' -find 'VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe'
+            }
+            catch {
+                Write-Verbose "Не удалось запустить vswhere: $_"
+                $installedDumpbins = @()
+            }
+
+            $architecture = $env:PROCESSOR_ARCHITEW6432
+            if (-not $architecture) {
+                $architecture = $env:PROCESSOR_ARCHITECTURE
+            }
+
+            $hostDirectories = switch ($architecture) {
+                'ARM64' { 'HostARM64', 'Hostx64', 'Hostx86' }
+                'AMD64' { 'Hostx64', 'Hostx86' }
+                default { 'Hostx86' }
+            }
+            foreach ($hostDirectory in $hostDirectories) {
+                $found = $installedDumpbins |
+                    Where-Object { $_ -like "*\$hostDirectory\*\dumpbin.exe" } |
+                    Select-Object -First 1
+                if ($found) {
+                    return $found
+                }
+            }
+        }
+    }
+
     $patterns = @(
         "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe",
         "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe",
@@ -102,6 +139,9 @@ function Invoke-Dumpbin {
 
     Add-Lines -Path $OutFile -Lines @("", "=== $Title ===", "")
     & $DumpbinPath $Argument $File 2>&1 | ForEach-Object { Add-Content -LiteralPath $OutFile -Value $_ -Encoding UTF8 }
+    if ($LASTEXITCODE -ne 0) {
+        throw "dumpbin завершился с кодом ${LASTEXITCODE} ($Argument, $File). Вывод сохранён в $OutFile."
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -161,7 +201,7 @@ $dumpbin = Get-DumpbinPath
 $summary.Add("=== РАЗБОР PE ===")
 
 if (-not $dumpbin) {
-    $summary.Add("dumpbin НЕ НАЙДЕН: установите Visual Studio Build Tools")
+    $summary.Add("dumpbin НЕ НАЙДЕН: установите Visual Studio Build Tools с компонентом MSVC C++ x64/x86")
     Add-Lines -Path $headersFile -Lines @("dumpbin не найден")
     Add-Lines -Path $importsFile -Lines @("dumpbin не найден")
     Add-Lines -Path $exportsFile -Lines @("dumpbin не найден")
