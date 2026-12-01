@@ -1,0 +1,9 @@
+log "=== ghostline: dump call stack on send ==="
+log "=== the debugger will stop on the first send ==="
+
+bp ws2_32.send
+SetBreakpointCondition ws2_32.send, 1
+SetBreakpointCommand ws2_32.send, "printstack"
+
+log "=== ready: do ONE action in game. If the stack did not appear, open Alt+K and copy it ==="
+run

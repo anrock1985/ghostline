@@ -1,0 +1,9 @@
+log "=== ghostline: capture one outgoing buffer ==="
+log "=== the debugger will stop on the first send; file is written as memdump_<pid>_<addr>_<size>.bin ==="
+
+bp ws2_32.send
+SetBreakpointCondition ws2_32.send, 1
+SetBreakpointCommand ws2_32.send, "savedata \":memdump:\", [esp+8], [esp+C]; log \"captured len={d:[esp+C]} ret={a:[esp]}\""
+
+log "=== ready: do ONE action in game, wait for the stop, then press F9 ==="
+run
