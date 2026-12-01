@@ -5,5 +5,5 @@ bp ws2_32.send
 SetBreakpointCondition ws2_32.send, 1
 SetBreakpointCommand ws2_32.send, "printstack"
 
-log "=== ready: if Running, do one action in game. At Paused, open the Call Stack tab to view the frames ==="
+log "=== ready: at Running, left-click empty ground near your character once. At Paused, open the Call Stack tab to view the frames ==="
 run

@@ -9,5 +9,5 @@ bp ws2_32.recv
 SetBreakpointCondition ws2_32.recv, 0
 SetBreakpointLog ws2_32.recv, "RCV tid={x:tid()} len={d:[esp+C]} ret={a:[esp]} buf={mem;48@[esp+8]}"
 
-log "=== ready: wait for Running, do the action in game, then look for new entries in Log ==="
+log "=== ready: at Running, left-click empty ground near your character once, then look for SND or RCV in Log ==="
 run

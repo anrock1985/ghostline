@@ -5,5 +5,5 @@ bp ws2_32.send
 SetBreakpointCondition ws2_32.send, 0
 SetBreakpointLog ws2_32.send, "SND tid={x:tid()} len={d:[esp+C]} ret={a:[esp]} buf={mem;48@[esp+8]}"
 
-log "=== ready: wait for Running, do the action in game, then look for new entries in Log ==="
+log "=== ready: at Running, left-click empty ground near your character once, then look for SND in Log ==="
 run
