@@ -1,0 +1,261 @@
+2026.12.2 05:10:54
+OS : Windows Vista 6.2 (Build: 9200)
+CPU : GenuineIntel PentiumPro-class processor @ 2614 MHz with 2047MB RAM
+Video : NVIDIA GeForce MX570 A (7344)
+
+General protection fault!
+
+History: UInput::Exec <- UViewport::Exec <- UWindowsViewport::Exec <- UInput::ExecInputCommands <- UInput::Process <- UEngine::InputEvent <- UWindowsViewport::CauseInputEvent <- UWindowsViewport::UpdateInput <- UViewport::ReadInput <- APlayerController::Tick <- ALineagePlayerController::Tick <- TickAllActors <- ULevel::Tick <- (NetMode=0) <- TickLevel <- UGameEngine::Tick <- UpdateWorld <- MainLoop
+
+Database file: C:\debugger\x32\db\l2.exe.dd32
+Loading database from C:\debugger\x32\db\l2.exe.dd32 0ms
+Process Started: 10900000 C:\L2CAT\system\l2.exe
+  "C:\L2CAT\system\l2.exe" 
+  argv[0]: C:\L2CAT\system\l2.exe
+Module l2.exe loaded from disk path
+Attached to process!
+DLL Loaded: 77C40000 C:\Windows\SysWOW64\ntdll.dll
+Thread 17484 created, Entry: ntdll.77C94E70, Parameter: 007904B8
+Thread 17236 created, Entry: ntdll.77C94E70, Parameter: 007904B8
+Thread 9088 created, Entry: ntdll.77C94E70, Parameter: 007904B8
+Thread 5512 created, Entry: 714A83A0, Parameter: 048CFF24
+Thread 9212 created, Entry: 7337CB80, Parameter: 00000000
+Thread 4396 created, Entry: 10178300, Parameter: 0E25FF18
+Thread 608 created, Entry: 709009A0, Parameter: 0EBAD0F8
+Thread 17884 created, Entry: 709009A0, Parameter: 0EBAD6B8
+Thread 16448 created, Entry: 709009A0, Parameter: 0EBAD5B8
+Thread 16304 created, Entry: 778F3BF0, Parameter: 00000000
+Thread 13668 created, Entry: ntdll.77C94E70, Parameter: 00825710
+Thread 6436 created, Entry: ntdll.77C94E70, Parameter: 00825710
+Thread 2168 created, Entry: ntdll.77C94E70, Parameter: 00781878
+Thread 5040 created, Entry: 6C7C14B0, Parameter: 00000000
+Thread 484 created, Entry: 6C672F60, Parameter: 00000000
+Thread 11792 created, Entry: 6C672F60, Parameter: 00000000
+Thread 13172 created, Entry: ntdll.77C94E70, Parameter: 00781878
+Thread 17204 created, Entry: 6C68CC20, Parameter: 00000000
+Thread 14004 created, Entry: 74977490, Parameter: 00002710
+Thread 19252 created, Entry: 6C8D1A10, Parameter: 00000002
+Thread 19520 created, Entry: 5D223F87, Parameter: 00000000
+Thread 5508 created, Entry: ntdll.77C94E70, Parameter: 0FA7EE20
+Thread 17780 created, Entry: 709009A0, Parameter: 21292488
+Thread 9332 created, Entry: 709009A0, Parameter: 212925C8
+Thread 11536 created, Entry: 709009A0, Parameter: 21292608
+Thread 13888 created, Entry: 5D223F87, Parameter: 00000000
+Thread 20280 created, Entry: 5D223F87, Parameter: 00000000
+Thread 10292 created, Entry: 5D223F87, Parameter: 00000000
+Thread 2932 created, Entry: 5D223F87, Parameter: 00000000
+Thread 12452 created, Entry: 5D223F87, Parameter: 00000000
+Thread 2268 created, Entry: 5D223F87, Parameter: 00000000
+Thread 12616 created, Entry: 5D223F87, Parameter: 00000000
+Thread 9152 created, Entry: 5D223F87, Parameter: 00000000
+Thread 19688 created, Entry: 5D223F87, Parameter: 00000000
+Thread 5208 created, Entry: 6BBE7710, Parameter: 26F129E8
+Thread 2032 created, Entry: 010D6E48, Parameter: 00000000
+Thread 11296 created, Entry: 75E11FE0, Parameter: 00000006
+DLL Loaded: 76FA0000 C:\Windows\SysWOW64\kernel32.dll
+DLL Loaded: 760F0000 C:\Windows\SysWOW64\KernelBase.dll
+DLL Loaded: 745B0000 C:\Windows\SysWOW64\apphelp.dll
+DLL Loaded: 763E0000 C:\Windows\SysWOW64\comdlg32.dll
+DLL Loaded: 75B30000 C:\Windows\SysWOW64\msvcp_win.dll
+DLL Loaded: 75F40000 C:\Windows\SysWOW64\ucrtbase.dll
+DLL Loaded: 11000000 C:\L2CAT\system\Window.dll
+DLL Loaded: 777D0000 C:\Windows\SysWOW64\combase.dll
+DLL Loaded: 77B60000 C:\Windows\SysWOW64\rpcrt4.dll
+DLL Loaded: 75DE0000 C:\Windows\SysWOW64\SHCore.dll
+DLL Loaded: 75780000 C:\Windows\SysWOW64\user32.dll
+DLL Loaded: 77B00000 C:\Windows\SysWOW64\win32u.dll
+DLL Loaded: 77310000 C:\Windows\SysWOW64\gdi32.dll
+DLL Loaded: 10100000 C:\L2CAT\system\Core.dll
+DLL Loaded: 774A0000 C:\Windows\SysWOW64\gdi32full.dll
+DLL Loaded: 76920000 C:\Windows\SysWOW64\shell32.dll
+DLL Loaded: 770A0000 C:\Windows\SysWOW64\shlwapi.dll
+DLL Loaded: 743A0000 C:\Windows\WinSxS\x86_microsoft.windows.common-controls_6595b64144ccf1df_5.82.26100.8521_none_cf9e08b68ea73d80\comctl32.dll
+DLL Loaded: 75CE0000 C:\Windows\SysWOW64\advapi32.dll
+DLL Loaded: 759F0000 C:\Windows\SysWOW64\msvcrt.dll
+DLL Loaded: 77340000 C:\Windows\SysWOW64\ole32.dll
+DLL Loaded: 73590000 C:\Windows\SysWOW64\d3d9.dll
+DLL Loaded: 77A70000 C:\Windows\SysWOW64\sechost.dll
+DLL Loaded: 74960000 C:\Windows\SysWOW64\wsock32.dll
+DLL Loaded: 75D70000 C:\Windows\SysWOW64\ws2_32.dll
+DLL Loaded: 71460000 C:\L2CAT\system\iPerfect.dll
+DLL Loaded: 10000000 C:\L2CAT\system\vorbisfile.dll
+DLL Loaded: 73AA0000 C:\Windows\SysWOW64\ddraw.dll
+DLL Loaded: 74970000 C:\Windows\SysWOW64\winmm.dll
+DLL Loaded: 74940000 C:\Windows\SysWOW64\version.dll
+DLL Loaded: 73BA0000 C:\Windows\SysWOW64\dsetup.dll
+DLL Loaded: 748D0000 C:\Windows\SysWOW64\dwmapi.dll
+DLL Loaded: 74950000 C:\Windows\SysWOW64\dciman32.dll
+DLL Loaded: 748A0000 C:\Windows\SysWOW64\wtsapi32.dll
+DLL Loaded: 74570000 C:\Windows\SysWOW64\DXCore.dll
+DLL Loaded: 75BC0000 C:\Windows\SysWOW64\crypt32.dll
+DLL Loaded: 73980000 C:\Windows\SysWOW64\dxgi.dll
+DLL Loaded: 74A30000 C:\Windows\SysWOW64\sspicli.dll
+DLL Loaded: 73920000 C:\Windows\SysWOW64\powrprof.dll
+DLL Loaded: 029B0000 C:\L2CAT\system\vorbis.dll
+DLL Loaded: 029F0000 C:\L2CAT\system\ogg.dll
+Skipping unsupported debug type IMAGE_DEBUG_TYPE_POGO in module npkscrypt.dll...
+Skipping unsupported debug type IMAGE_DEBUG_TYPE_ILTCG in module npkscrypt.dll...
+Did not find any supported debug types in module npkscrypt.dll!
+DLL Loaded: 737B0000 C:\L2CAT\system\npkscrypt.dll
+DLL Loaded: 02A30000 C:\L2CAT\system\ifc23.dll
+DLL Loaded: 77B30000 C:\Windows\SysWOW64\imm32.dll
+DLL Loaded: 747F0000 C:\Windows\SysWOW64\umpdc.dll
+DLL Loaded: 72A10000 C:\Windows\SysWOW64\uxtheme.dll
+DLL Loaded: 77630000 C:\Windows\SysWOW64\msctf.dll
+DLL Loaded: 74F90000 C:\Windows\SysWOW64\windows.storage.dll
+DLL Loaded: 73490000 C:\Windows\SysWOW64\TextShaping.dll
+DLL Loaded: 73300000 C:\Windows\WinSxS\x86_microsoft.windows.gdiplus_6595b64144ccf1df_1.1.26100.9974_none_b6a59f89523e7088\GdiPlus.dll
+DLL Loaded: 72590000 C:\Windows\SysWOW64\WindowsCodecs.dll
+DLL Loaded: 764A0000 C:\Windows\SysWOW64\psapi.dll
+DLL Loaded: 756D0000 C:\Windows\SysWOW64\oleaut32.dll
+DLL Loaded: 74F70000 C:\Windows\SysWOW64\kernel.appcore.dll
+DLL Loaded: 75EC0000 C:\Windows\SysWOW64\bcryptprimitives.dll
+DLL Loaded: 72480000 C:\Windows\SysWOW64\TextInputFramework.dll
+DLL Loaded: 72390000 C:\Windows\SysWOW64\CoreMessaging.dll
+DLL Loaded: 720F0000 C:\Windows\SysWOW64\CoreUIComponents.dll
+DLL Loaded: 71FF0000 C:\Windows\SysWOW64\WinTypes.dll
+DLL Loaded: 74930000 C:\Windows\SysWOW64\cryptbase.dll
+DLL Loaded: 73040000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igdumdim32.dll
+DLL Loaded: 6FB90000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igd9trinity32.dll
+DLL Loaded: 72C20000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igdgmm32.dll
+DLL Loaded: 62E60000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igc32.dll
+DLL Loaded: 74A00000 C:\Windows\SysWOW64\profapi.dll
+DLL Loaded: 73770000 C:\Windows\SysWOW64\ControlLib32.dll
+DLL Loaded: 749B0000 C:\Windows\SysWOW64\cfgmgr32.dll
+DLL Loaded: 72B80000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\IntelControlLib32.dll
+DLL Loaded: 6B590000 C:\Windows\SysWOW64\directxdatabasehelper.dll
+DLL Loaded: 6E5D0000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igd9dxva32.dll
+DLL Loaded: 764B0000 C:\Windows\SysWOW64\setupapi.dll
+DLL Loaded: 6CA70000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\media_bin_32.dll
+DLL Loaded: 728C0000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igdml32.dll
+DLL Loaded: 73740000 C:\Windows\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_be838e90a74df6ac\igdinfo32.dll
+DLL Loaded: 68230000 C:\Windows\SysWOW64\msasn1.dll
+DLL Loaded: 68200000 C:\Windows\SysWOW64\cryptnet.dll
+DLL Loaded: 75980000 C:\Windows\SysWOW64\wintrust.dll
+DLL Loaded: 77100000 C:\Windows\SysWOW64\imagehlp.dll
+DLL Loaded: 68070000 C:\Windows\SysWOW64\cryptsp.dll
+DLL Loaded: 68030000 C:\Windows\SysWOW64\rsaenh.dll
+DLL Loaded: 68000000 C:\Windows\SysWOW64\bcrypt.dll
+DLL Loaded: 73730000 C:\Windows\SysWOW64\riched32.dll
+DLL Loaded: 72AF0000 C:\Windows\SysWOW64\riched20.dll
+DLL Loaded: 73710000 C:\Windows\SysWOW64\usp10.dll
+DLL Loaded: 72AB0000 C:\Windows\SysWOW64\msls31.dll
+DLL Loaded: 67DD0000 C:\Windows\WinSxS\x86_microsoft.windows.common-controls_6595b64144ccf1df_6.0.26100.9818_none_85b44febf7b1c4e3\comctl32.dll
+DLL Loaded: 76060000 C:\Windows\SysWOW64\clbcatq.dll
+DLL Loaded: 728A0000 C:\Windows\SysWOW64\wbem\wbemprox.dll
+DLL Loaded: 72820000 C:\Windows\SysWOW64\wbemcomn.dll
+DLL Loaded: 72800000 C:\Windows\SysWOW64\wbem\wbemsvc.dll
+DLL Loaded: 6C990000 C:\Windows\SysWOW64\wbem\fastprox.dll
+DLL Loaded: 727E0000 C:\Windows\SysWOW64\amsi.dll
+DLL Loaded: 68090000 C:\Windows\SysWOW64\userenv.dll
+DLL Loaded: 6C900000 C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\X86\MpOAV.dll
+DLL Loaded: 67C30000 C:\Windows\SysWOW64\IPHLPAPI.DLL
+DLL Loaded: 76910000 C:\Windows\SysWOW64\nsi.dll
+DLL Loaded: 727B0000 C:\Windows\SysWOW64\dhcpcsvc.dll
+DLL Loaded: 0FE50000 C:\L2CAT\system\WinDrv.dll
+DLL Loaded: 6C8C0000 C:\Windows\SysWOW64\dinput8.dll
+DLL Loaded: 6C740000 C:\Windows\SysWOW64\InputHost.dll
+DLL Loaded: 72AA0000 C:\Windows\SysWOW64\hid.dll
+DLL Loaded: 72780000 C:\Windows\SysWOW64\devobj.dll
+DLL Loaded: 109B0000 C:\L2CAT\system\D3DDrv.dll
+DLL Loaded: 10B70000 C:\L2CAT\system\NWindow.dll
+DLL Loaded: 677D0000 C:\Windows\SysWOW64\wininet.dll
+DLL Loaded: 10880000 C:\L2CAT\system\npkcrypt.dll
+DLL Loaded: 6C6B0000 C:\Windows\SysWOW64\winspool.drv
+DLL Loaded: 10F80000 C:\L2CAT\system\npkpdb.dll
+DLL Loaded: 1B6B0000 C:\L2CAT\system\Fire.dll
+DLL Loaded: 1D730000 C:\L2CAT\system\ALAudio.dll
+DLL Loaded: 1D7A0000 C:\L2CAT\system\defopenal32.dll
+DLL Loaded: 6C630000 C:\Windows\SysWOW64\dsound.dll
+DLL Loaded: 6C550000 C:\Windows\SysWOW64\winmmbase.dll
+DLL Loaded: 6C580000 C:\Windows\SysWOW64\RESAMPLEDMO.DLL
+DLL Loaded: 6C540000 C:\Windows\SysWOW64\msdmo.dll
+DLL Loaded: 6C4B0000 C:\Windows\SysWOW64\MMDevAPI.dll
+DLL Loaded: 6C330000 C:\Windows\SysWOW64\AudioSes.dll
+DLL Loaded: 6C310000 C:\Windows\SysWOW64\ResourcePolicyClient.dll
+DLL Loaded: 6C1F0000 C:\Windows\SysWOW64\Windows.UI.dll
+DLL Loaded: 6C1E0000 C:\Windows\SysWOW64\avrt.dll
+DLL Loaded: 6C140000 C:\Windows\System32\DriverStore\FileRepository\nvbl.inf_amd64_f6b5d3bff633c683\nvldumd.dll
+DLL Loaded: 74810000 C:\Windows\SysWOW64\wldp.dll
+DLL Loaded: 6C000000 C:\Windows\SysWOW64\drvstore.dll
+DLL Loaded: 68850000 C:\Windows\System32\DriverStore\FileRepository\nvbl.inf_amd64_f6b5d3bff633c683\nvgpucomp32.dll
+DLL Loaded: 6BF50000 C:\Windows\System32\DriverStore\FileRepository\nvbl.inf_amd64_f6b5d3bff633c683\NvMemMapStorage.dll
+DLL Loaded: 5CDD0000 C:\Windows\System32\DriverStore\FileRepository\nvbl.inf_amd64_f6b5d3bff633c683\nvd3dum.dll
+DLL Loaded: 61EE0000 C:\Windows\SysWOW64\gpapi.dll
+DLL Loaded: 6BE10000 C:\Windows\System32\DriverStore\FileRepository\nvbl.inf_amd64_f6b5d3bff633c683\nvppe.dll
+DLL Loaded: 61B80000 C:\Windows\SysWOW64\DWrite.dll
+DLL Loaded: 6BD60000 C:\Windows\SysWOW64\mscms.dll
+DLL Loaded: 6BCD0000 C:\Windows\SysWOW64\Windows.Internal.Graphics.Display.DisplayColorManagement.dll
+DLL Loaded: 6BC70000 C:\Windows\SysWOW64\devrtl.dll
+DLL Loaded: 6BC50000 C:\Windows\SysWOW64\spinf.dll
+DLL Loaded: 6BC30000 C:\Windows\SysWOW64\spfileq.dll
+DLL Loaded: 6BBD0000 C:\Windows\SysWOW64\mswsock.dll
+DLL Loaded: 6BCB0000 C:\Windows\SysWOW64\NapiNSP.dll
+DLL Loaded: 6BAC0000 C:\Windows\SysWOW64\dnsapi.dll
+DLL Loaded: 6BCA0000 C:\Windows\SysWOW64\dsparse.dll
+DLL Loaded: 6BAA0000 C:\Windows\SysWOW64\winrnr.dll
+DLL Loaded: 6BA70000 C:\Windows\SysWOW64\nlansp_c.dll
+DLL Loaded: 6BA50000 C:\Windows\SysWOW64\wshbth.dll
+DLL Loaded: 6B9E0000 C:\Windows\SysWOW64\FWPUCLNT.DLL
+DLL Loaded: 6BC90000 C:\Windows\SysWOW64\rasadhlp.dll
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B005EE458365859CCB74952DEB490E5E16004AFB44F32C36389E1DF9BB6C4D7F1BAB78362DD189CAAEAC1E055DE1700CC0395DCD38F40F006B2AD560A53C6CB24722D520E170060
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B0063EBFBB7A24840B3F64700BD700446A0507F72FF19DD8E613BA361015D8880E6F65829BFDCCD9D59684908728314F4ACD99CAA88E9556EBAA4137751577A51384F92AA245180
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=1F00F471C41B3C92B3DC3E9240D5732358EE2A1BF469284A4D765B528899810B00962758A6567F2E55670B0083BD923278FCC1CA730B00779A215AF01164828151384F92AA245180
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B009CA57C894C80B000FB9240D5732358EE2A1BF469284A4D765B528899810B00962758A6567F2E55670B0083BD923278FCC1CA730B00779A215AF01164828151384F92AA245180
+paused!
+BASE=C30000
+CHECK=C30000
+Breakpoint disabled!
+Hardware breakpoint at 75D875A0 set!
+Thread 11296 exit
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B00DBF287A3879FBB527E0B00F2F3A81E0A4777DFD7284A4D765B528899810B00962758A6567F2E55670B0083BD923278FCC1CA730B00779A215AF01164828151384F92AA245180
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B00C5FEB4D15C5E94DE6C1700B65D3BAC646766A3E03BB06357F5F523964821A4730B00AF17197BBD475052A71F00C8A4066D74DAE4D5B9913DAA12961302A39F017708E44C9127
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=1F00A4AF2A6CE0965C1720D258B007CC215B65D068090599E21A6508E5DF0A21A4730B00AF17197BBD475052A71F00C8A4066D74DAE4D5B9913DAA12961302A39F017708E44C9127
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=0B0014E598660FC740F8EA0B00B4B7AE9D790595B93A1F00823DA1D2B7B60F150E0E3FAD6D1812A21A258216E260F189A3F7E2DE32E4D5B9913DAA12961302A39F017708E44C9127
+Thread 17436 created, Entry: shcore.75E11FE0, Parameter: 21550110
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=1F0070D6DCB6E49F8B104F2342E7223392A3BF948B3846E3C78E22DB8F315B150E0E3FAD6D1812A21A258216E260F189A3F7E2DE32E4D5B9913DAA12961302A39F017708E44C9127
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=1700CA4E534400C8E343144183EBCC9F58D9438B06CFF7E3C78E22DB8F315B150E0E3FAD6D1812A21A258216E260F189A3F7E2DE32E4D5B9913DAA12961302A39F017708E44C9127
+RCV tid=7F0 len=16384 ret=00D50A03 "‹ЋмP" buf=1F0036B4C16A79A4B0F7538A09C0C86D4E92E34470A2C5797FF6AEB9A89380150E0E3FAD6D1812A21A258216E260F189A3F7E2DE32E4D5B9913DAA12961302A39F017708E44C9127
+DLL Unloaded: 6C1E0000 avrt.dll
+Thread 17204 exit
+Thread 18524 created, Entry: ntdll.77C94E70, Parameter: 0F8B3B08
+Thread 484 exit
+Thread 11792 exit
+Thread 2032 exit
+Thread 4396 exit
+Thread 5208 exit
+Thread 608 exit
+Thread 17236 exit
+Thread 9212 exit
+Thread 5040 exit
+Thread 19252 exit
+Thread 2268 exit
+Thread 12452 exit
+Thread 2932 exit
+Thread 5508 exit
+Thread 12616 exit
+Thread 13172 exit
+Thread 5512 exit
+Thread 17484 exit
+Thread 9088 exit
+Thread 13668 exit
+Thread 6436 exit
+Thread 10292 exit
+Thread 19520 exit
+Thread 14004 exit
+Thread 16448 exit
+Thread 13888 exit
+Thread 17780 exit
+Thread 16304 exit
+Thread 9332 exit
+Thread 11536 exit
+Thread 20280 exit
+Thread 19688 exit
+Thread 17436 exit
+Thread 2168 exit
+Thread 17884 exit
+Thread 9152 exit
+Thread 18524 exit
+Process stopped with exit code 0x1 (1)
+Saving database to C:\debugger\x32\db\l2.exe.dd32 0ms
+Debugging stopped! 

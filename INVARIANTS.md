@@ -1,12 +1,34 @@
 # Инварианты `ghostline`
 
-Этот список сверяется при каждом изменении кода в репозитории. При изменении или добавлении гарантии файл обновляется в той же правке.
+При изменении кода сверяйте гарантии в `INVARIANTS.md` того же каталога. Изменившуюся гарантию обновляйте в той же правке. Каждый ID закреплён за одной формулировкой и сохраняется при её переносе. [Требование к инвариантам](docs/requirements.md#requirement-doc-06)
+
+## Общий контракт
 
 | ID | Инвариант |
 |---|---|
-| `INV-GL-01` | Все кадры IPC протокола `v1` начинаются с 16-байтного заголовка Little-Endian с `magic = 0x2501`, `version = 1` и `payload_len <= 65520`. Кадры, нарушающие формат или лимит `65536` байт, отклоняются явной ошибкой (`ERR-GL-001`..`ERR-GL-005`). |
-| `INV-GL-02` | Каждый целевой процесс изолирован собственным каналом `\\.\pipe\ghostline-<pid>`. Запросы и события разных окон не пересекаются. |
-| `INV-GL-03` | При каждом новом подключении клиента к каналу `generation` увеличивается на `1`, назначается новый ненулевой `session_id`, а счётчик самостоятельных событий `event_seq` сбрасывается и начинается с `1`. |
-| `INV-GL-04` | Контракт `docs/protocol-v1.md` и кодек `crates/ghostline-proto` синхронны со спецификацией `eidolon` (`docs/architecture/07-ghostline-contract.md`). Любое несовместимое изменение формата увеличивает `version`. |
-| `INV-GL-05` | `ghostline-ctl` возвращает детерминированный машиночитаемый вывод (`key=value` или `--json`) и стандартизированные коды выхода (`0`, `1`, `2`, `3`, `4`, `5`) с кодами ошибок `ERR-GL-*`. |
-| `INV-GL-06` | Сборка 32-битного Rust-адаптера под MinGW (`i686-pc-windows-gnu`) автоматически проверяет наличие `_Unwind_Resume` в `libgcc_eh.a`, не ломаясь ни на старых, ни на новых версиях MinGW GCC (включая 16.2.0+). |
+| <a id="inv-gl-04"></a>`INV-GL-04` | Формат кодека и обе спецификации IPC должны оставаться согласованными. Несовместимое изменение бинарного формата требует новой версии протокола. |
+
+[Спецификация ghostline](docs/protocol-v1.md) · [Спецификация eidolon](https://github.com/anrock1985/eidolon/blob/master/docs/architecture/07-ghostline-contract.md) · [Кодек](crates/ghostline-proto/src/lib.rs)
+
+## Инварианты каталогов
+
+| Область | ID и определения |
+|---|---|
+| Кодек IPC v1 | [INV-GL-01](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01) |
+| Сессия адаптера | [INV-GL-02](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-02), [INV-GL-03](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) |
+| Командная строка | [INV-GL-05](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05), [INV-GL-23](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-23) |
+| Сборка комплекта | [INV-GL-06](scripts/INVARIANTS.md#inv-gl-06) |
+| Проверка архитектуры | [INV-GL-13](native/INVARIANTS.md#inv-gl-13) |
+| Проверка таймаута CLI | [INV-GL-14](crates/ghostline-ctl/tests/INVARIANTS.md#inv-gl-14) |
+| Хранение результатов | [INV-GL-15](tools/collect/automate/INVARIANTS.md#inv-gl-15) |
+| Завершение запуска CDB | [INV-GL-16](tools/collect/cdb/INVARIANTS.md#inv-gl-16) |
+| Выбор процесса | [INV-GL-17](tools/collect/lib/INVARIANTS.md#inv-gl-17) |
+| Статический отчёт | [INV-GL-18](tools/collect/INVARIANTS.md#inv-gl-18) |
+| Локальный контрольный прогон | [INV-GL-19](tools/collect/test/INVARIANTS.md#inv-gl-19) |
+| Статус сценариев | [INV-GL-20](tools/collect/x64dbg/INVARIANTS.md#inv-gl-20) |
+| Исходники исследовательских диаграмм | [INV-GL-21](docs/research/INVARIANTS.md#inv-gl-21) |
+| Отрицательные проверки этапа 0 | [INV-GL-22](archive/stage0/faults/INVARIANTS.md#inv-gl-22) |
+
+Номера `INV-GL-07`–`INV-GL-12` заняты предложениями в § 14 плана этапа 1. При принятии предложения его ID переходит к модулю реализации после проверки поведения.
+
+Прежние ID сохранены в [диаграмме приёмки](docs/stage0/INVARIANTS.md), [архивном стенде](archive/stage0/INVARIANTS.md), его реализациях на [Go](archive/stage0/go/INVARIANTS.md) и [Rust](archive/stage0/rust/INVARIANTS.md) и [архивной панели Go](archive/stage0/go/ig/INVARIANTS.md).
