@@ -1,13 +1,13 @@
 ﻿# ghostline: статический сбор данных
-# дата: 2026-12-02 03:15:35
-# компьютер: MBP-WORK-WIN11
+# дата: 2026-12-02 03:43:00
+# компьютер: DESKTOP-8GPVB3U
 
 === ФАЙЛЫ ===
 l2.exe sha256: 790D9068796714389D82A400D14D26DCB9E6ECDFC6C2B5EBA92EBD1A441B10EE
 Engine.dll sha256: 508974C711F207402719E92737E211A2F029C95C2F68FC0E1C31FCBB9DBB232D
 
 === РАЗБОР PE ===
-dumpbin: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostarm64\x64\dumpbin.exe
+dumpbin: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\dumpbin.exe
 ASLR Engine.dll: не обнаружен
 импорт send:    есть
 импорт recv:    есть
@@ -15,7 +15,11 @@ ASLR Engine.dll: не обнаружен
 импорт WSARecv: нет
 
 === МОДУЛИ ПРОЦЕССА ===
-процесс: l2 (PID 10320)
+процесс: l2 (PID 19812)
 путь:    C:\L2CAT\system\l2.exe
-модулей всего: 124
-Среди перечисленных модулей совпадений по именам модулей защиты не найдено.
+модулей всего: 145
+
+ПОДОЗРИТЕЛЬНЫЕ МОДУЛИ (возможна защита клиента):
+  npkcrypt.dll
+  npkpdb.dll
+  npkscrypt.dll
