@@ -9,22 +9,24 @@ Ghostline связывает `eidolon` с локальным 32-битным к�
 
 ## Структура репозитория
 
+[Оглавление документации](docs/README.md) ведёт от требований к контракту, результатам приёмки и инвариантам модулей.
+
 | Путь | Назначение |
 |---|---|
-| `docs/requirements.md` | Релевантные требования к `ghostline` (`REQUIREMENT-*`, перенесены из `eidolon` для сквозной трассируемости) |
+| [Требования](docs/requirements.md) | Релевантные требования к `ghostline` (`REQUIREMENT-*`, перенесены из `eidolon` для сквозной трассируемости) |
 | [Среда разработки на Windows](docs/development/windows-environment.md) | Установка зависимостей, сборка и проверка на чистой Windows 11 ARM64 в VMware Fusion |
-| `docs/protocol-v1.md` | Эталонная спецификация бинарного IPC-контракта `ghostline` v1 (`magic = 0x2501`) и CLI `ghostline-ctl` |
-| `docs/stage0/` | План, матрица, диаграмма и результаты приёмки этапа 0 (`v0.4.9`), паспорт клиента `l2.exe` (LS [x10]) |
+| [Контракт v1](docs/protocol-v1.md) | Эталонная спецификация бинарного IPC-контракта `ghostline` v1 (`magic = 0x2501`) и CLI `ghostline-ctl` |
+| [Этап 0](docs/stage0/README.md) | План, матрица, диаграмма и результаты приёмки этапа 0 (`v0.4.9`), паспорт клиента `l2.exe` (LS [x10]) |
 | [Этап 1](docs/stage1/README.md) | План проверки транспорта и состояние работ |
 | [Инструкция по сбору на Windows](tools/collect/README.md) | Выбор коллектора, действия в интерфейсе и расположение результатов |
-| `docs/research/` | Низкоуровневые исследования клиентского слоя Windows (DLL, оконные хуки, память процессов, IPC) |
-| `archive/stage0/` | Перенесённый эталонный стенд этапа 0 (хост, Go/Rust адаптеры, x86-инжектор, приёмочные скрипты) |
-| `crates/ghostline-proto/` | Zero-dependency Rust-библиотека: заголовок кадра `0x2501`, типы сообщений, кодек и юнит-тесты |
-| `crates/ghostline-adapter/` | Rust-адаптер (`cdylib`, x86/x64) для клиентского процесса и серверной стороны Named Pipe |
-| `crates/ghostline-ctl/` | CLI-утилита управления подключением (`attach`, `status`, `version`, вывод `key=value` / `--json`) |
+| [Исследования](docs/research/README.md) | Низкоуровневые исследования клиентского слоя Windows (DLL, оконные хуки, память процессов, IPC) |
+| [Стенд этапа 0](archive/stage0/README.md) | Перенесённый эталонный стенд этапа 0 (хост, Go/Rust адаптеры, x86-инжектор, приёмочные скрипты) |
+| [ghostline-proto](crates/ghostline-proto/README.md) | Zero-dependency Rust-библиотека: заголовок кадра `0x2501`, типы сообщений, кодек и юнит-тесты |
+| [ghostline-adapter](crates/ghostline-adapter/README.md) | Rust-адаптер (`cdylib`, x86/x64) для клиентского процесса и серверной стороны Named Pipe |
+| [ghostline-ctl](crates/ghostline-ctl/README.md) | CLI-утилита управления подключением (`attach`, `status`, `version`, вывод `key=value` / `--json`) |
 | `native/loader_x86.c` | Нативный 32-битный загрузчик адаптера (вынесен из стенда этапа 0) |
 | `scripts/build-windows.sh` | Скрипт сборки Windows-комплекта (`x86` адаптер и загрузчик + `x64` CLI) с автопробой `_Unwind_Resume` |
-| `INVARIANTS.md` | Обязательные инварианты протокола, изоляции и сборки |
+| [Инварианты](INVARIANTS.md) | Общий контракт и указатель гарантий рядом с реализацией, тестами и сценариями |
 
 ---
 
