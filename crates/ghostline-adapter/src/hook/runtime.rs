@@ -44,6 +44,14 @@ const CURRENT_PROCESS: isize = -1;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 
+/// Запись о потоке для [`CreateToolhelp32Snapshot`] (`THREADENTRY32`).
+///
+/// Раскладка обязана совпадать с Win32 **точно до байта**: ядро сверяет
+/// `dw_size` с собственным `sizeof(THREADENTRY32)` и при несовпадении
+/// возвращает `FALSE` (`ERROR_INVALID_PARAMETER`). Пропущенное поле
+/// `tp_delta_pri` укоротило бы структуру до 24 байт вместо 28, и перечисление
+/// молча не вернуло бы ни одного потока — заморозка бы не состоялась
+/// (наблюдалось `suspended_threads=0`).
 #[repr(C)]
 struct ThreadEntry32 {
     dw_size: u32,
@@ -51,6 +59,7 @@ struct ThreadEntry32 {
     th32_thread_id: u32,
     th32_owner_process_id: u32,
     tp_base_pri: i32,
+    tp_delta_pri: i32,
     dw_flags: u32,
 }
 
@@ -281,6 +290,18 @@ impl EngineBridge {
 
         drop(freezer); // возобновляем потоки после обоих патчей
 
+        // Само-проверка: перечитываем оба пролога и убеждаемся, что по адресам
+        // тел стоит `jmp` именно на наши детуры. Ловит и промах базы, и
+        // перезапись патча защитой клиента — иначе счётчики молчат без причины.
+        let recv_patched = recv_hook.verify_patched();
+        let send_patched = send_hook.verify_patched();
+        diag::log_line(&format!(
+            "engine_hook: patch verify recv={recv_patched} send={send_patched}"
+        ));
+        debug().note(&format!(
+            "patch verify recv={recv_patched} send={send_patched}"
+        ));
+
         diag::log_line(&format!(
             "engine_hook: install done in {}ms",
             started.elapsed().as_millis()
@@ -482,6 +503,10 @@ impl ThreadFreezer {
 
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            diag::log_line(&format!(
+                "engine_hook: thread snapshot failed (INVALID_HANDLE_VALUE) err={err}"
+            ));
             return Self { threads };
         }
 
@@ -491,6 +516,7 @@ impl ThreadFreezer {
             th32_thread_id: 0,
             th32_owner_process_id: 0,
             tp_base_pri: 0,
+            tp_delta_pri: 0,
             dw_flags: 0,
         };
 
@@ -501,14 +527,36 @@ impl ThreadFreezer {
                 if belongs_here && !is_self {
                     let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
                     if handle != 0 {
-                        unsafe { SuspendThread(handle) };
-                        threads.push(handle);
+                        let previous = unsafe { SuspendThread(handle) };
+                        if previous == u32::MAX {
+                            let err = unsafe { GetLastError() };
+                            diag::log_line(&format!(
+                                "engine_hook: SuspendThread tid={} failed err={err}",
+                                entry.th32_thread_id
+                            ));
+                            unsafe { CloseHandle(handle) };
+                        } else {
+                            threads.push(handle);
+                        }
+                    } else {
+                        let err = unsafe { GetLastError() };
+                        diag::log_line(&format!(
+                            "engine_hook: OpenThread tid={} failed err={err}",
+                            entry.th32_thread_id
+                        ));
                     }
                 }
                 if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
                     break;
                 }
             }
+        } else {
+            let err = unsafe { GetLastError() };
+            diag::log_line(&format!(
+                "engine_hook: Thread32First returned FALSE err={err} \
+                 (size={}, ожидалось 28)",
+                std::mem::size_of::<ThreadEntry32>()
+            ));
         }
 
         unsafe { CloseHandle(snapshot) };

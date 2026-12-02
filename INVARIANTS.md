@@ -15,9 +15,9 @@
 | Область | ID и определения |
 |---|---|
 | Кодек IPC v1 | [INV-GL-01](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01) |
-| Сессия адаптера | [INV-GL-02](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-02), [INV-GL-03](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) |
+| Сессия адаптера | [INV-GL-02](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-02), [INV-GL-03](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03), [INV-GL-28](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-28) |
 | Командная строка | [INV-GL-05](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05), [INV-GL-23](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-23) |
-| Тестовый клиент probe | [INV-GL-24](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-24) |
+| Тестовый клиент probe | [INV-GL-24](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-24), [INV-GL-27](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-27) |
 | Сборка комплекта | [INV-GL-06](scripts/INVARIANTS.md#inv-gl-06), [INV-GL-26](scripts/INVARIANTS.md#inv-gl-26) |
 | Проверка архитектуры | [INV-GL-13](native/INVARIANTS.md#inv-gl-13) |
 | Пусковой файл комплекта | [INV-GL-25](packaging/INVARIANTS.md#inv-gl-25) |

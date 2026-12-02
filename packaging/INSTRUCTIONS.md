@@ -220,11 +220,14 @@ dump=watch.log
 1. **Дамп probe** — `logs\watch-<дата-время>.log`. По строке на пакет:
    `t=<мс> IN|OUT stream=game flags=0xNN len=N hex=<байты>`.
 2. **Журнал прогона** — `logs\run-<дата-время>.log`: весь вывод шагов сценария.
-3. **Лог адаптера** — `%TEMP%\ghostline-adapter-<PID-l2>.log`. Здесь детальная
-   диагностика хука. Открыть:
+3. **Лог адаптера** — `logs\ghostline-adapter-<PID-l2>.log` рядом с комплектом
+   (адаптер получает каталог логов от `ghostline-ctl`). Здесь детальная
+   диагностика хука. Запасная копия той же записи — в
+   `%TEMP%\ghostline-adapter-<PID-l2>.log`, если каталог не передан или
+   недоступен. Открыть:
 
    ```text
-   notepad %TEMP%\ghostline-adapter-<PID-l2>.log
+   notepad logs\ghostline-adapter-<PID-l2>.log
    ```
 
 ### Как читать лог адаптера
@@ -241,8 +244,20 @@ engine_hook: prologues OK recv=0x... send=0x...
 engine_hook: <K> threads suspended for patching
 engine_hook: recv hooked trampoline=0x...
 engine_hook: send hooked trampoline=0x...
+engine_hook: patch verify recv=<true|false> send=<true|false>
 engine_hook: install done in <ms>
 ```
+
+**Подключение и разрыв probe:**
+
+```text
+client connected generation=<G> session=<...>
+client disconnected read_err=<E> session_ms=<ms>
+```
+
+`session_ms` — сколько жило подключение probe. **Малое** значение (единицы или
+десятки миллисекунд) означает, что probe оборвался почти сразу: прогон
+недействителен, и по `recv=0` **нельзя** судить о верности адреса тела.
 
 **Снимок перехвата (раз в секунду, пока адаптер жив):**
 
@@ -262,7 +277,10 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 | В логе видно | Что это значит | Что делать |
 |---|---|---|
 | `profile OK`, `prologues OK`, `recv hooked` | Хук успешно поставлен. | Ничего, это успех. |
-| `recv=0` после действий в игре | Адрес тела приёма неверен или слой не вызывается. | Прислать лог: уточним RVA. |
+| `patch verify recv=true send=true` | По адресам тел реально стоит `jmp` на детуры. | Это успех. |
+| `patch verify ...=false` | Патч не встал или перезаписан (античит или промах базы). | Хук нерабочий; прислать лог. |
+| `client disconnected ... session_ms=<мало>` | probe оборвался почти сразу — прогон недействителен. | Повторить; по `recv=0` вывод о слое **не делать**. |
+| `recv=0` при **живой** длинной сессии и действиях в игре | Адрес тела приёма неверен или слой не вызывается. | Прислать лог: уточним RVA. |
 | `recv>0`, но `resyncs>0` и `assembled_packets=0` | Байты не похожи на поток L2 (не тот слой / ещё зашифровано). | Прислать `prefix` из сэмплов. |
 | `assembled_packets>0`, `prefix` вида `len opcode ...` | **Слой верный**: хук снимает plaintext приёма. | Это цель прогона. |
 | `send>0` | Адрес тела `SendRawBunch` верен, детур вызывается. | Раскладка отправки — следующий шаг. |
@@ -292,7 +310,8 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 ### `ERR-GL-024` — таймаут
 - Загрузчик не успел (`loader did not finish in time`) — попробуйте ещё раз.
 - Канал не поднялся (`pipe did not become ready in time`) — вероятно, адаптер
-  загрузился, но хук не встал. Смотрите `%TEMP%\ghostline-adapter-<pid>.log`.
+  загрузился, но хук не встал. Смотрите `logs\ghostline-adapter-<pid>.log`
+  рядом с комплектом (запасной путь — `%TEMP%\ghostline-adapter-<pid>.log`).
 
 ### `attach` прошёл, но `pipe_ready=0`
 Дайте 1–2 секунды и повторите `status --pid <PID>`. Если остаётся `0` — хук,
@@ -329,7 +348,8 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 определилась). Тогда `PacketIn`/`PacketOut` не придут. Смотрите лог адаптера.
 
 ### Игра вылетела или зависла при `attach`
-Не продолжайте серию: закройте `l2.exe`. Пришлите `%TEMP%\ghostline-adapter-<pid>.log`.
+Не продолжайте серию: закройте `l2.exe`. Пришлите `logs\ghostline-adapter-<pid>.log`
+рядом с комплектом (`%TEMP%\ghostline-adapter-<pid>.log` — запасная копия).
 Хук снимается автоматически при падении, если успел встать; новый запуск клиента
 и `attach` безопасны.
 
@@ -340,7 +360,8 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 Чтобы принять решение о следующем шаге, пришлите:
 
 1. Полный вывод `ghostline-ctl.exe attach ...` (или `status`).
-2. `%TEMP%\ghostline-adapter-<PID-l2>.log` — целиком.
+2. `logs\ghostline-adapter-<PID-l2>.log` рядом с комплектом — целиком (та же
+   запись лежит в `%TEMP%\ghostline-adapter-<PID-l2>.log`).
 3. Дамп `watch.log` из `ghostline-probe`.
 4. Описание действий в игре с примерным временем (что и когда делали).
 

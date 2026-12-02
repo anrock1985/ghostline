@@ -107,6 +107,8 @@ mod win {
         bridge: Option<hook::runtime::EngineBridge>,
         /// Tick последней публикации диагностического снимка хуков в лог.
         last_debug_log_ms: u64,
+        /// Tick установления текущего соединения — для длительности сессии.
+        connected_ms: u64,
     }
 
     impl SessionState {
@@ -180,6 +182,7 @@ mod win {
                 mode,
                 bridge,
                 last_debug_log_ms: 0,
+                connected_ms: 0,
             };
 
             let mut connected = false;
@@ -200,6 +203,7 @@ mod win {
                         let tick = unsafe { GetTickCount64() } as u32;
                         state.session_id = (pid.rotate_left(7) ^ tick ^ state.generation).max(1);
                         state.event_seq = 0;
+                        state.connected_ms = unsafe { GetTickCount64() };
                         log_line(&format!(
                             "client connected generation={} session={:08x}",
                             state.generation, state.session_id
@@ -254,7 +258,11 @@ mod win {
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
-                    log_line(&format!("client disconnected read_err={err}"));
+                    let elapsed = unsafe { GetTickCount64() }.saturating_sub(state.connected_ms);
+                    log_line(&format!(
+                        "client disconnected read_err={err} session_ms={elapsed} \
+                         (короткая сессия = probe оборвался сразу после подключения)"
+                    ));
                     unsafe { DisconnectNamedPipe(pipe) };
                     connected = false;
                     continue;
@@ -476,6 +484,31 @@ pub extern "C" fn GhostlineSetBackend(mode: u32) -> u32 {
     let recognized = BackendMode::from_code(mode).to_code() == mode;
     REQUESTED_BACKEND.store(mode, std::sync::atomic::Ordering::SeqCst);
     if recognized { 0 } else { 4 }
+}
+
+/// Задаёт каталог диагностического лога до [`GhostlineInit`].
+///
+/// Вызывается лоадером в целевом процессе. Каталог — это папка `logs` рядом с
+/// комплектом; адаптер пишет туда `ghostline-adapter-<pid>.log`. Если каталог не
+/// передан, лог по-прежнему пишется в `%TEMP%` (обратная совместимость и ручной
+/// запуск). Возврат: `0` — принято (в том числе пустой путь: остаётся `%TEMP%`).
+#[unsafe(no_mangle)]
+pub extern "C" fn GhostlineSetLogDir(dir: *const c_void) -> u32 {
+    if dir.is_null() {
+        return 0;
+    }
+    // Лоадер передаёт строку в кодировке UTF-16 (см. loader_x86.c).
+    let mut len = 0_usize;
+    unsafe {
+        let wide = dir as *const u16;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(wide, len);
+        let text = String::from_utf16_lossy(slice);
+        diag::set_log_dir(&text);
+    }
+    0
 }
 
 #[unsafe(no_mangle)]

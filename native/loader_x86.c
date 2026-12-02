@@ -96,8 +96,8 @@ static BOOL find_remote_adapter(
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc != 3 && argc != 4) {
-        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH> [BACKEND_MODE]\n");
+    if (argc < 3 || argc > 5) {
+        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH> [BACKEND_MODE] [LOG_DIR]\n");
         return 2;
     }
     wchar_t *end = NULL;
@@ -107,13 +107,14 @@ int wmain(int argc, wchar_t **argv)
         return 2;
     }
     DWORD backend_mode = 0;
-    if (argc == 4) {
+    if (argc >= 4) {
         backend_mode = wcstoul(argv[3], &end, 10);
         if (end == argv[3] || *end != L'\0') {
             printf("Invalid backend mode\n");
             return 2;
         }
     }
+    const wchar_t *log_dir = argc >= 5 ? argv[4] : NULL;
     wchar_t abs_path[MAX_PATH];
     if (GetFullPathNameW(argv[2], MAX_PATH, abs_path, NULL) == 0) {
         printf("GetFullPathNameW failed: %lu\n", GetLastError());
@@ -220,15 +221,39 @@ int wmain(int argc, wchar_t **argv)
         return 1;
     }
     FARPROC local_set_backend = GetProcAddress(local_module, "GhostlineSetBackend");
+    FARPROC local_set_log_dir = GetProcAddress(local_module, "GhostlineSetLogDir");
     const DWORD init_rva = (DWORD)((BYTE *)local_init - (BYTE *)local_module);
     const DWORD set_backend_rva = local_set_backend != NULL
         ? (DWORD)((BYTE *)local_set_backend - (BYTE *)local_module)
         : 0;
+    const DWORD set_log_dir_rva = local_set_log_dir != NULL
+        ? (DWORD)((BYTE *)local_set_log_dir - (BYTE *)local_module)
+        : 0;
     FreeLibrary(local_module);
+
+    // Передать каталог логов до GhostlineInit: адаптер пишет туда
+    // ghostline-adapter-<pid>.log рядом с комплектом. Строка в UTF-16.
+    if (log_dir != NULL && set_log_dir_rva != 0) {
+        const size_t dir_bytes = (wcslen(log_dir) + 1) * sizeof(wchar_t);
+        void *remote_dir = VirtualAllocEx(process, NULL, dir_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (remote_dir != NULL) {
+            if (WriteProcessMemory(process, remote_dir, log_dir, dir_bytes, NULL)) {
+                const DWORD remote_set_log_dir = remote_base + set_log_dir_rva;
+                HANDLE dir_thread = CreateRemoteThread(process, NULL, 0,
+                    (LPTHREAD_START_ROUTINE)(uintptr_t)remote_set_log_dir,
+                    remote_dir, 0, NULL);
+                if (dir_thread != NULL) {
+                    WaitForSingleObject(dir_thread, 15000);
+                    CloseHandle(dir_thread);
+                }
+            }
+            VirtualFreeEx(process, remote_dir, 0, MEM_RELEASE);
+        }
+    }
 
     // Передать режим бэкенда до GhostlineInit (03 §3.3): переменная окружения
     // внутри уже запущенного l2.exe недоступна.
-    if (argc == 4 && set_backend_rva != 0) {
+    if (argc >= 4 && set_backend_rva != 0) {
         const DWORD remote_set_backend = remote_base + set_backend_rva;
         HANDLE set_thread = CreateRemoteThread(process, NULL, 0,
             (LPTHREAD_START_ROUTINE)(uintptr_t)remote_set_backend,

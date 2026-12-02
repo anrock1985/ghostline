@@ -5,10 +5,17 @@
 //! не нужно склеивать кадры из потока. Клиент открывает пайп в том же
 //! message-режиме.
 //!
-//! Чтение выполняется через **overlapped I/O** с таймаутом: иначе блокирующий
-//! `ReadFile` на тихом канале не даст сработать `--duration-ms` и отправить
-//! очередной `Ping`. По истечении таймаута `recv` возвращает ошибку
-//! `WouldBlock`, и цикл наблюдения продолжается.
+//! # Почему чтение делает отдельный поток
+//!
+//! Изначально чтение выполнялось через overlapped I/O с таймаутом, но на живом
+//! прогоне это оказалось хрупким: `OVERLAPPED` должен оставаться по стабильному
+//! адресу до завершения операции, а общее событие накапливало сигналы после
+//! `CancelIoEx`. Оба дефекта давали `ERROR_IO_INCOMPLETE` (996) при возврате
+//! `GetOverlappedResult`, и наблюдение прерывалось.
+//!
+//! Теперь читает выделенный поток **блокирующим** `ReadFile`, а [`Transport::recv`]
+//! забирает готовые кадры из канала с таймаутом 200 мс. Так соблюдаются
+//! `--duration-ms` и периодический `Ping`, а вся работа с `OVERLAPPED` исчезает.
 //!
 //! На не-Windows платформе клиент недоступен: [`PipeTransport::connect`]
 //! возвращает понятную ошибку, а ядро наблюдения всё равно тестируется на хосте
@@ -22,6 +29,33 @@ pub fn pipe_name(pid: u32) -> String {
     ghostline_proto::pipe_name_for_pid(pid)
 }
 
+/// Что означает ошибка `ReadFile` на клиенте именованного пайпа.
+///
+/// Классификация вынесена из платформенного модуля, чтобы её можно было
+/// протестировать на хосте: путаница «нет данных сейчас» и «канал закрыт»
+/// обрывала живой прогон (probe отпадал сразу после `Hello`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// Данных сейчас нет — повторить чтение (`ERROR_NO_DATA`).
+    NoData,
+    /// Канал закрыт другой стороной (`ERROR_BROKEN_PIPE`/`ERROR_PIPE_NOT_CONNECTED`).
+    Closed,
+    /// Прочая ошибка ввода-вывода.
+    Fatal,
+}
+
+/// `ERROR_NO_DATA` (232) — «данных нет сейчас». Сервер создаёт пайп в режиме
+/// `PIPE_NOWAIT`, поэтому клиентский `ReadFile` возвращает её вместо ожидания; это
+/// **не** конец канала. EOF — только `ERROR_BROKEN_PIPE` (109) и
+/// `ERROR_PIPE_NOT_CONNECTED` (233).
+pub fn classify_read_error(err: u32) -> ReadOutcome {
+    match err {
+        232 => ReadOutcome::NoData,
+        109 | 233 => ReadOutcome::Closed,
+        _ => ReadOutcome::Fatal,
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -29,17 +63,18 @@ mod imp {
     use ghostline_proto::MAX_FRAME_LEN;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const INVALID_HANDLE_VALUE: isize = -1;
     const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
-    const INFINITE: u32 = 0xFFFF_FFFF;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 258;
-    const ERROR_IO_PENDING: u32 = 997;
+
+    /// Таймаут одного чтения из канала: достаточно мал, чтобы цикл успевал
+    /// проверять дедлайн и слать `Ping`, но не крутился вхолостую.
+    const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -57,22 +92,15 @@ mod imp {
             buffer: *mut u8,
             to_read: u32,
             read: *mut u32,
-            overlapped: *mut Overlapped,
+            overlapped: *mut c_void,
         ) -> i32;
         fn WriteFile(
             handle: isize,
             buffer: *const u8,
             to_write: u32,
             written: *mut u32,
-            overlapped: *mut Overlapped,
+            overlapped: *mut c_void,
         ) -> i32;
-        fn GetOverlappedResult(
-            handle: isize,
-            overlapped: *const Overlapped,
-            transferred: *mut u32,
-            wait: i32,
-        ) -> i32;
-        fn CancelIoEx(handle: isize, overlapped: *const Overlapped) -> i32;
         fn CloseHandle(handle: isize) -> i32;
         fn WaitNamedPipeW(name: *const u16, timeout_ms: u32) -> i32;
         fn SetNamedPipeHandleState(
@@ -81,51 +109,18 @@ mod imp {
             max_collection_count: *mut u32,
             collect_timeout: *mut u32,
         ) -> i32;
-        fn CreateEventW(
-            security: *mut c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> isize;
-        fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
         fn GetLastError() -> u32;
     }
 
-    /// `OVERLAPPED` — раскладка зависит от разрядности (`ULONG_PTR`), поэтому
-    /// поля описаны через `usize`/`isize`.
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset_union: usize,
-        event: isize,
-    }
-
-    impl Overlapped {
-        fn zeroed() -> Self {
-            Self {
-                internal: 0,
-                internal_high: 0,
-                offset_union: 0,
-                event: 0,
-            }
-        }
-    }
-
-    /// Транспорт поверх клиента именованного пайпа (message-mode, overlapped).
+    /// Транспорт поверх клиента именованного пайпа (message-mode).
     pub struct PipeTransport {
         handle: isize,
-        read_event: isize,
-        read_buffer: Vec<u8>,
+        frames: mpsc::Receiver<io::Result<Vec<u8>>>,
     }
-
-    /// Таймаут одного чтения: достаточно мал, чтобы цикл успевал проверять
-    /// дедлайн и слать `Ping`, но не крутился вхолостую.
-    const READ_TIMEOUT_MS: u32 = 200;
 
     impl PipeTransport {
         /// Открывает уже созданный пайп адаптера, ожидая его готовности до
-        /// `ready_timeout`.
+        /// `ready_timeout`. Чтение уходит в отдельный поток.
         pub fn connect(pid: u32, ready_timeout: Duration) -> io::Result<Self> {
             let name = pipe_name(pid);
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -144,7 +139,7 @@ mod imp {
                     0,
                     ptr::null_mut(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    0,
                     0,
                 )
             };
@@ -164,87 +159,72 @@ mod imp {
                 return Err(err);
             }
 
-            let read_event = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
-            if read_event == 0 {
-                let err = io::Error::last_os_error();
-                unsafe { CloseHandle(handle) };
-                return Err(err);
-            }
-
-            Ok(Self {
-                handle,
-                read_event,
-                read_buffer: vec![0_u8; MAX_FRAME_LEN],
-            })
-        }
-
-        /// Исход `ReadFile`: либо данные уже готовы (синхронное завершение),
-        /// либо операция поставлена в очередь и ждёт `read_event`.
-        fn begin_read(&mut self) -> io::Result<ReadStart> {
-            let mut overlapped = Overlapped::zeroed();
-            overlapped.event = self.read_event;
-            let mut read = 0_u32;
-            let capacity = self.read_buffer.len() as u32;
-            let ok = unsafe {
-                ReadFile(
-                    self.handle,
-                    self.read_buffer.as_mut_ptr(),
-                    capacity,
-                    &mut read,
-                    &mut overlapped,
-                )
-            };
-            if ok != 0 {
-                // Прочитано синхронно, до постановки в очередь.
-                return Ok(ReadStart::Ready(read as usize));
-            }
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-            // Событие создано auto-reset — начинаем с чистого состояния.
-            unsafe { WaitForSingleObject(self.read_event, 0) };
-            Ok(ReadStart::Pending(overlapped))
-        }
-
-        fn finish_read(&mut self, overlapped: &Overlapped, out: &mut Vec<u8>) -> io::Result<usize> {
-            let mut transferred = 0_u32;
-            let ok = unsafe {
-                GetOverlappedResult(self.handle, overlapped, &mut transferred, 0)
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            out.clear();
-            out.extend_from_slice(&self.read_buffer[..transferred as usize]);
-            Ok(transferred as usize)
-        }
-
-        fn take_ready(&mut self, count: usize, out: &mut Vec<u8>) -> io::Result<usize> {
-            out.clear();
-            out.extend_from_slice(&self.read_buffer[..count]);
-            Ok(count)
+            let (sender, frames) = mpsc::channel();
+            spawn_reader(handle, sender);
+            Ok(Self { handle, frames })
         }
     }
 
-    /// Результат запуска overlapped-чтения.
-    enum ReadStart {
-        /// Данные уже прочитаны синхронно.
-        Ready(usize),
-        /// Операция в очереди; ждём `read_event`.
-        Pending(Overlapped),
+    /// Поток-читатель: блокирующий `ReadFile` в цикле, готовые кадры — в канал.
+    ///
+    /// Поток не владеет дескриптором (его закрывает [`PipeTransport`] при
+    /// выгрузке), поэтому завершается сам, когда `ReadFile` вернёт ошибку
+    /// закрытия. Если приёмник канала пропал, поток тоже останавливается.
+    ///
+    /// `ERROR_NO_DATA` (232) — это **не** конец канала, а «данных сейчас нет»:
+    /// сервер создаёт пайп в неблокирующем режиме (`PIPE_NOWAIT`), поэтому
+    /// клиентский `ReadFile` может вернуть 232 вместо того, чтобы ждать. Если
+    /// принять 232 за EOF, наблюдение оборвётся сразу после `Hello` — именно это
+    /// произошло в живом прогоне, где probe «успел подключиться и тут же отпал».
+    /// Поэтому 232 — повтор с короткой паузой, а EOF — только 109/233.
+    fn spawn_reader(handle: isize, sender: mpsc::Sender<io::Result<Vec<u8>>>) {
+        thread::spawn(move || {
+            let mut buffer = vec![0_u8; MAX_FRAME_LEN];
+            loop {
+                let mut read = 0_u32;
+                let ok = unsafe {
+                    ReadFile(
+                        handle,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut read,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    match classify_read_error(err) {
+                        ReadOutcome::NoData => {
+                            // Данных нет прямо сейчас — это не конец канала.
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        ReadOutcome::Closed => {
+                            let _ = sender.send(Ok(Vec::new()));
+                            break;
+                        }
+                        ReadOutcome::Fatal => {
+                            let _ = sender.send(Err(io::Error::from_raw_os_error(err as i32)));
+                            break;
+                        }
+                    }
+                }
+                // Успешное чтение нулевой длины означает закрытие канала.
+                if read == 0 {
+                    let _ = sender.send(Ok(Vec::new()));
+                    break;
+                }
+                if sender.send(Ok(buffer[..read as usize].to_vec())).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     impl Transport for PipeTransport {
         fn send(&mut self, frame: &[u8]) -> io::Result<()> {
-            // Запись тоже overlapped: ждём её завершения, но не бесконечно.
-            let mut overlapped = Overlapped::zeroed();
-            let write_event = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
-            if write_event == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            overlapped.event = write_event;
-
+            // Запись синхронная: адаптер читает постоянно, поэтому блокировка
+            // краткая. Отдельного потока для отправки не требуется.
             let mut written = 0_u32;
             let ok = unsafe {
                 WriteFile(
@@ -252,74 +232,42 @@ mod imp {
                     frame.as_ptr(),
                     frame.len() as u32,
                     &mut written,
-                    &mut overlapped,
+                    ptr::null_mut(),
                 )
             };
-            let result = if ok != 0 {
-                Ok(written as usize)
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if written as usize == frame.len() {
+                Ok(())
             } else {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_IO_PENDING {
-                    Err(io::Error::from_raw_os_error(err as i32))
-                } else {
-                    match unsafe { WaitForSingleObject(write_event, INFINITE) } {
-                        WAIT_OBJECT_0 => {
-                            let mut transferred = 0_u32;
-                            let done = unsafe {
-                                GetOverlappedResult(self.handle, &overlapped, &mut transferred, 0)
-                            };
-                            if done != 0 {
-                                Ok(transferred as usize)
-                            } else {
-                                Err(io::Error::last_os_error())
-                            }
-                        }
-                        _ => {
-                            unsafe { CancelIoEx(self.handle, &overlapped) };
-                            Err(io::Error::last_os_error())
-                        }
-                    }
-                }
-            };
-            unsafe { CloseHandle(write_event) };
-
-            match result {
-                Ok(n) if n == frame.len() => Ok(()),
-                Ok(n) => Err(io::Error::new(
+                Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    format!("short pipe write: {n}/{}", frame.len()),
-                )),
-                Err(err) => Err(err),
+                    format!("short pipe write: {written}/{}", frame.len()),
+                ))
             }
         }
 
         fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
-            let overlapped = match self.begin_read() {
-                Ok(ReadStart::Ready(count)) => return self.take_ready(count, out),
-                Ok(ReadStart::Pending(overlapped)) => overlapped,
-                Err(err) => return Err(err),
-            };
-
-            match unsafe { WaitForSingleObject(self.read_event, READ_TIMEOUT_MS) } {
-                WAIT_OBJECT_0 => self.finish_read(&overlapped, out),
-                WAIT_TIMEOUT => {
-                    unsafe { CancelIoEx(self.handle, &overlapped) };
+            match self.frames.recv_timeout(READ_TIMEOUT) {
+                Ok(Ok(frame)) => {
+                    out.clear();
+                    out.extend_from_slice(&frame);
+                    Ok(frame.len())
+                }
+                Ok(Err(err)) => Err(err),
+                Err(RecvTimeoutError::Timeout) => {
                     Err(io::Error::new(io::ErrorKind::WouldBlock, "read timeout"))
                 }
-                _ => {
-                    unsafe { CancelIoEx(self.handle, &overlapped) };
-                    Err(io::Error::last_os_error())
-                }
+                Err(RecvTimeoutError::Disconnected) => Ok(0),
             }
         }
     }
 
     impl Drop for PipeTransport {
         fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.read_event);
-                CloseHandle(self.handle);
-            }
+            // Закрытие дескриптора разблокирует поток-читатель.
+            unsafe { CloseHandle(self.handle) };
         }
     }
 }
@@ -353,3 +301,17 @@ mod imp {
 }
 
 pub use imp::PipeTransport;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_read_error_treats_no_data_as_retry_not_eof() {
+        // Ключевой регресс: 232 — «данных нет сейчас», а не конец канала.
+        assert_eq!(classify_read_error(232), ReadOutcome::NoData);
+        assert_eq!(classify_read_error(109), ReadOutcome::Closed);
+        assert_eq!(classify_read_error(233), ReadOutcome::Closed);
+        assert_eq!(classify_read_error(5), ReadOutcome::Fatal);
+    }
+}
