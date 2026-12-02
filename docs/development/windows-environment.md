@@ -15,26 +15,44 @@
 
 ## Сборка и тесты
 
-Windows-комплект включает x86-адаптер и загрузчик, а также x64-версию CLI. Скрипт явно задаёт цель `i686-pc-windows-gnu` для адаптера, а CLI собирает для активного тулчейна. На ARM64 используйте `stable-x86_64-pc-windows-msvc`, чтобы получить x64-версию CLI. [Манифест Rust](../../Cargo.toml) · [Скрипт сборки](../../scripts/build-windows.sh)
+Windows-комплект включает x86-адаптер и загрузчик, x64-версии CLI `ghostline-ctl` и тестового клиента `ghostline-probe`. Скрипт явно задаёт цель `i686-pc-windows-gnu` для адаптера. На Windows CLI и probe собираются активным тулчейном (получается `.exe` без внешнего линкера); на macOS/Linux они кросс-собираются под `x86_64-pc-windows-gnu`, и тогда нужен `x86_64-w64-mingw32-gcc`. [Манифест Rust](../../Cargo.toml) · [Скрипт сборки](../../scripts/build-windows.sh)
+
+### Вариант A. Собрать на Windows (в гостевой системе)
 
 После установки rustup откройте новое окно PowerShell. Из корня репозитория выполните:
 
 ```powershell
-rustup toolchain install stable-x86_64-pc-windows-msvc
-rustup target add i686-pc-windows-gnu --toolchain stable-x86_64-pc-windows-msvc
-cargo +stable-x86_64-pc-windows-msvc test --workspace --locked
+rustup toolchain install stable
+rustup target add i686-pc-windows-gnu
+cargo test --workspace --locked
 ```
 
-В терминале **MSYS2 MINGW32** обновите пакеты командой `pacman -Syu`. Если MSYS2 попросит перезапустить терминал, откройте его снова и повторите обновление. Затем выполните из корня репозитория:
+В терминале **MSYS2 MINGW64** (не MINGW32 — там только 32-битный GCC) обновите пакеты командой `pacman -Syu`. Если MSYS2 попросит перезапустить терминал, откройте его снова и повторите обновление. Затем установите 32-битный компилятор и соберите комплект из корня репозитория:
 
 ```bash
 pacman -S mingw-w64-i686-gcc
 export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
 i686-w64-mingw32-gcc --version
-RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc bash scripts/build-windows.sh
+bash scripts/build-windows.sh
 ```
 
-MSYS2 по умолчанию сокращает унаследованный `PATH`. Строка `export PATH` добавляет Cargo, установленный через rustup. При успешной сборке в `dist/` появятся `ghostline_adapter_x86.dll`, `ghostline-loader-x86.exe` и `ghostline-ctl.exe`. [Как MSYS2 формирует `PATH`](https://www.msys2.org/wiki/MSYS2-introduction/#path) · [Выбор тулчейна в rustup](https://rust-lang.github.io/rustup/overrides.html)
+MSYS2 по умолчанию сокращает унаследованный `PATH`. Строка `export PATH` добавляет Cargo, установленный через rustup. При успешной сборке комплект появится в `builds/stage1-windows/<версия>/` и будет содержать `ghostline_adapter_x86.dll`, `ghostline-loader-x86.exe`, `ghostline-ctl.exe`, `ghostline-probe.exe`, пусковые файлы `run-stage1.cmd`/`run-stage1.ps1`, а также `INSTRUCTIONS.md`, `README.md`, `BUILD-INFO.txt` и `SHA256SUMS.txt`. [Как MSYS2 формирует `PATH`](https://www.msys2.org/wiki/MSYS2-introduction/#path)
+
+### Вариант B. Собрать на macOS/Linux и перенести
+
+Соберите комплект на хосте с `i686-w64-mingw32-gcc` и `x86_64-w64-mingw32-gcc`:
+
+```bash
+bash scripts/build-windows.sh
+```
+
+Комплект публикуется в `builds/stage1-windows/<версия>/`. При изменении состава или бинарников выпускается новая версия — задайте её явно:
+
+```bash
+BUNDLE_VERSION=0.2.0 bash scripts/build-windows.sh
+```
+
+Скопируйте **всё** содержимое этого каталога в одну папку на Windows (например, `C:\Bot\ghostline`). Файлы должны лежать рядом: `ghostline-ctl.exe` ищет `ghostline-loader-x86.exe` и `ghostline_adapter_x86.dll` в своём каталоге, а `run-stage1.cmd` — файлы комплекта. · [Выбор тулчейна в rustup](https://rust-lang.github.io/rustup/overrides.html)
 
 ## Проверка статического сборщика
 

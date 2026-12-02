@@ -17,5 +17,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostline-probe"
+version = "0.1.0"
+dependencies = [
+ "ghostline-proto",
+]
+
+[[package]]
 name = "ghostline-proto"
 version = "0.1.0"

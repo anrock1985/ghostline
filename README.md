@@ -25,7 +25,9 @@ Ghostline связывает `eidolon` с локальным 32-битным к�
 | [ghostline-adapter](crates/ghostline-adapter/README.md) | Rust-адаптер (`cdylib`, x86/x64) для клиентского процесса и серверной стороны Named Pipe |
 | [ghostline-ctl](crates/ghostline-ctl/README.md) | CLI-утилита управления подключением (`attach`, `status`, `version`, вывод `key=value` / `--json`) |
 | `native/loader_x86.c` | Нативный 32-битный загрузчик адаптера (вынесен из стенда этапа 0) |
-| `scripts/build-windows.sh` | Скрипт сборки Windows-комплекта (`x86` адаптер и загрузчик + `x64` CLI) с автопробой `_Unwind_Resume` |
+| `scripts/build-windows.sh` | Скрипт сборки Windows-комплекта (`x86` адаптер и загрузчик + `x64` CLI и probe) с автопробой `_Unwind_Resume` |
+| [packaging/INSTRUCTIONS.md](packaging/INSTRUCTIONS.md) | Инструкция для переносимого комплекта: запуск, ожидаемые результаты, разбор сигналов и проблем |
+| [packaging/](packaging/README.md) | Пусковые файлы приёмочного прогона (`run-stage1.cmd`/`.ps1`) и инструкция |
 | [Инварианты](INVARIANTS.md) | Общий контракт и указатель гарантий рядом с реализацией, тестами и сценариями |
 
 ---
@@ -36,11 +38,19 @@ Ghostline связывает `eidolon` с локальным 32-битным к�
 cargo test --workspace --locked
 ```
 
-Проверка сборки Windows-комплекта (в MSYS2 / Git Bash с установленными `i686-w64-mingw32-gcc` и таргетом `i686-pc-windows-gnu`):
+Проверка сборки Windows-комплекта (в MSYS2 / Git Bash с установленными `i686-w64-mingw32-gcc` и `x86_64-w64-mingw32-gcc`):
 
 ```bash
 bash scripts/build-windows.sh
 ```
+
+Комплект публикуется в `builds/stage1-windows/<версия>/` с `README.md`, `BUILD-INFO.txt` и `SHA256SUMS.txt`. Если нужно выпустить новую версию явно, задайте `BUNDLE_VERSION`:
+
+```bash
+BUNDLE_VERSION=0.2.0 bash scripts/build-windows.sh
+```
+
+Приёмочный прогон на Windows выполняется двойным щелчком по `run-stage1.cmd` из комплекта; подробности — в [packaging/INSTRUCTIONS.md](packaging/INSTRUCTIONS.md).
 
 ---
 

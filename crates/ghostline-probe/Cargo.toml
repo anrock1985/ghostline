@@ -1,0 +1,8 @@
+[package]
+name = "ghostline-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ghostline-proto = { path = "../ghostline-proto" }

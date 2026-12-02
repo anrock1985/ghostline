@@ -1,19 +1,21 @@
 //! Client-side DLL adapter implementing the `ghostline` v1 Named Pipe server (`magic = 0x2501`).
 
-use ghostline_proto::{
-    ABI_VERSION, CAP_VISIBLE_MARKER, CAP_WINDOW_EVENTS, ErrorCode, FrameHeader, MAX_FRAME_LEN,
-    Message, PROTOCOL_VERSION, pipe_name_for_pid,
-};
+use ghostline_proto::{ABI_VERSION, PROTOCOL_VERSION};
 use std::ffi::c_void;
 use std::sync::{Mutex, Once};
+
+pub mod backend;
+pub mod diag;
+pub mod hook;
+
+use backend::BackendMode;
 
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::fs::OpenOptions;
-    use std::io::Write;
+    use crate::backend::BackendMode;
+    use ghostline_proto::{ErrorCode, FrameHeader, MAX_FRAME_LEN, Message, pipe_name_for_pid};
     use std::ptr::{null, null_mut};
-    use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
 
@@ -23,7 +25,6 @@ mod win {
     const PIPE_NOWAIT: u32 = 1;
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
-    const ERROR_PIPE_LISTENING: u32 = 536;
     const ERROR_NO_DATA: u32 = 232;
 
     #[link(name = "kernel32")]
@@ -68,18 +69,9 @@ mod win {
         fn GetWindowTextW(hwnd: *mut c_void, text: *mut u16, max_count: i32) -> i32;
     }
 
-    static LOG_PATH: OnceLock<String> = OnceLock::new();
-
+    /// Делегирует в общий диагностический лог `crate::diag` (единая точка).
     fn log_line(msg: &str) {
-        let path = LOG_PATH.get_or_init(|| {
-            let pid = unsafe { GetCurrentProcessId() };
-            let temp = std::env::var("TEMP").unwrap_or_else(|_| ".".to_owned());
-            format!(r"{temp}\ghostline-adapter-{pid}.log")
-        });
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let tick = unsafe { GetTickCount64() };
-            let _ = writeln!(f, "[{tick}] {msg}");
-        }
+        crate::diag::log_line(msg);
     }
 
     fn utf16z(s: &str) -> Vec<u16> {
@@ -111,9 +103,28 @@ mod win {
         minimized: bool,
         focused: bool,
         original_title: String,
+        mode: BackendMode,
+        bridge: Option<hook::runtime::EngineBridge>,
+        /// Tick последней публикации диагностического снимка хуков в лог.
+        last_debug_log_ms: u64,
     }
 
-    pub fn spawn_server(hwnd_val: usize) {
+    impl SessionState {
+        /// Способности, которые адаптер реально предоставляет в этом состоянии.
+        ///
+        /// Игровые флаги появляются только когда хук действительно установлен
+        /// (`INV-GL-09`, `03` §5.4): режим может быть `engine_packet`, но профиль
+        /// не совпасть или база не определиться — тогда честно отдаём `none`.
+        fn capabilities(&self) -> u32 {
+            if self.bridge.is_some() {
+                self.mode.capabilities()
+            } else {
+                backend::BackendMode::None.capabilities()
+            }
+        }
+    }
+
+    pub fn spawn_server(hwnd_val: usize, mode: BackendMode) {
         thread::spawn(move || {
             let pid = unsafe { GetCurrentProcessId() };
             let pipe_str = pipe_name_for_pid(pid);
@@ -149,6 +160,15 @@ mod win {
                 "started pipe={pipe_str} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}"
             ));
 
+            let (bridge, bridge_error) = install_bridge(mode);
+            log_line(&format!(
+                "backend mode={mode:?} code={} engine_hooks={} error={:?} log={}",
+                mode.to_code(),
+                bridge.is_some(),
+                bridge_error,
+                crate::diag::log_path()
+            ));
+
             let mut state = SessionState {
                 generation: 0,
                 session_id: 0,
@@ -157,12 +177,20 @@ mod win {
                 minimized: unsafe { IsIconic(hwnd) != 0 },
                 focused: unsafe { GetForegroundWindow() == hwnd },
                 original_title,
+                mode,
+                bridge,
+                last_debug_log_ms: 0,
             };
 
             let mut connected = false;
             let mut buf = vec![0_u8; MAX_FRAME_LEN];
 
             loop {
+                // Пока решение не стабилизировано — периодический подробный
+                // снимок счётчиков и сэмплов перехвата в лог, независимо от
+                // того, подключён ли probe.
+                log_hook_diagnostics(&mut state);
+
                 if !connected {
                     let rc = unsafe { ConnectNamedPipe(pipe, null_mut()) };
                     let err = unsafe { GetLastError() };
@@ -176,9 +204,8 @@ mod win {
                             "client connected generation={} session={:08x}",
                             state.generation, state.session_id
                         ));
-                    } else if err != ERROR_PIPE_LISTENING {
-                        thread::sleep(Duration::from_millis(10));
                     } else {
+                        // Не подключено или ошибка ожидания — короткая пауза и повтор.
                         thread::sleep(Duration::from_millis(10));
                     }
                     continue;
@@ -201,6 +228,13 @@ mod win {
                         connected = false;
                         continue;
                     }
+                }
+
+                // Публикация накопленных наблюдений движка (PacketIn/PacketOut).
+                if !publish_observed(pipe, &mut state) {
+                    unsafe { DisconnectNamedPipe(pipe) };
+                    connected = false;
+                    continue;
                 }
 
                 // Non-blocking read of incoming request frames.
@@ -259,7 +293,7 @@ mod win {
             Message::Hello { .. } => Message::HelloAck {
                 protocol: PROTOCOL_VERSION,
                 abi: ABI_VERSION,
-                capabilities: CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER,
+                capabilities: state.capabilities(),
                 host_pid: pid,
                 generation: state.generation,
                 session_id: state.session_id,
@@ -287,11 +321,9 @@ mod win {
                 generation: state.generation,
                 session_id: state.session_id,
             },
-            Message::SendPacket { .. } => Message::Error {
-                error_code: ErrorCode::CapabilityNotSupported as u32,
-                related_seq: header.seq,
-                message: "CAP_SEND_PACKET not yet attached for this build".to_owned(),
-            },
+            Message::SendPacket { pkt_flags, raw, .. } => {
+                handle_send_packet(state, pkt_flags, raw, header.seq)
+            }
             _ => Message::Error {
                 error_code: ErrorCode::UnsupportedKind as u32,
                 related_seq: header.seq,
@@ -299,6 +331,101 @@ mod win {
             },
         };
         write_frame(pipe, &reply, header.seq)
+    }
+
+    /// Периодически пишет подробный снимок диагностики перехвата в лог.
+    ///
+    /// Пока решение не стабилизировано, это позволяет видеть в логе адаптера
+    /// счётчики вызовов, темп, последние аргументы и сэмплы заголовков пакетов,
+    /// не подключаясь к Pipe. Пишется не чаще раза в секунду.
+    fn log_hook_diagnostics(state: &mut SessionState) {
+        let Some(bridge) = state.bridge.as_ref() else {
+            return;
+        };
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(state.last_debug_log_ms) < 1000 {
+            return;
+        }
+        state.last_debug_log_ms = now;
+        let snapshot = bridge.debug_snapshot();
+        for line in snapshot.lines() {
+            log_line(&format!("hooks: {line}"));
+        }
+    }
+
+    /// Собирает и отправляет часть накопленных наблюдений движка.
+    ///
+    /// Возвращает `false`, если канал оборвался при записи. За один проход
+    /// отправляется ограниченное число кадров, чтобы не вытеснить чтение
+    /// запросов (backpressure, `03` §6.4).
+    fn publish_observed(pipe: isize, state: &mut SessionState) -> bool {
+        let Some(bridge) = state.bridge.as_ref() else {
+            return true;
+        };
+
+        const MAX_PER_PASS: usize = 32;
+        for packet in bridge.ring_in().drain(MAX_PER_PASS) {
+            if !backend::fits_observed_frame(packet.raw.len()) {
+                // Пакет длиннее кадра наблюдения — отбрасываем с явным счётчиком.
+                state.event_seq = state.event_seq.wrapping_add(1);
+                continue;
+            }
+            state.event_seq = state.event_seq.wrapping_add(1);
+            let msg = hook::packet::packet_in(packet.tick_ms, packet.raw, packet.pkt_flags);
+            if !write_frame(pipe, &msg, state.event_seq) {
+                return false;
+            }
+        }
+
+        for packet in bridge.ring_out().drain(MAX_PER_PASS) {
+            if !backend::fits_observed_frame(packet.raw.len()) {
+                state.event_seq = state.event_seq.wrapping_add(1);
+                continue;
+            }
+            state.event_seq = state.event_seq.wrapping_add(1);
+            let msg = hook::packet::packet_out(packet.tick_ms, packet.raw, packet.pkt_flags);
+            if !write_frame(pipe, &msg, state.event_seq) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Обрабатывает запрос `SendPacket`. На этапе A канал исходящей отправки
+    /// ещё не подтверждён эхо-тестом (`03` §7.3), поэтому возвращаем понятную
+    /// ошибку, а не рискуем вызвать движок.
+    fn handle_send_packet(
+        state: &SessionState,
+        pkt_flags: u8,
+        raw: Vec<u8>,
+        seq: u32,
+    ) -> Message {
+        if state.bridge.is_none() {
+            return Message::Error {
+                error_code: ErrorCode::CapabilityNotSupported as u32,
+                related_seq: seq,
+                message: "CAP_SEND_PACKET not enabled (no engine backend)".to_owned(),
+            };
+        }
+        let _ = (pkt_flags, raw);
+        Message::Error {
+            error_code: ErrorCode::CapabilityNotSupported as u32,
+            related_seq: seq,
+            message: "engine_packet: send path pending echo-test".to_owned(),
+        }
+    }
+
+    /// Устанавливает бэкенд по режиму. Возвращает мост и текст ошибки, если
+    /// установить не удалось (тогда бэкенд остаётся диагностическим).
+    fn install_bridge(mode: BackendMode) -> (Option<hook::runtime::EngineBridge>, Option<String>) {
+        if !mode.hooks_engine() {
+            return (None, None);
+        }
+        match hook::runtime::EngineBridge::install() {
+            Ok(bridge) => (Some(bridge), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
     }
 
     #[allow(dead_code)]
@@ -311,9 +438,44 @@ mod win {
 static INIT: Once = Once::new();
 static INITIALIZED_HWND: Mutex<usize> = Mutex::new(0);
 
+/// Режим бэкенда, переданный лоадером через [`GhostlineSetBackend`] до
+/// [`GhostlineInit`] (`03` §3.3). Значение `NO_BACKEND_SET` означает «API не
+/// вызывался» — тогда используется отладочный fallback `GHOSTLINE_BACKEND`.
+static REQUESTED_BACKEND: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(NO_BACKEND_SET);
+
+/// Сентинел «режим не задан через API».
+const NO_BACKEND_SET: u32 = u32::MAX;
+
+/// Возвращает выбранный режим бэкенда: значение от API, иначе из окружения.
+/// На не-Windows не вызывается (сервер не стартует), но остаётся проверяемым.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn chosen_backend_mode() -> BackendMode {
+    let requested = REQUESTED_BACKEND.load(std::sync::atomic::Ordering::SeqCst);
+    if requested == NO_BACKEND_SET {
+        BackendMode::from_env()
+    } else {
+        BackendMode::from_code(requested)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn GhostlineVersion() -> u32 {
     ((ABI_VERSION as u32) << 16) | (PROTOCOL_VERSION as u32)
+}
+
+/// Задаёт режим бэкенда до [`GhostlineInit`] (`03` §3.3).
+///
+/// Вызывается лоадером в целевом процессе. Код режима — общий контракт
+/// `ghostline_proto::BACKEND_MODE_*`. Неизвестный код — безопасный отказ:
+/// сохраняем `none` и возвращаем `4` (профиль/режим не поддержан).
+///
+/// Возврат: `0` — принято, `4` — неизвестный режим (включён `none`).
+#[unsafe(no_mangle)]
+pub extern "C" fn GhostlineSetBackend(mode: u32) -> u32 {
+    let recognized = BackendMode::from_code(mode).to_code() == mode;
+    REQUESTED_BACKEND.store(mode, std::sync::atomic::Ordering::SeqCst);
+    if recognized { 0 } else { 4 }
 }
 
 #[unsafe(no_mangle)]
@@ -324,7 +486,7 @@ pub extern "C" fn GhostlineInit(hwnd: *mut c_void) -> u32 {
             *guard = hwnd_val;
         }
         #[cfg(windows)]
-        win::spawn_server(hwnd_val);
+        win::spawn_server(hwnd_val, chosen_backend_mode());
     });
     0
 }
@@ -338,5 +500,15 @@ mod tests {
         let v = GhostlineVersion();
         assert_eq!((v >> 16) as u16, ABI_VERSION);
         assert_eq!((v & 0xFFFF) as u16, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn set_backend_accepts_known_codes_and_rejects_unknown() {
+        let previous = REQUESTED_BACKEND.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(GhostlineSetBackend(ghostline_proto::BACKEND_MODE_ENGINE_PACKET), 0);
+        assert_eq!(chosen_backend_mode(), BackendMode::EnginePacket);
+        assert_eq!(GhostlineSetBackend(0xDEAD), 4);
+        assert_eq!(chosen_backend_mode(), BackendMode::None);
+        REQUESTED_BACKEND.store(previous, std::sync::atomic::Ordering::SeqCst);
     }
 }
