@@ -57,7 +57,7 @@ if (-not $EnginePath) {
 }
 
 # Модули, по которым узнаётся активная защита клиента.
-$protectionPattern = 'GameGuard|nProtect|XignCode|xigncode|SmartGuard|npgg|LGUARD|LameGuard|Strix|HackShield|Protect'
+$protectionPattern = 'GameGuard|nProtect|XignCode|xigncode|SmartGuard|npgg|npk|LGUARD|LameGuard|Strix|ASIML|HackShield|Protect'
 
 function Get-DumpbinPath {
     $command = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
