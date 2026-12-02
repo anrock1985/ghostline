@@ -22,6 +22,23 @@ pub const CAP_SEND_PACKET: u32 = 0x0010;
 pub const PKT_DECRYPTED: u8 = 0x01;
 pub const PKT_SYNTHETIC: u8 = 0x02;
 
+/// Код режима бэкенда `none` для `GhostlineSetBackend(mode: u32)` (`03` §3.3).
+pub const BACKEND_MODE_NONE: u32 = 0;
+/// Код режима бэкенда `engine_packet` (Вариант A).
+pub const BACKEND_MODE_ENGINE_PACKET: u32 = 1;
+
+/// Строковое имя режима бэкенда в его код для `ghostline-ctl attach --backend <name>`.
+///
+/// Неизвестное имя — `None`: опечатка не должна включать вмешательство в клиент
+/// (безопасный отказ, ср. `GHOSTLINE_BACKEND` в адаптере).
+pub fn backend_mode_code(name: &str) -> Option<u32> {
+    match name.trim() {
+        "none" => Some(BACKEND_MODE_NONE),
+        "engine_packet" => Some(BACKEND_MODE_ENGINE_PACKET),
+        _ => None,
+    }
+}
+
 pub fn pipe_name_for_pid(pid: u32) -> String {
     format!(r"\\.\pipe\ghostline-{pid}")
 }
@@ -831,5 +848,14 @@ mod tests {
     #[test]
     fn pipe_name_matches_contract() {
         assert_eq!(pipe_name_for_pid(26592), r"\\.\pipe\ghostline-26592");
+    }
+
+    #[test]
+    fn backend_mode_names_map_to_codes() {
+        assert_eq!(backend_mode_code("none"), Some(BACKEND_MODE_NONE));
+        assert_eq!(backend_mode_code("engine_packet"), Some(BACKEND_MODE_ENGINE_PACKET));
+        assert_eq!(backend_mode_code(" engine_packet "), Some(BACKEND_MODE_ENGINE_PACKET));
+        assert_eq!(backend_mode_code("engine_call"), None);
+        assert_eq!(backend_mode_code("typo"), None);
     }
 }

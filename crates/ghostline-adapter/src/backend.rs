@@ -1,0 +1,135 @@
+//! Выбор бэкенда адаптера и переносимые решения по кадрам.
+//!
+//! Режим задаётся переменной окружения `GHOSTLINE_BACKEND` (`00-plan.md`,
+//! «Key Decisions»): `none` — поведение этапа 0, `engine_packet` — Вариант A
+//! (in-process хук `Engine.dll`). Разбор режима не зависит от ОС и тестируется
+//! на хосте; установка хуков живёт в `hook::runtime` под `cfg(windows)`.
+
+use ghostline_proto::{
+    BACKEND_MODE_ENGINE_PACKET, BACKEND_MODE_NONE, CAP_PACKET_IN, CAP_PACKET_OUT, CAP_VISIBLE_MARKER,
+    CAP_WINDOW_EVENTS, MAX_FRAME_LEN, backend_mode_code,
+};
+
+/// Режим игрового бэкенда.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendMode {
+    /// Этап 0: только окно и IPC, движок не трогаем.
+    #[default]
+    None,
+    /// Вариант A: хук границы plaintext в `Engine.dll`.
+    EnginePacket,
+}
+
+impl BackendMode {
+    /// Разбирает значение `GHOSTLINE_BACKEND`. Неизвестное значение — `None`
+    /// (безопасный отказ), чтобы опечатка не включила вмешательство в клиент.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("engine_packet") => Self::EnginePacket,
+            _ => Self::None,
+        }
+    }
+
+    /// Читает режим из окружения процесса.
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var("GHOSTLINE_BACKEND").ok().as_deref())
+    }
+
+    /// Признак того, что движок перехватывается (есть PacketIn/PacketOut).
+    pub fn hooks_engine(self) -> bool {
+        matches!(self, Self::EnginePacket)
+    }
+
+    /// Числовой код режима для передачи через границу процесса
+    /// (`GhostlineSetBackend`, `03` §3.3). Коды — общий контракт в
+    /// `ghostline-proto`, чтобы адаптер и лоадер понимали их одинаково.
+    pub fn to_code(self) -> u32 {
+        match self {
+            Self::None => BACKEND_MODE_NONE,
+            Self::EnginePacket => BACKEND_MODE_ENGINE_PACKET,
+        }
+    }
+
+    /// Восстанавливает режим по коду, пришедшему из другого процесса.
+    /// Неизвестный код — `None` (безопасный отказ).
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            BACKEND_MODE_ENGINE_PACKET => Self::EnginePacket,
+            _ => Self::None,
+        }
+    }
+
+    /// Разбор строкового имени режима для CLI (`attach --backend <name>`).
+    pub fn parse_name(name: &str) -> Option<Self> {
+        backend_mode_code(name).map(Self::from_code)
+    }
+
+    /// Флаги способностей для `HelloAck` в этом режиме.
+    pub fn capabilities(self) -> u32 {
+        let base = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER;
+        if self.hooks_engine() {
+            base | CAP_PACKET_IN | CAP_PACKET_OUT
+        } else {
+            base
+        }
+    }
+}
+
+/// Максимальная длина `raw`, влезающая в кадр `PacketIn`/`PacketOut`.
+///
+/// Кадр `PacketIn`: заголовок (16) + начало `raw` (16) + сами байты. Поэтому
+/// предел `raw` = `MAX_FRAME_LEN − HEADER_LEN − 16`. Пакет L2 может быть длиннее
+/// (длина двухбайтовая, до 65535), и такой кадр надо пропустить с явным
+/// счётчиком, а не пытаться закодировать (`03` §6.4: «копирование ограничено
+/// `MAX_FRAME_LEN`; иначе пакет отбрасывается со счётчиком»).
+pub fn max_observed_raw_len() -> usize {
+    MAX_FRAME_LEN - ghostline_proto::HEADER_LEN - 16
+}
+
+/// Проверяет, влезает ли пакет в кадр наблюдения.
+pub fn fits_observed_frame(raw_len: usize) -> bool {
+    raw_len <= max_observed_raw_len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_from_env_defaults_to_none_and_parses_engine_packet() {
+        assert_eq!(BackendMode::from_env_value(None), BackendMode::None);
+        assert_eq!(BackendMode::from_env_value(Some("none")), BackendMode::None);
+        assert_eq!(BackendMode::from_env_value(Some("typo")), BackendMode::None);
+        assert_eq!(
+            BackendMode::from_env_value(Some(" engine_packet ")),
+            BackendMode::EnginePacket
+        );
+    }
+
+    #[test]
+    fn capabilities_reflect_engine_hook() {
+        assert_eq!(BackendMode::None.capabilities(), CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER);
+        let caps = BackendMode::EnginePacket.capabilities();
+        assert_eq!(caps & CAP_PACKET_IN, CAP_PACKET_IN);
+        assert_eq!(caps & CAP_PACKET_OUT, CAP_PACKET_OUT);
+        assert_eq!(caps & CAP_WINDOW_EVENTS, CAP_WINDOW_EVENTS);
+    }
+
+    #[test]
+    fn observed_frame_limit_is_sane() {
+        assert_eq!(max_observed_raw_len(), MAX_FRAME_LEN - 16 - 16);
+        assert!(fits_observed_frame(1024));
+        assert!(!fits_observed_frame(max_observed_raw_len() + 1));
+    }
+
+    #[test]
+    fn mode_code_roundtrips_and_names_match_codes() {
+        for mode in [BackendMode::None, BackendMode::EnginePacket] {
+            assert_eq!(BackendMode::from_code(mode.to_code()), mode);
+        }
+        assert_eq!(BackendMode::from_code(0xDEAD), BackendMode::None);
+        assert_eq!(BackendMode::parse_name("engine_packet"), Some(BackendMode::EnginePacket));
+        assert_eq!(BackendMode::parse_name("none"), Some(BackendMode::None));
+        assert_eq!(BackendMode::parse_name("typo"), None);
+    }
+}

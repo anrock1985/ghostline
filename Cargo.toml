@@ -4,6 +4,7 @@ members = [
     "crates/ghostline-proto",
     "crates/ghostline-adapter",
     "crates/ghostline-ctl",
+    "crates/ghostline-probe",
 ]
 
 [workspace.package]

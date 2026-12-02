@@ -77,3 +77,6 @@ opencode.jsonc
 .codex-tmp/
 .claude-tmp/
 .agent-worktrees/
+
+# Итоги работы агента (тексты ответов) — не попадают в репозиторий.
+/.agent-reports/

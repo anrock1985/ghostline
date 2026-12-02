@@ -1,0 +1,334 @@
+//! Диагностическое состояние перехвата `Engine.dll`.
+//!
+//! Пока решение не стабилизировано, нужен подробный обзор того, что реально
+//! приходит и уходит через хуки. Здесь собирается всё, что можно собрать **без
+//! блокировки** в потоке игры (`INV-GL-11`): счётчики вызовов, последние
+//! аргументы детуров, счётчики разбора потока и кольцо последних сэмплов
+//! пакетов. Формирование текстового снимка делает IPC-поток (обычной стрoкой),
+//! потому что читать доли из горячего пути нельзя.
+//!
+//! Модуль **без `cfg(windows)`**: атомарная логика и форматирование
+//! тестируются на хосте.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// Сколько последних сэмплов хранить для снимка.
+pub const SAMPLE_CAPACITY: usize = 16;
+
+/// Сколько байт пакета показывать в сэмпле.
+pub const SAMPLE_PREFIX_BYTES: usize = 24;
+
+/// Направление наблюдения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    In,
+    Out,
+}
+
+impl Direction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "IN",
+            Self::Out => "OUT",
+        }
+    }
+}
+
+/// Один сэмпл пакета (или отметки о срабатывании) для снимка.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    pub seq: u64,
+    pub direction: Direction,
+    pub tick_ms: u64,
+    pub thread_id: u32,
+    pub declared_len: Option<u16>,
+    pub prefix: Vec<u8>,
+}
+
+/// Счётчики вызовов и результатов разбора (все — атомарные).
+#[derive(Debug, Default)]
+pub struct Counters {
+    pub recv_calls: AtomicU64,
+    pub send_calls: AtomicU64,
+    pub assembled_packets: AtomicU64,
+    pub assembler_resyncs: AtomicU64,
+    pub sample_store_busy: AtomicU64,
+    pub last_recv_data: AtomicUsize,
+    pub last_recv_len: AtomicI64,
+    pub last_recv_this: AtomicUsize,
+    pub last_send_bunch: AtomicUsize,
+    pub last_send_merge: AtomicI64,
+    pub last_send_this: AtomicUsize,
+    pub last_send_thread: AtomicU64,
+}
+
+/// Разделяемое диагностическое состояние.
+pub struct DebugState {
+    counters: Counters,
+    samples: Mutex<VecDeque<Sample>>,
+    next_seq: AtomicU64,
+    started: Instant,
+    last_snapshot: Mutex<SnapshotCursor>,
+    /// Номер генерации/сессии активного подключения — для привязки снимка.
+    session_note: Mutex<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SnapshotCursor {
+    recv_calls: u64,
+    send_calls: u64,
+    assembled_packets: u64,
+    assembler_resyncs: u64,
+    at: Option<Instant>,
+}
+
+impl Default for DebugState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DebugState {
+    /// Новое пустое состояние.
+    pub fn new() -> Self {
+        Self {
+            counters: Counters::default(),
+            samples: Mutex::new(VecDeque::with_capacity(SAMPLE_CAPACITY)),
+            next_seq: AtomicU64::new(1),
+            started: Instant::now(),
+            last_snapshot: Mutex::new(SnapshotCursor::default()),
+            session_note: Mutex::new(String::new()),
+        }
+    }
+
+    /// Записывает вызов детура приёма: аргументы и, если есть, сэмпл байтов.
+    ///
+    /// Не блокируется: кольцо сэмплов берётся через `try_lock`, при занятости
+    /// счётчик `sample_store_busy` растёт, а сам вызов всё равно учитывается.
+    pub fn record_recv(&self, this: usize, data: usize, len: i32, bytes: &[u8], thread_id: u32) {
+        self.counters.recv_calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.last_recv_this.store(this, Ordering::Relaxed);
+        self.counters.last_recv_data.store(data, Ordering::Relaxed);
+        self.counters
+            .last_recv_len
+            .store(len as i64, Ordering::Relaxed);
+        self.push_sample(Direction::In, bytes, thread_id);
+    }
+
+    /// Записывает вызов детура отправки (plaintext пока не читаем — только args).
+    pub fn record_send(&self, this: usize, bunch: usize, merge: i32, thread_id: u32) {
+        self.counters.send_calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.last_send_this.store(this, Ordering::Relaxed);
+        self.counters.last_send_bunch.store(bunch, Ordering::Relaxed);
+        self.counters
+            .last_send_merge
+            .store(merge as i64, Ordering::Relaxed);
+        self.counters
+            .last_send_thread
+            .store(u64::from(thread_id), Ordering::Relaxed);
+    }
+
+    /// Учитывает результат нарезки потока: сколько целых пакетов и была ли
+    /// рассинхронизация.
+    pub fn record_assembled(&self, packets: usize, resynced: bool) {
+        if packets > 0 {
+            self.counters
+                .assembled_packets
+                .fetch_add(packets as u64, Ordering::Relaxed);
+        }
+        if resynced {
+            self.counters.assembler_resyncs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Записывает пролог, прочитанный по адресу тела перед установкой хука.
+    pub fn record_prologue(&self, direction: Direction, addr: u32, bytes: &[u8]) {
+        let mut guard = self.session_note.lock().unwrap_or_else(|e| e.into_inner());
+        let line = format!(
+            "prologue {:>3} addr=0x{addr:08x} bytes={}",
+            direction.as_str(),
+            hex(bytes)
+        );
+        if !guard.is_empty() {
+            guard.push('\n');
+        }
+        guard.push_str(&line);
+    }
+
+    /// Добавляет произвольную заметку об установке (база, трамплины, потоки).
+    pub fn note(&self, line: &str) {
+        let mut guard = self.session_note.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            guard.push('\n');
+        }
+        guard.push_str(line);
+    }
+
+    fn push_sample(&self, direction: Direction, bytes: &[u8], thread_id: u32) {
+        let Ok(mut guard) = self.samples.try_lock() else {
+            self.counters.sample_store_busy.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if guard.len() >= SAMPLE_CAPACITY {
+            guard.pop_front();
+        }
+        let declared_len = if bytes.len() >= 2 {
+            Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+        } else {
+            None
+        };
+        let prefix = bytes[..bytes.len().min(SAMPLE_PREFIX_BYTES)].to_vec();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        guard.push_back(Sample {
+            seq,
+            direction,
+            tick_ms: now_ms(),
+            thread_id,
+            declared_len,
+            prefix,
+        });
+    }
+
+    /// Формирует многострочный снимок: счётчики, темп, последние аргументы,
+    /// заметки установки и последние сэмплы. Читается IPC-потоком.
+    pub fn snapshot(&self) -> String {
+        let mut out = String::new();
+        let now = Instant::now();
+
+        let recv = self.counters.recv_calls.load(Ordering::Relaxed);
+        let send = self.counters.send_calls.load(Ordering::Relaxed);
+        let assembled = self.counters.assembled_packets.load(Ordering::Relaxed);
+        let resyncs = self.counters.assembler_resyncs.load(Ordering::Relaxed);
+        let busy = self.counters.sample_store_busy.load(Ordering::Relaxed);
+
+        let (rate_recv, rate_send, dt) = {
+            let mut cursor = self.last_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let dt = cursor
+                .at
+                .map(|prev| now.duration_since(prev).as_secs_f64())
+                .unwrap_or_else(|| now.duration_since(self.started).as_secs_f64())
+                .max(f64::MIN_POSITIVE);
+            let rate_recv = (recv - cursor.recv_calls) as f64 / dt;
+            let rate_send = (send - cursor.send_calls) as f64 / dt;
+            cursor.recv_calls = recv;
+            cursor.send_calls = send;
+            cursor.assembled_packets = assembled;
+            cursor.assembler_resyncs = resyncs;
+            cursor.at = Some(now);
+            (rate_recv, rate_send, dt)
+        };
+
+        out.push_str(&format!(
+            "calls: recv={recv} ({rate_recv:.1}/s) send={send} ({rate_send:.1}/s)\n"
+        ));
+        out.push_str(&format!(
+            "stream: assembled_packets={assembled} resyncs={resyncs} sample_store_busy={busy} dt={dt:.1}s\n"
+        ));
+        out.push_str(&format!(
+            "last recv: this=0x{:08x} data=0x{:08x} len={}\n",
+            self.counters.last_recv_this.load(Ordering::Relaxed),
+            self.counters.last_recv_data.load(Ordering::Relaxed),
+            self.counters.last_recv_len.load(Ordering::Relaxed),
+        ));
+        out.push_str(&format!(
+            "last send: this=0x{:08x} bunch=0x{:08x} merge={} tid={}\n",
+            self.counters.last_send_this.load(Ordering::Relaxed),
+            self.counters.last_send_bunch.load(Ordering::Relaxed),
+            self.counters.last_send_merge.load(Ordering::Relaxed),
+            self.counters.last_send_thread.load(Ordering::Relaxed),
+        ));
+
+        let notes = self.session_note.lock().unwrap_or_else(|e| e.into_inner());
+        if !notes.is_empty() {
+            out.push_str("install notes:\n");
+            out.push_str(&notes);
+            out.push('\n');
+        }
+        drop(notes);
+
+        let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        out.push_str(&format!("last {} samples:\n", samples.len()));
+        for sample in samples.iter() {
+            let declared = sample
+                .declared_len
+                .map(|len| len.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            out.push_str(&format!(
+                "  #{:<5} {:>3} t={}ms tid={} declared={declared} prefix={}\n",
+                sample.seq,
+                sample.direction.as_str(),
+                sample.tick_ms,
+                sample.thread_id,
+                hex(&sample.prefix),
+            ));
+        }
+        out
+    }
+}
+
+/// Нижний hex без разделителей-регистра, для строк лога.
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from_digit((byte >> 4) as u32, 16).unwrap_or('0'));
+        out.push(char::from_digit((byte & 0x0F) as u32, 16).unwrap_or('0'));
+    }
+    out
+}
+
+/// Монотонные миллисекунды от первого обращения — для меток сэмплов.
+/// Платформенно-независимая (не `GetTickCount64`), потому что модуль хостовый.
+fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_counters_and_sample_ring() {
+        let state = DebugState::new();
+        state.record_recv(0x1000, 0x2000, 5, &[0x05, 0x00, 0x01, 0xAA, 0xBB], 7);
+        state.record_recv(0x1000, 0x2001, 3, &[0x03, 0x00, 0x38], 7);
+        state.record_send(0x1000, 0x3000, 1, 7);
+        state.record_assembled(2, false);
+
+        assert_eq!(state.counters.recv_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(state.counters.send_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.counters.assembled_packets.load(Ordering::Relaxed), 2);
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.contains("recv=2"));
+        assert!(snapshot.contains("send=1"));
+        assert!(snapshot.contains("declared=5"));
+        assert!(snapshot.contains("prefix=050001aabb"));
+        assert!(snapshot.contains("IN"));
+    }
+
+    #[test]
+    fn sample_ring_is_bounded() {
+        let state = DebugState::new();
+        for i in 0..(SAMPLE_CAPACITY + 5) {
+            state.record_recv(0, 0, 3, &[0x03, 0x00, i as u8], 1);
+        }
+        let guard = state.samples.lock().unwrap();
+        assert_eq!(guard.len(), SAMPLE_CAPACITY);
+    }
+
+    #[test]
+    fn notes_appear_in_snapshot() {
+        let state = DebugState::new();
+        state.note("base=0x00c30000");
+        state.record_prologue(Direction::In, 0x00C3_0000 + 0x465450, &[0x55, 0x8B, 0xEC]);
+        let snapshot = state.snapshot();
+        assert!(snapshot.contains("base=0x00c30000"));
+        assert!(snapshot.contains("prologue"));
+        assert!(snapshot.contains("0x01095450"));
+    }
+}

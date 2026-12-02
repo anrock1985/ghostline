@@ -1,6 +1,6 @@
 //! CLI controller (`ghostline-ctl`) implementing the `ghostline` v1 command contract.
 
-use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, pipe_name_for_pid};
+use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -13,6 +13,7 @@ struct Options {
     pid: Option<u32>,
     process: Option<String>,
     timeout_ms: u64,
+    backend: Option<u32>,
     json: bool,
 }
 
@@ -74,6 +75,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         pid: None,
         process: None,
         timeout_ms: 15_000,
+        backend: None,
         json: false,
     };
     let mut i = 0;
@@ -103,6 +105,13 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 opts.timeout_ms = val
                     .parse()
                     .map_err(|_| format!("invalid --timeout-ms: {val}"))?;
+            }
+            "--backend" => {
+                i += 1;
+                let val = args.get(i).ok_or("--backend requires a value")?;
+                let code = backend_mode_code(val)
+                    .ok_or_else(|| format!("unknown --backend: {val}"))?;
+                opts.backend = Some(code);
             }
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -237,6 +246,7 @@ fn handle_attach(opts: &Options) -> ExitCode {
     let child = match Command::new(&loader)
         .arg(pid.to_string())
         .arg(&dll)
+        .arg(opts.backend.unwrap_or(0).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -361,7 +371,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
-    eprintln!("  ghostline-ctl attach --pid <PID> [--timeout-ms <MS>] [--json]");
+    eprintln!("  ghostline-ctl attach --pid <PID> [--backend <none|engine_packet>] [--timeout-ms <MS>] [--json]");
 }
 
 #[cfg(test)]
@@ -383,5 +393,23 @@ mod tests {
     fn conflicting_selectors_are_rejected() {
         let args = ["--pid", "123", "--process", "app.exe"].map(String::from);
         assert!(parse_options(&args).is_err());
+    }
+
+    #[test]
+    fn backend_flag_accepts_known_names_only() {
+        let ok = ["--pid", "123", "--backend", "engine_packet"].map(String::from);
+        assert_eq!(
+            parse_options(&ok).unwrap().backend,
+            Some(ghostline_proto::BACKEND_MODE_ENGINE_PACKET)
+        );
+
+        let none = ["--pid", "123", "--backend", "none"].map(String::from);
+        assert_eq!(
+            parse_options(&none).unwrap().backend,
+            Some(ghostline_proto::BACKEND_MODE_NONE)
+        );
+
+        let bad = ["--pid", "123", "--backend", "typo"].map(String::from);
+        assert!(parse_options(&bad).is_err());
     }
 }

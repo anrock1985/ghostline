@@ -96,8 +96,8 @@ static BOOL find_remote_adapter(
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc != 3) {
-        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH>\n");
+    if (argc != 3 && argc != 4) {
+        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH> [BACKEND_MODE]\n");
         return 2;
     }
     wchar_t *end = NULL;
@@ -105,6 +105,14 @@ int wmain(int argc, wchar_t **argv)
     if (pid == 0 || end == argv[1] || *end != L'\0') {
         printf("Invalid PID\n");
         return 2;
+    }
+    DWORD backend_mode = 0;
+    if (argc == 4) {
+        backend_mode = wcstoul(argv[3], &end, 10);
+        if (end == argv[3] || *end != L'\0') {
+            printf("Invalid backend mode\n");
+            return 2;
+        }
     }
     wchar_t abs_path[MAX_PATH];
     if (GetFullPathNameW(argv[2], MAX_PATH, abs_path, NULL) == 0) {
@@ -211,8 +219,36 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(process);
         return 1;
     }
+    FARPROC local_set_backend = GetProcAddress(local_module, "GhostlineSetBackend");
     const DWORD init_rva = (DWORD)((BYTE *)local_init - (BYTE *)local_module);
+    const DWORD set_backend_rva = local_set_backend != NULL
+        ? (DWORD)((BYTE *)local_set_backend - (BYTE *)local_module)
+        : 0;
     FreeLibrary(local_module);
+
+    // Передать режим бэкенда до GhostlineInit (03 §3.3): переменная окружения
+    // внутри уже запущенного l2.exe недоступна.
+    if (argc == 4 && set_backend_rva != 0) {
+        const DWORD remote_set_backend = remote_base + set_backend_rva;
+        HANDLE set_thread = CreateRemoteThread(process, NULL, 0,
+            (LPTHREAD_START_ROUTINE)(uintptr_t)remote_set_backend,
+            (LPVOID)(uintptr_t)backend_mode, 0, NULL);
+        if (set_thread == NULL) {
+            printf("CreateRemoteThread (GhostlineSetBackend) failed: %lu\n", GetLastError());
+            CloseHandle(process);
+            return 1;
+        }
+        const DWORD set_wait = WaitForSingleObject(set_thread, 15000);
+        DWORD set_exit = 0;
+        GetExitCodeThread(set_thread, &set_exit);
+        CloseHandle(set_thread);
+        if (set_wait != WAIT_OBJECT_0) {
+            printf("GhostlineSetBackend did not finish wait=%lu\n", set_wait);
+            CloseHandle(process);
+            return 1;
+        }
+        printf("backend_mode=%lu set_result=%lu\n", backend_mode, set_exit);
+    }
 
     const DWORD remote_init = remote_base + init_rva;
     HANDLE init_thread = CreateRemoteThread(process, NULL, 0,
