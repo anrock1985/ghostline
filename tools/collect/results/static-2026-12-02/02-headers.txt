@@ -1,0 +1,165 @@
+﻿
+=== Engine.dll /headers ===
+
+Microsoft (R) COFF/PE Dumper Version 14.44.35230.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file C:\L2CAT\system\Engine.dll
+
+PE signature found
+
+File Type: DLL
+
+FILE HEADER VALUES
+             14C machine (x86)
+               6 number of sections
+        46DBE989 time date stamp Mon Sep  3 14:01:29 2007
+               0 file pointer to symbol table
+               0 number of symbols
+              E0 size of optional header
+            2102 characteristics
+                   Executable
+                   32 bit word machine
+                   DLL
+
+OPTIONAL HEADER VALUES
+             10B magic # (PE32)
+            8.00 linker version
+          54F000 size of code
+         15C6000 size of initialized data
+               0 size of uninitialized data
+          4A9272 entry point (107A9272)
+            1000 base of code
+          550000 base of data
+        10300000 image base (10300000 to 12070FFF)
+            1000 section alignment
+             200 file alignment
+            4.00 operating system version
+            0.00 image version
+            4.00 subsystem version
+               0 Win32 version
+         1D71000 size of image
+             400 size of headers
+         1D0B224 checksum
+               2 subsystem (Windows GUI)
+               0 DLL characteristics
+          100000 size of stack reserve
+            1000 size of stack commit
+          100000 size of heap reserve
+            1000 size of heap commit
+               0 loader flags
+              10 number of directories
+         1C68D93 [   99415] RVA [size] of Export Directory
+         1D03000 [      78] RVA [size] of Import Directory
+         1A99000 [     326] RVA [size] of Resource Directory
+               0 [       0] RVA [size] of Exception Directory
+               0 [       0] RVA [size] of Certificates Directory
+         1D0D000 [   63154] RVA [size] of Base Relocation Directory
+               0 [       0] RVA [size] of Debug Directory
+               0 [       0] RVA [size] of Architecture Directory
+               0 [       0] RVA [size] of Global Pointer Directory
+               0 [       0] RVA [size] of Thread Storage Directory
+               0 [       0] RVA [size] of Load Configuration Directory
+               0 [       0] RVA [size] of Bound Import Directory
+               0 [       0] RVA [size] of Import Address Table Directory
+               0 [       0] RVA [size] of Delay Import Directory
+               0 [       0] RVA [size] of COM Descriptor Directory
+               0 [       0] RVA [size] of Reserved Directory
+
+
+SECTION HEADER #1
+   .code name
+ 1A98000 virtual size
+    1000 virtual address (10301000 to 11D98FFF)
+ 1A8DB84 size of raw data
+     400 file pointer to raw data (00000400 to 01A8DF83)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+E0000020 flags
+         Code
+         Execute Read Write
+
+SECTION HEADER #2
+   .rsrc name
+    1000 virtual size
+ 1A99000 virtual address (11D99000 to 11D99FFF)
+     206 size of raw data
+ 1A8E000 file pointer to raw data (01A8E000 to 01A8E205)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+C0000040 flags
+         Initialized Data
+         Read Write
+
+SECTION HEADER #3
+.idata   name
+    1000 virtual size
+ 1A9A000 virtual address (11D9A000 to 11D9AFFF)
+     109 size of raw data
+ 1A8E400 file pointer to raw data (01A8E400 to 01A8E508)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+C0000040 flags
+         Initialized Data
+         Read Write
+
+SECTION HEADER #4
+ .rdata1 name
+  268000 virtual size
+ 1A9B000 virtual address (11D9B000 to 12002FFF)
+  24D828 size of raw data
+ 1A8E600 file pointer to raw data (01A8E600 to 01CDBE27)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+E0000040 flags
+         Initialized Data
+         Execute Read Write
+
+SECTION HEADER #5
+ .rdata2 name
+    A000 virtual size
+ 1D03000 virtual address (12003000 to 1200CFFF)
+    903A size of raw data
+ 1CDC000 file pointer to raw data (01CDC000 to 01CE5039)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+E0000060 flags
+         Code
+         Initialized Data
+         Execute Read Write
+
+SECTION HEADER #6
+ .relocs name
+   64000 virtual size
+ 1D0D000 virtual address (1200D000 to 12070FFF)
+   63154 size of raw data
+ 1CE5200 file pointer to raw data (01CE5200 to 01D48353)
+       0 file pointer to relocation table
+       0 file pointer to line numbers
+       0 number of relocations
+       0 number of line numbers
+E00000E0 flags
+         Code
+         Initialized Data
+         Uninitialized Data
+         Execute Read Write
+
+  Summary
+
+     1A98000 .code
+        1000 .idata  
+      268000 .rdata1
+        A000 .rdata2
+       64000 .relocs
+        1000 .rsrc
