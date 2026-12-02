@@ -34,6 +34,7 @@ pub enum HookError {
 /// функции стоит `jmp` на детур.
 pub struct InlineHook {
     target: *mut u8,
+    detour: *mut u8,
     trampoline: *mut u8,
     original: [u8; PROLOGUE_LEN],
     active: bool,
@@ -101,12 +102,14 @@ impl InlineHook {
         }
 
         unsafe {
+            // Пролог переписывается **одним** `copy_nonoverlapping` всего блока
+            // (jmp + NOP до конца): между отдельными записями не должно быть окна,
+            // когда по адресу лежит недописанная последовательность. Даже при
+            // замороженных потоках это убирает гонку, если заморозка не удалась.
+            let mut patch = [0x90_u8; PROLOGUE_LEN];
             let jump = encode_jmp_rel32(target, detour);
-            std::ptr::copy_nonoverlapping(jump.as_ptr(), target_ptr, 5);
-            // Остаток перезаписываемой части — `nop` (0x90), чтобы не оставить мусор.
-            for offset in 5..PROLOGUE_LEN {
-                *target_ptr.add(offset) = 0x90;
-            }
+            patch[..jump.len()].copy_from_slice(&jump);
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), target_ptr, PROLOGUE_LEN);
             let mut restored = 0_u32;
             VirtualProtect(
                 target_ptr as *mut c_void,
@@ -119,6 +122,7 @@ impl InlineHook {
 
         Ok(Self {
             target: target_ptr,
+            detour: detour as *mut u8,
             trampoline,
             original,
             active: true,
@@ -128,6 +132,25 @@ impl InlineHook {
     /// Адрес трамплина — вызывающая сторона использует его как оригинал функции.
     pub fn trampoline(&self) -> *const c_void {
         self.trampoline as *const c_void
+    }
+
+    /// Перечитывает установленный патч и сообщает, стоит ли по адресу тела
+    /// `jmp` на детур. `false` — патч не применился или был перезаписан
+    /// (например, античитом): тогда хук нерабочий и должен быть снят.
+    pub fn verify_patched(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        let mut current = [0_u8; PROLOGUE_LEN];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.target, current.as_mut_ptr(), PROLOGUE_LEN);
+        }
+        if current[0] != 0xE9 {
+            return false;
+        }
+        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
+        let dest = (self.target as usize as i64 + 5 + rel as i64) as usize;
+        dest == self.detour as usize
     }
 
     /// Снимает хук, восстанавливая оригинальный пролог.

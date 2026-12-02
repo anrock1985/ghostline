@@ -585,7 +585,7 @@ ghostline-probe reconnect-test --pid <PID>
 
 | Симптом | Вероятная причина | Что проверить |
 |---|---|---|
-| `attach` не находит Pipe | `GhostlineInit` не выполнился / упал | лог `%TEMP%\ghostline-adapter-<pid>.log`, код возврата init |
+| `attach` не находит Pipe | `GhostlineInit` не выполнился / упал | лог `logs\ghostline-adapter-<pid>.log` (`%TEMP%\...` — запасной), код возврата init |
 | Pipe есть, `Hello` не отвечает | Pipe-поток завис / неверный режим чтения | `Generation`, `ConnectNamedPipe`, `PIPE_READMODE_MESSAGE` |
 | `Hello` ок, `PacketIn` нет | хуки не установлены / не та функция / инжект после входа в мир | лог `hook_installed`, паспорт, релог |
 | `PacketIn` есть, `SendPacket` → `10` | активен `none` или профиль не совпал | `--backend`, `profile_mismatch` в логе |
@@ -707,7 +707,9 @@ MinHook — сторонняя библиотека (BSD-2-Clause). При ис�
 > эхо-теста (§7.3); хук приёма уже публикует `PacketIn`.
 >
 > **Диагностика (до стабилизации решения).** Пока поведение не подтверждено на
-> живом клиенте, адаптер ведёт подробный лог `%TEMP%\ghostline-adapter-<pid>.log`
+> живом клиенте, адаптер ведёт подробный лог
+> `logs\ghostline-adapter-<pid>.log` рядом с комплектом (каталог передаётся
+> `ghostline-ctl`; та же запись дублируется в `%TEMP%\ghostline-adapter-<pid>.log`)
 > (`crate::diag`). Установка хука логирует происхождение базы `Engine.dll` (база
 > `l2.exe`, оба слота IAT и их сверку), прочитанные прологи тел, число
 > замороженных потоков и адреса трамплинов. В цикле IPC-поток раз в секунду

@@ -243,10 +243,16 @@ fn handle_attach(opts: &Options) -> ExitCode {
         emit_error(opts.json, "ERR-GL-024", "attach timed out before launch");
         return ExitCode::from(1);
     }
+    // Каталог логов рядом с комплектом: адаптер пишет туда свой лог, чтобы его
+    // не искать в %TEMP%. Создаём заранее, чтобы путь существовал к моменту
+    // первой записи адаптера.
+    let log_dir = exe_dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
     let child = match Command::new(&loader)
         .arg(pid.to_string())
         .arg(&dll)
         .arg(opts.backend.unwrap_or(0).to_string())
+        .arg(&log_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

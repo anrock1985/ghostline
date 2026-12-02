@@ -84,7 +84,8 @@ $ready = Invoke-Bundle 'ghostline-ctl.exe' @('status', '--pid', "$clientPid")
 $readyLine = $ready.Output | Where-Object { $_ -match '^pipe_ready=\d+$' } | Select-Object -First 1
 if ($readyLine -notmatch 'pipe_ready=1') {
     Write-Log '[!] Канал ещё не готов (pipe_ready!=1). Смотрите лог адаптера:'
-    Write-Log ('    {0}\ghostline-adapter-{1}.log' -f $env:TEMP, $clientPid)
+    Write-Log ('    {0}\logs\ghostline-adapter-{1}.log' -f $root, $clientPid)
+    Write-Log ('    (запасной путь: {0}\ghostline-adapter-{1}.log)' -f $env:TEMP, $clientPid)
     exit 4
 }
 
@@ -107,7 +108,8 @@ if ($probe.Code -ne 0) {
 # Шаг 5. Итог и артефакты.
 Write-Log 'Готово. Артефакты для разбора:'
 Write-Log ('  дамп probe:    {0}' -f $probeDump)
-Write-Log ('  лог адаптера:  {0}\ghostline-adapter-{1}.log' -f $env:TEMP, $clientPid)
+Write-Log ('  лог адаптера:  {0}\logs\ghostline-adapter-{1}.log' -f $root, $clientPid)
+Write-Log ('                 (запасной путь: {0}\ghostline-adapter-{1}.log)' -f $env:TEMP, $clientPid)
 Write-Log ('  журнал прогона: {0}' -f $log)
 Write-Log 'Отправьте эти файлы разработчику (см. INSTRUCTIONS.md, раздел 7).'
 exit 0
