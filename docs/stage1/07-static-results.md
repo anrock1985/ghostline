@@ -319,6 +319,7 @@ ASLR:                заголовок Engine.dll без Dynamic base; база
 - `tools/collect/results/static-2026-12-02-x64/` — сырые файлы этого прогона.
 - `tools/collect/results/scenario-1-rcv-2026-12-02.txt` — журнал x32dbg для сценария 1.
 - `06-automation.md` §11 — диагностика точки `send` и план проверок.
+- `08-x64-verification-runbook.md` — пошаговая инструкция по этим проверкам в x32dbg.
 - `04-xarkes-case-study-and-x32dbg-data.md` §6 — требования M1–M9/F1–F10.
 - `docs/development/windows-environment.md` — стенды и ограничения отладки.
 - `tools/collect/README.md` — как запускать сборщик и что означают его файлы.
