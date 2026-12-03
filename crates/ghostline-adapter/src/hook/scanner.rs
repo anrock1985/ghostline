@@ -9,6 +9,7 @@
 use crate::diag;
 use crate::hook::debug_logger::{LogLevel, LogCategory, LogContext};
 use crate::hook::engine::{EngineLayout, EngineRvas, ENGINE_IMAGE_SIZE};
+use crate::hook::runtime::read_bytes;
 use crate::hook::signature_cache::{SignatureCache, current_engine_sha256, current_profile_version};
 use crate::hook::signature_learner::learn_from_backward_scan;
 
@@ -94,116 +95,140 @@ impl SignatureSet {
 
 /// Хардкодные сигнатуры (fallback для первого запуска / если кэш невалиден).
 /// Обновляются только при выпуске новой версии адаптера.
+/// Паттерны обновлены в 0.1.12: уникализированы через конкретный `sub esp, XX` и `mov [ebp-XX], esp`.
+/// Общий SEH пролог: 55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00
+/// Далее уникальные байты для каждой функции (из debug log 0.1.11):
+/// - ReceivedRawPacket: 83 EC 5C 53 56 57 89 65 F0  (sub esp,5C; push ebx,esi,edi; mov [ebp-10],esp)
+/// - SendRawBunch:      83 EC 60 53 56 57 89 65 F0  (sub esp,60; push ebx,esi,edi; mov [ebp-10],esp)
+/// - FlushNet:          83 EC 24 53 56 57 89 65 F0  (sub esp,24; push ebx,esi,edi; mov [ebp-10],esp)
+/// - SendBunch:         83 EC 14 53 56 57 89 65 F0  (sub esp,14; push ebx,esi,edi; mov [ebp-10],esp)
+/// - ReadInput:         83 EC 0C 53 56 57 89 65 F0  (без SEH, сразу sub esp,0C)
 static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
     HardcodedSignature {
         name: "ReceivedRawPacket",
+        // SEH пролог + уникальный sub esp,5C + push ebx,esi,edi + mov [ebp-10],esp
         pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9,
-            0x8B, 0x45, 0x08, 0x8B, 0x4D, 0x0C
+            0x55, 0x8B, 0xEC,           // push ebp; mov ebp, esp
+            0x6A, 0xFF,                 // push -1
+            0x68, 0x00, 0x00, 0x00, 0x00, // push handler (wildcard)
+            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, // mov eax, fs:[0]
+            0x50,                       // push eax
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // mov fs:[0], esp
+            0x83, 0xEC, 0x5C,           // sub esp, 5C (УНИКАЛЬНО для ReceivedRawPacket)
+            0x53, 0x56, 0x57,           // push ebx; push esi; push edi
+            0x89, 0x65, 0xF0,           // mov [ebp-10], esp
         ],
         mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+            0xFF, 0xFF, 0xFF,           // push ebp; mov ebp, esp
+            0xFF, 0xFF,                 // push -1
+            0xFF, 0x00, 0x00, 0x00, 0x00, // push handler (wildcard 4 bytes)
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, fs:[0]
+            0xFF,                       // push eax
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // mov fs:[0], esp
+            0xFF, 0xFF, 0xFF,           // sub esp, 5C (конкретное значение!)
+            0xFF, 0xFF, 0xFF,           // push ebx; push esi; push edi
+            0xFF, 0xFF, 0xFF,           // mov [ebp-10], esp (конкретное значение!)
         ],
         expected_rva: EngineRvas::RECEIVED_RAW_PACKET,
     },
     HardcodedSignature {
         name: "SendRawBunch",
+        // SEH пролог + уникальный sub esp,60
         pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08,
-            0x8B, 0xF1, 0x8B, 0x45, 0x0C
+            0x55, 0x8B, 0xEC,
+            0x6A, 0xFF,
+            0x68, 0x00, 0x00, 0x00, 0x00,
+            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+            0x50,
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
+            0x83, 0xEC, 0x60,           // sub esp, 60 (УНИКАЛЬНО для SendRawBunch)
+            0x53, 0x56, 0x57,
+            0x89, 0x65, 0xF0,           // mov [ebp-10], esp
         ],
         mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,
+            0xFF, 0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,           // sub esp, 60 (конкретное!)
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,
         ],
         expected_rva: EngineRvas::SEND_RAW_BUNCH,
     },
     HardcodedSignature {
         name: "FlushNet",
+        // SEH пролог + уникальный sub esp,24
         pattern: &[
-            0x83, 0xEC, 0x00, 0x56, 0x57, 0x8B, 0xF9, 0xE8
+            0x55, 0x8B, 0xEC,
+            0x6A, 0xFF,
+            0x68, 0x00, 0x00, 0x00, 0x00,
+            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+            0x50,
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
+            0x83, 0xEC, 0x24,           // sub esp, 24 (УНИКАЛЬНО для FlushNet)
+            0x53, 0x56, 0x57,
+            0x89, 0x65, 0xF0,
         ],
         mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,
+            0xFF, 0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,           // sub esp, 24 (конкретное!)
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,
         ],
         expected_rva: EngineRvas::FLUSH_NET,
     },
     HardcodedSignature {
         name: "SendBunch",
+        // SEH пролог + уникальный sub esp,14
         pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08,
-            0x8B, 0xF1
+            0x55, 0x8B, 0xEC,
+            0x6A, 0xFF,
+            0x68, 0x00, 0x00, 0x00, 0x00,
+            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+            0x50,
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
+            0x83, 0xEC, 0x14,           // sub esp, 14 (УНИКАЛЬНО для SendBunch)
+            0x53, 0x56, 0x57,
+            0x89, 0x65, 0xF0,
         ],
         mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,
+            0xFF, 0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,           // sub esp, 14 (конкретное!)
+            0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF,
         ],
         expected_rva: EngineRvas::SEND_BUNCH,
     },
     HardcodedSignature {
         name: "ReadInput",
         // ОБНОВЛЁНО: реальный пролог от backward scanner (StackAlloc: 83 EC 0C 53 56 57 89 65 F0...)
+        // pattern: 83 EC 0C 53 56 57 89 65 F0 C7 45 FC 00 00 00 00 (16 байт)
         pattern: &[
             0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x89, 0x65, 0xF0,
             0xC7, 0x45, 0xFC, 0x00, 0x00, 0x00, 0x00,
         ],
         mask: &[
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         ],
         expected_rva: 0x744C8, // реальный entry point от backward scanner
     },
-    HardcodedSignature {
-        name: "TickFlush",
-        pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x0D
-        ],
-        mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-        ],
-        expected_rva: EngineRvas::TICK_FLUSH,
-    },
-    HardcodedSignature {
-        name: "TickDispatch",
-        pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xD9, 0x8B, 0x0D
-        ],
-        mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-        ],
-        expected_rva: EngineRvas::TICK_DISPATCH,
-    },
-    HardcodedSignature {
-        name: "SendCandidate1",
-        pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
-        ],
-        mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-        ],
-        expected_rva: EngineRvas::SEND_CANDIDATE_1,
-    },
-    HardcodedSignature {
-        name: "SendCandidate2",
-        pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
-        ],
-        mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-        ],
-        expected_rva: EngineRvas::SEND_CANDIDATE_2,
-    },
-    HardcodedSignature {
-        name: "SendCandidate3",
-        pattern: &[
-            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
-        ],
-        mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-        ],
-        expected_rva: EngineRvas::SEND_CANDIDATE_3,
-    },
+    // TickFlush, TickDispatch, SendCandidate1/2/3 убраны из хардкода — placeholder'ы
+    // не совпадают с реальными прологами и заставляют сканер ползть по всему образу.
+    // Они выучатся через backward scanner после успешного хука сетевых функций.
 ];
 
 /// Хардкодная сигнатура (для статического массива).
@@ -219,9 +244,9 @@ struct HardcodedSignature {
 pub type ScanResult = Vec<(String, u32)>;
 
 /// Максимально допустимое отклонение найденного RVA от ожидаемого.
-/// Увеличено до 4 MB (0x400000), так как в этом билде функции смещены относительно профиля.
+/// Увеличено до 8 MB (0x800000), так как в этом билде функции смещены относительно профиля (~3.5-4 MB).
 /// Сигнатуры уникальны (SEH пролог + уникальные байты), поэтому большая дельта не даёт false positive.
-const MAX_RVA_DELTA: u32 = 0x400000;
+const MAX_RVA_DELTA: u32 = 0x800000;
 
 /// Сканирует образ Engine.dll по сигнатурам (кэш + хардкод).
 /// Возвращает вектор найденных (имя, RVA).
@@ -229,11 +254,21 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     let base = layout.base();
     let image_end = base + ENGINE_IMAGE_SIZE;
     
+    crate::diag::log_line(&format!(
+        "scanner: scan_engine_bodies start base=0x{:x} end=0x{:x} size=0x{:x}",
+        base, image_end, ENGINE_IMAGE_SIZE
+    ));
+    
     // Загружаем набор сигнатур (кэш + хардкод)
     let sig_set = SignatureSet::new(layout);
     let mut results = Vec::new();
     
-    for sig in sig_set.iter() {
+    for (idx, sig) in sig_set.iter().enumerate() {
+        crate::diag::log_line(&format!(
+            "scanner: scanning sig[{}/{}] name={} source={} pattern_len={} expected_rva=0x{:x}",
+            idx + 1, sig_set.signatures.len(), sig.name, sig.source, sig.pattern.len(), sig.expected_rva
+        ));
+        
         // Логируем байты по ожидаемому RVA (для диагностики)
         if sig.expected_rva != 0 {
             let expected_addr = base + sig.expected_rva;
@@ -277,7 +312,17 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
                 LogContext::new().addr(base)
             );
         }
+        
+        crate::diag::log_line(&format!(
+            "scanner: sig[{}/{}] {} result={}",
+            idx + 1, sig_set.signatures.len(), sig.name,
+            if results.iter().any(|(n, _)| *n == sig.name) { "FOUND" } else { "NOT_FOUND" }
+        ));
     }
+    
+    crate::diag::log_line(&format!(
+        "scanner: scan complete, {} results", results.len()
+    ));
     results
 }
 
@@ -348,12 +393,19 @@ fn find_signature(base: u32, image_end: u32, sig: &Signature) -> Option<u32> {
 }
 
 /// Проверяет совпадение байтов по адресу с маской.
+/// Использует безопасное чтение через ReadProcessMemory для защиты от нечитаемых страниц.
 fn matches_at(addr: u32, sig: &Signature) -> bool {
-    for i in 0..sig.pattern.len() {
+    let len = sig.pattern.len();
+    let mut buf = vec![0u8; len];
+    // Безопасное чтение: если память не читается, считаем несовпадением
+    if !read_bytes(addr, &mut buf) {
+        return false;
+    }
+    for i in 0..len {
         let mask = sig.mask[i];
         if mask != 0 {
             let expected = sig.pattern[i];
-            let actual = unsafe { *(addr.wrapping_add(i as u32) as *const u8) };
+            let actual = buf[i];
             if actual != expected {
                 return false;
             }
