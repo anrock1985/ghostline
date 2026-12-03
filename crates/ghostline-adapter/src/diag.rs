@@ -87,6 +87,11 @@ mod platform {
         }
     }
 
+    pub fn flush() {
+        // No-op: log_line opens and closes the file each time, so data is already on disk.
+        // This function exists for API symmetry and explicit flush points in code.
+    }
+
     /// Основной путь лога — для сообщений пользователю (например, при ошибке
     /// установки). Совпадает с первым файлом из [`paths`].
     pub fn log_path() -> &'static str {
@@ -100,9 +105,11 @@ mod platform {
 
     pub fn log_line(_msg: &str) {}
 
+    pub fn flush() {}
+
     pub fn log_path() -> &'static str {
         ""
     }
 }
 
-pub use platform::{log_line, log_path, set_log_dir};
+pub use platform::{log_line, log_path, set_log_dir, flush};

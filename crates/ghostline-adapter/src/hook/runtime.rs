@@ -1219,21 +1219,31 @@ impl EngineBridge {
 
         // СКАНИРОВАНИЕ тел Engine.dll по сигнатурам (заменяет фиксированные RVA)
         diag::log_line("engine_hook: starting scan_engine_bodies");
+        diag::flush();
         let scan_results = crate::hook::scanner::scan_engine_bodies(&layout);
         diag::log_line(&format!("engine_hook: scan complete, {} results", scan_results.len()));
+        diag::flush();
         
         // Разрешаем адреса критически важных функций: сканер -> fallback на профиль
-        diag::log_line("engine_hook: resolving recv addr");
+        diag::log_line("engine_hook: resolving recv addr (ReceivedRawPacket)");
+        diag::flush();
         let (recv_addr_opt, recv_src) = crate::hook::scanner::resolve_body_addr(
             &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET
         );
         diag::log_line(&format!("engine_hook: recv resolved: opt={:?}, src={}", recv_addr_opt.is_some(), recv_src));
+        diag::flush();
+        
+        diag::log_line("engine_hook: resolving send addr (SendRawBunch)");
+        diag::flush();
         let (send_addr_opt, send_src) = crate::hook::scanner::resolve_body_addr(
             &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH
         );
         diag::log_line(&format!("engine_hook: send resolved: opt={:?}, src={}", send_addr_opt.is_some(), send_src));
+        diag::flush();
         
         // Fallback на FlushNet если SendRawBunch не найден
+        diag::log_line("engine_hook: resolving send2 addr (FlushNet fallback)");
+        diag::flush();
         let (send_addr_opt2, send_src2) = if send_addr_opt.is_none() {
             crate::hook::scanner::resolve_body_addr(
                 &layout, &scan_results, "FlushNet", EngineRvas::FLUSH_NET
@@ -1242,13 +1252,16 @@ impl EngineBridge {
             (send_addr_opt, send_src)
         };
         diag::log_line(&format!("engine_hook: send2 resolved: opt={:?}, src={}", send_addr_opt2.is_some(), send_src2));
+        diag::flush();
         
         let recv_addr = recv_addr_opt.ok_or_else(|| {
             diag::log_line("engine_hook: ReceivedRawPacket not found (scan + fallback failed)");
+            diag::flush();
             EngineHookError::UnexpectedPrologue { rva: EngineRvas::RECEIVED_RAW_PACKET }
         })?;
         let send_addr = send_addr_opt2.ok_or_else(|| {
             diag::log_line("engine_hook: SendRawBunch/FlushNet not found (scan + fallback failed)");
+            diag::flush();
             EngineHookError::UnexpectedPrologue { rva: EngineRvas::SEND_RAW_BUNCH }
         })?;
         
@@ -1259,25 +1272,39 @@ impl EngineBridge {
         diag::log_line(&format!(
             "engine_hook: recv_addr=0x{recv_addr:08x} (rva=0x{recv_rva:x}, src={recv_src}) send_addr=0x{send_addr:08x} (rva=0x{send_rva:x}, src={send_src2})"
         ));
+        diag::flush();
 
         // Верификация прологов по разрешенным адресам (используем реальные RVA для ошибок)
+        diag::log_line("engine_hook: checking prologue for recv");
+        diag::flush();
         check_prologue(recv_addr, recv_rva, Direction::In)?;
+        diag::log_line("engine_hook: prologue recv OK");
+        diag::flush();
+        
+        diag::log_line("engine_hook: checking prologue for send");
+        diag::flush();
         check_prologue(send_addr, send_rva, Direction::Out)?;
         diag::log_line(&format!(
             "engine_hook: prologues OK recv=0x{recv_addr:08x} send=0x{send_addr:08x}"
         ));
+        diag::flush();
 
         // Буферы нужны детурам до их установки и общие для всех установок.
         let _ = RING_IN.get_or_init(|| Arc::new(PacketRing::with_capacity(4096)));
         let _ = RING_OUT.get_or_init(|| Arc::new(PacketRing::with_capacity(4096)));
 
+        diag::log_line("engine_hook: suspending all threads for patching");
+        diag::flush();
         let freezer = ThreadFreezer::suspend_all();
         diag::log_line(&format!(
             "engine_hook: {} threads suspended for patching",
             freezer.suspended()
         ));
         debug().note(&format!("suspended_threads={}", freezer.suspended()));
+        diag::flush();
 
+        diag::log_line("engine_hook: installing recv hook");
+        diag::flush();
         let recv_hook =
             unsafe { InlineHook::install(recv_addr as usize, hook_recv as *const () as usize) }
                 .map_err(EngineHookError::HookFailed)?;
@@ -1290,7 +1317,10 @@ impl EngineBridge {
             "recv trampoline=0x{:08x}",
             recv_hook.trampoline() as usize
         ));
+        diag::flush();
 
+        diag::log_line("engine_hook: installing send hook");
+        diag::flush();
         let send_hook =
             unsafe { InlineHook::install(send_addr as usize, hook_send as *const () as usize) }
                 .map_err(EngineHookError::HookFailed)?;
@@ -1299,6 +1329,11 @@ impl EngineBridge {
             "engine_hook: send hooked trampoline=0x{:08x}",
             send_hook.trampoline() as usize
         ));
+        debug().note(&format!(
+            "send trampoline=0x{:08x}",
+            send_hook.trampoline() as usize
+        ));
+        diag::flush();
         debug().note(&format!(
             "send trampoline=0x{:08x}",
             send_hook.trampoline() as usize
