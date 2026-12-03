@@ -92,6 +92,7 @@ engine_hook: body probe readinput rva=0x462e80 addr=0x... trampoline=0x...
 engine_hook: body probe tickflush rva=0x46c110 addr=0x... trampoline=0x...
 engine_hook: body probe tickdispatch rva=0x46c1e0 addr=0x... trampoline=0x...
 engine_hook: engine images in memory (iat base=0x...): 0x...
+engine_hook: 1 thread(s) start inside Engine.dll: tid=... start=0x...
 engine_hook: IAT recv hooked slot=0x... orig=0x...
 engine_hook: install done in <ms> (body probes=<P>, iat hooks=<I>)
 ```
@@ -133,11 +134,16 @@ client disconnected read_err=<E> session_ms=<ms>
 **Несколько линий диагностики.** Кроме тел `Engine.dll`, адаптер подменяет в
 её IAT сокетные импорты `ws2_32!recv/send/select/WSAAsyncSelect`, ставит
 зонды на остальные тела-кандидаты (`FlushNet`, `SendBunch`, `ReadInput`,
-`TickFlush`, `TickDispatch`) и ищет все копии образа по `SizeOfImage`. В блоке
-установки (`hooks: engine images: ...`) видно, сколько копий `Engine.dll`
-загружено и совпадает ли база из IAT с исполняемой. Строка `socket IAT`
-показывает сетевой обмен независимо от выбора тел: если `recv` там растёт, а
-`calls: recv` — нет, значит выбранное тело не на живом пути. Строка
+`TickFlush`, `TickDispatch`), ищет все копии образа по `SizeOfImage` и
+перечисляет потоки, стартующие внутри `Engine.dll`. В блоке установки
+(`hooks: engine images: ...`) видно, сколько копий `Engine.dll` загружено и
+совпадает ли база из IAT с исполняемой. Строка `engine threads:` — **прямое**
+доказательство, что образ из IAT исполняется (`start=` каждого потока внутри
+`Engine.dll`); если потоков нет, образ по этой базе не работает. У `Engine.dll`
+импорты **bound** (`OriginalFirstThunk == 0`), поэтому сокетный слот
+отыскивается по значению от `GetProcAddress`, а не по имени. Строка `socket
+IAT` показывает сетевой обмен независимо от выбора тел: если `recv` там растёт,
+а `calls: recv` — нет, значит выбранное тело не на живом пути. Строка
 `body probes:` показывает попадания в каждое тело-кандидат сразу, поэтому
 живое направление видно за один прогон; `patch now: ... probes=` подтверждает,
 что зонды ещё стоят. `entries=` — число **входов** в детур приёма, включая

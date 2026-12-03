@@ -28,12 +28,18 @@
 //! MinHook остаётся запасным вариантом, если пролог на живых телах окажется не
 //! стандартным.
 
+pub mod call_graph;
 pub mod debug;
+pub mod debug_logger;
 pub mod engine;
 pub mod events;
 pub mod imports;
+pub mod memory_dumper;
 pub mod packet;
 pub mod profile;
+pub mod scanner;
+pub mod signature_debug;
+pub mod stack_walker;
 
 #[cfg(windows)]
 pub mod runtime;

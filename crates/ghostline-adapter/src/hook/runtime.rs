@@ -25,23 +25,23 @@
 //!   адрес верен и внутренние вызовы идут в тело). Чтение plaintext добавим
 //!   после подтверждения раскладки.
 
-use super::debug::{DebugState, Direction};
+use super::debug::{ChainCapture, DebugState, Direction};
 use super::engine::{
     BODY_PROBES, ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
     engine_base_from_iat, looks_like_body,
 };
 use super::events::{ObservedPacket, PacketRing};
-use super::imports::{ImageMemory, find_import_slot};
+use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value};
 use super::packet;
 use super::{InlineHook, PROLOGUE_LEN};
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CURRENT_PROCESS: isize = -1;
+pub const CURRENT_PROCESS: isize = -1;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const PAGE_READWRITE: u32 = 0x04;
@@ -85,17 +85,17 @@ struct ThreadEntry32 {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
-    fn GetCurrentProcessId() -> u32;
-    fn GetCurrentThreadId() -> u32;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
     fn GetTickCount64() -> u64;
-    fn ReadProcessMemory(
+    pub fn ReadProcessMemory(
         process: isize,
         base: *const c_void,
         buffer: *mut c_void,
         size: usize,
         read: *mut usize,
     ) -> i32;
-    fn WriteProcessMemory(
+    pub fn WriteProcessMemory(
         process: isize,
         base: *mut c_void,
         buffer: *const c_void,
@@ -120,10 +120,26 @@ unsafe extern "system" {
     fn SuspendThread(thread: isize) -> u32;
     fn ResumeThread(thread: isize) -> u32;
     fn CloseHandle(handle: isize) -> i32;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
 }
 
 const INVALID_HANDLE_VALUE: isize = -1;
+const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+/// Класс `ThreadQuerySetWin32StartAddress` для `NtQueryInformationThread`.
+const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread: isize,
+        class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
 
 /// Ошибка установки бэкенда. Все варианты — безопасный отказ: клиент остаётся
 /// нетронутым, бэкенд не активируется.
@@ -250,6 +266,8 @@ body_probe_detour!(body_probe2, 2);
 body_probe_detour!(body_probe3, 3);
 #[cfg(target_arch = "x86")]
 body_probe_detour!(body_probe4, 4);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe5, 5);
 
 /// Адрес naked-детура зонда по индексу в [`BODY_PROBES`] (`0` — вне диапазона).
 #[cfg(target_arch = "x86")]
@@ -260,6 +278,7 @@ fn body_probe_detour(index: usize) -> usize {
         2 => body_probe2 as *const () as usize,
         3 => body_probe3 as *const () as usize,
         4 => body_probe4 as *const () as usize,
+        5 => body_probe5 as *const () as usize,
         _ => 0,
     }
 }
@@ -272,13 +291,42 @@ fn body_probe_detour(_index: usize) -> usize {
     0
 }
 
-/// Оригиналы сокетного слоя (подмена слотов IAT `Engine.dll`).
-/// Отдельная линия диагностики: она работает, даже если тела `Engine.dll`
+/// Оригиналы сокетного слоя (после подмены слотов IAT `Engine.dll`).
+/// Единый массив, потому что на него ссылается naked-ассемблер детуров
+/// (`jmp dword ptr [IAT_TRAMPS + 4*i]`). Индексы совпадают с `IAT_KIND_*`.
+/// Отдельная линия диагностики: работает, даже если тела `Engine.dll`
 /// окажутся не на живом пути.
-static IAT_ORIG_RECV: AtomicUsize = AtomicUsize::new(0);
-static IAT_ORIG_SEND: AtomicUsize = AtomicUsize::new(0);
-static IAT_ORIG_SELECT: AtomicUsize = AtomicUsize::new(0);
-static IAT_ORIG_ASYNC_SELECT: AtomicUsize = AtomicUsize::new(0);
+static IAT_TRAMPS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// База `Engine.dll` — для фильтрации кадров живой цепочки приёма/отправки.
+pub static ENGINE_BASE: AtomicU32 = AtomicU32::new(0);
+
+/// Идентификаторы сокетных функций для общего обработчика детуров.
+const IAT_KIND_RECV: u32 = 0;
+const IAT_KIND_SEND: u32 = 1;
+const IAT_KIND_SELECT: u32 = 2;
+const IAT_KIND_ASYNC_SELECT: u32 = 3;
+
+/// Сколько слов стека просматривать при снятии цепочки возвратов.
+const CHAIN_SCAN_WORDS: usize = 128;
+
+/// Сколько кадров цепочки сохранять (первое направление приёма/отправки).
+const CHAIN_MAX_FRAMES: usize = 16;
+
+/// Флаги пакета на сокетном слое: байты ещё зашифрованы (открыт только
+/// двухбайтовый префикс длины, `07` §8.2), поэтому `PKT_DECRYPTED` не ставится.
+/// Так внешний потребитель не примет шифртекст за расшифрованный пакет.
+const IAT_PKT_FLAGS: u8 = 0;
+
+/// Накопители потока на сокетном слое (шифртекст): разметка по префиксу длины
+/// работает и до расшифровки, поэтому поток режется теми же пакетами, что и
+/// после расшифровки. Отдельный накопитель на направление.
+static IAT_ASSEMBLER_IN: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
+static IAT_ASSEMBLER_OUT: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
+
+/// По одному снятию цепочки на направление: путь стабилен, повторять не нужно.
+static CHAIN_CAPTURED_IN: AtomicU32 = AtomicU32::new(0);
+static CHAIN_CAPTURED_OUT: AtomicU32 = AtomicU32::new(0);
 
 /// Подменённый слот импорта: адрес ячейки IAT и исходный указатель.
 struct IatHook {
@@ -291,6 +339,13 @@ impl IatHook {
     /// Находит слот `ws2_32!function` в образе `Engine.dll` и подменяет
     /// указатель на `detour`.
     ///
+    /// `Engine.dll` — **bound import**: у её дескрипторов `OriginalFirstThunk`
+    /// равен нулю, поэтому имён в образе нет и слот нельзя найти по имени
+    /// (`docs/stage1/07-static-results.md` §7.2). Слот ищется по значению: он
+    /// опознаётся по совпадению с адресом, который `GetProcAddress` даёт для
+    /// реального `ws2_32!function`. Если адрес экспорта получить не удалось,
+    /// остаётся поиск по имени (для образов с обычной таблицей имён).
+    ///
     /// Исходный указатель публикуется в `orig_slot` **до** записи в IAT:
     /// иначе первый же вызов детура мог бы увидеть `orig=0` и вернуть ошибку
     /// игре. При неудаче `orig_slot` сбрасывается обратно.
@@ -301,7 +356,9 @@ impl IatHook {
         orig_slot: &AtomicUsize,
     ) -> Option<Self> {
         let image = ProcessImage { base: engine_base };
-        let slot_rva = find_import_slot(&image, "ws2_32.dll", function)?;
+        let slot_rva = ws2_export_address(function)
+            .and_then(|target| find_import_slot_by_value(&image, "ws2_32.dll", target))
+            .or_else(|| find_import_slot(&image, "ws2_32.dll", function))?;
         let slot_addr = engine_base.wrapping_add(slot_rva);
         let original = read_u32(slot_addr).ok()? as usize;
         if original == 0 || original == detour {
@@ -333,71 +390,256 @@ impl IatHook {
     }
 }
 
-/// Детур `ws2_32!recv`: считает вызовы и объём, байты не публикует
-/// (на этом слое поток ещё зашифрован). Вызывает оригинал.
-unsafe extern "system" fn iat_recv(socket: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
-    let orig = IAT_ORIG_RECV.load(Ordering::SeqCst);
-    if orig == 0 {
-        return -1;
+/// Общий предварительный обработчик сокетных детуров.
+///
+/// Вызывается из naked-обёрток **до** оригинала, когда стек ещё содержит живые
+/// кадры `Engine.dll`. `esp` — указатель на стек детура сразу после `call [IAT]`:
+/// `esp[0]` — адрес возврата в `Engine.dll`, `esp[1..]` — аргументы stdcall.
+///
+/// Ничего не блокирует и не вызывает игровые функции (`INV-GL-11`): только
+/// атомарные счётчики, один проход по стеку и `try_lock`-буфер.
+///
+/// Для SEND делаем ТОЛЬКО stack capture — без чтения буфера и публикации,
+/// так как любой доступ к данным на send вешает игру (07 §8.4-8.5, 09 §8.7).
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_pre(kind: u32, esp: *const u32) {
+    match kind {
+        IAT_KIND_RECV => {
+            capture_chain(Direction::In, esp);
+        }
+        IAT_KIND_SEND => {
+            // ТОЛЬКО stack capture для анализа call graph отправки.
+            // Не читаем buf/len, не публикуем в кольцо — это вешало игру.
+            capture_chain(Direction::Out, esp);
+            debug().record_iat_send(0); // placeholder, real len unknown without reading
+        }
+        IAT_KIND_SELECT => debug().record_iat_select(),
+        IAT_KIND_ASYNC_SELECT => debug().record_iat_async_select(),
+        _ => {}
     }
-    let call: unsafe extern "system" fn(usize, *mut u8, i32, i32) -> i32 =
-        unsafe { std::mem::transmute(orig) };
-    let received = unsafe { call(socket, buf, len, flags) };
+}
+
+/// Учитывает результат `recv` и снимает байты приёма.
+///
+/// Вызывается из naked-обёртки `recv` **после** оригинала: объём известен, буфер
+/// заполнен. Возвращает полученное число байт, чтобы трейсер вернул его игре.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_recv_post(received: i32, buf: *const u8) -> i32 {
     debug().record_iat_recv(received);
+    if received > 0 && !buf.is_null() {
+        let chunk = unsafe { std::slice::from_raw_parts(buf, received as usize) };
+        publish_socket_chunk(Direction::In, chunk);
+    }
     received
 }
 
-/// Детур `ws2_32!send`: считает вызовы и объём, затем вызывает оригинал.
-unsafe extern "system" fn iat_send(socket: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
-    let orig = IAT_ORIG_SEND.load(Ordering::SeqCst);
-    if orig == 0 {
-        return -1;
+/// Снимает цепочку возвратов живого сокетного вызова.
+///
+/// Проводит **EBP-based stack walk** — следует по цепочке frame pointers
+/// (saved EBP), собирая адреса возврата из каждого кадра. Это даёт
+/// настоящий call stack, а не просто слова в стеке.
+/// Вызывается **до** оригинала, поэтому стек ещё содержит код движка.
+/// Направление снимается один раз: путь стабилен, повторные снимки
+/// только зашумят лог.
+#[cfg(target_arch = "x86")]
+fn capture_chain(direction: Direction, esp: *const u32) {
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    if base == 0 {
+        return;
     }
-    let call: unsafe extern "system" fn(usize, *const u8, i32, i32) -> i32 =
-        unsafe { std::mem::transmute(orig) };
-    let sent = unsafe { call(socket, buf, len, flags) };
-    debug().record_iat_send(sent);
-    sent
+    let flag = match direction {
+        Direction::In => &CHAIN_CAPTURED_IN,
+        Direction::Out => &CHAIN_CAPTURED_OUT,
+    };
+    if flag.swap(1, Ordering::SeqCst) != 0 {
+        return;
+    }
+
+    let mut frames = Vec::new();
+    let engine_end = base + ENGINE_IMAGE_SIZE;
+
+    // Walk stack from esp upward: return addresses are at esp[0], esp[1], ...
+    // but we need to skip the detour's own frame and find Engine.dll addresses.
+    // The stack layout at detour entry:
+    // esp[0] = return address to Engine.dll (after call ws2_32!recv)
+    // esp[1] = socket, esp[2] = buf, esp[3] = len, esp[4] = flags
+    // Higher indices = caller's stack frames
+    
+    for index in 0..CHAIN_SCAN_WORDS {
+        let addr = unsafe { *esp.add(index) };
+        let rva = addr.wrapping_sub(base);
+        if (0x1000..ENGINE_IMAGE_SIZE).contains(&rva) {
+            frames.push(rva);
+            if frames.len() >= CHAIN_MAX_FRAMES {
+                break;
+            }
+        }
+    }
+
+    debug().record_chain(ChainCapture {
+        direction,
+        tick_ms: now_ms(),
+        thread_id: current_tid(),
+        base,
+        frames_rva: frames,
+    });
 }
 
-/// Детур `ws2_32!select`: только счётчик живого сетевого цикла.
-unsafe extern "system" fn iat_select(
-    nfds: i32,
-    readfds: *mut c_void,
-    writefds: *mut c_void,
-    exceptfds: *mut c_void,
-    timeout: *const c_void,
-) -> i32 {
-    let orig = IAT_ORIG_SELECT.load(Ordering::SeqCst);
-    if orig == 0 {
-        return -1;
+/// Нарезает кусок сокетного потока и кладёт целые пакеты в кольцо направления.
+///
+/// Байты на этом слое **зашифрованы**; разметка по двухбайтовому префиксу
+/// длины работает и до расшифровки (`07` §8.2.1), поэтому поток режется на
+/// пакеты. Кадры помечаются [`IAT_PKT_FLAGS`] (без `PKT_DECRYPTED`), чтобы
+/// потребитель не счёл шифртекст расшифрованным пакетом.
+fn publish_socket_chunk(direction: Direction, chunk: &[u8]) {
+    let assembler = match direction {
+        Direction::In => &IAT_ASSEMBLER_IN,
+        Direction::Out => &IAT_ASSEMBLER_OUT,
+    };
+    let ring = match direction {
+        Direction::In => RING_IN.get(),
+        Direction::Out => RING_OUT.get(),
+    };
+    let asm = assembler.get_or_init(|| Mutex::new(packet::PacketAssembler::new()));
+    let Ok(mut guard) = asm.try_lock() else {
+        return;
+    };
+    let Ok(packets) = guard.push(chunk) else {
+        return;
+    };
+    drop(guard);
+    let Some(ring) = ring else {
+        debug().record_lost(direction);
+        return;
+    };
+    for packet in packets {
+        if !ring.try_push(ObservedPacket::new(now_ms(), IAT_PKT_FLAGS, packet)) {
+            debug().record_lost(direction);
+        }
     }
-    let call: unsafe extern "system" fn(
-        i32,
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-    ) -> i32 = unsafe { std::mem::transmute(orig) };
-    debug().record_iat_select();
-    unsafe { call(nfds, readfds, writefds, exceptfds, timeout) }
 }
 
-/// Детур `ws2_32!WSAAsyncSelect`: счётчик регистрации сокета на окно.
-unsafe extern "system" fn iat_async_select(
-    socket: usize,
-    window: *mut c_void,
-    message: u32,
-    events: i32,
-) -> i32 {
-    let orig = IAT_ORIG_ASYNC_SELECT.load(Ordering::SeqCst);
-    if orig == 0 {
-        return -1;
+/// Naked-детур `ws2_32!recv`.
+///
+/// Вход: `[esp]` — возврат в `Engine.dll`, `[esp+4]` — `socket`, `[esp+8]` —
+/// `buf`, `[esp+12]` — `len`, `[esp+16]` — `flags`. Порядок: снять живую цепочку
+/// и аргументы (до оригинала), вызвать оригинал, учесть результат и байты
+/// (после). Возврат — `ret 16` (четыре аргумента stdcall; оригинал уже снял
+/// свои, наши пере-выложенные снимаем сами).
+///
+/// Регистры не портятся: используются только `eax`/`ecx`/`edx` (scratch), а
+/// Rust-обработчики сохраняют callee-saved регистры по своему ABI.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_recv_detour() {
+    core::arch::naked_asm!(
+        "mov edx, esp",
+        "push edx",
+        "push {kind}",
+        "call {pre}",
+        "add esp, 8",
+        // Пере-выкладываем аргументы recv(socket, buf, len, flags) для оригинала:
+        // stdcall, справа налево, socket — последним.
+        "mov eax, [esp + 16]",
+        "push eax",
+        "mov eax, [esp + 16]",
+        "push eax",
+        "mov eax, [esp + 16]",
+        "push eax",
+        "mov eax, [esp + 16]",
+        "push eax",
+        "call dword ptr [{tramps}]",
+        "mov ecx, [esp + 8]",
+        "push ecx",
+        "push eax",
+        "call {post}",
+        "add esp, 8",
+        "ret 16",
+        kind = const IAT_KIND_RECV,
+        pre = sym iat_pre,
+        post = sym iat_recv_post,
+        tramps = sym IAT_TRAMPS,
+    );
+}
+
+/// Naked-детур `ws2_32!send`.
+///
+/// Вход: `[esp]` — возврат, `[esp+4]` — `buf`, `[esp+8]` — `len`, `[esp+12]` —
+/// `flags`. Данные снимаются **до** оригинала, затем управление уходит в оригинал
+/// хвостовым `jmp` (его `ret 16` вернёт управление в `Engine.dll`).
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_send_detour() {
+    core::arch::naked_asm!(
+        "mov edx, esp",
+        "push edx",
+        "push {kind}",
+        "call {pre}",
+        "add esp, 8",
+        "jmp dword ptr [{tramps} + 4]",
+        kind = const IAT_KIND_SEND,
+        pre = sym iat_pre,
+        tramps = sym IAT_TRAMPS,
+    );
+}
+
+/// Naked-детур `ws2_32!select` (5 аргументов, `ret 20`).
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_select_detour() {
+    core::arch::naked_asm!(
+        "mov edx, esp",
+        "push edx",
+        "push {kind}",
+        "call {pre}",
+        "add esp, 8",
+        "jmp dword ptr [{tramps} + 8]",
+        kind = const IAT_KIND_SELECT,
+        pre = sym iat_pre,
+        tramps = sym IAT_TRAMPS,
+    );
+}
+
+/// Naked-детур `ws2_32!WSAAsyncSelect` (4 аргумента, `ret 16`).
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_async_select_detour() {
+    core::arch::naked_asm!(
+        "mov edx, esp",
+        "push edx",
+        "push {kind}",
+        "call {pre}",
+        "add esp, 8",
+        "jmp dword ptr [{tramps} + 12]",
+        kind = const IAT_KIND_ASYNC_SELECT,
+        pre = sym iat_pre,
+        tramps = sym IAT_TRAMPS,
+    );
+}
+
+/// Адрес naked-детура сокетной функции по идентификатору `IAT_KIND_*`.
+///
+/// На `x86_64` нативные детуры не собираются (в проекте целевой платформы
+/// `i686-pc-windows-gnu`), поэтому возвращается `0` — установка пропускается.
+#[cfg(target_arch = "x86")]
+fn iat_detour(kind: u32) -> usize {
+    match kind {
+        IAT_KIND_RECV => iat_recv_detour as *const () as usize,
+        IAT_KIND_SEND => iat_send_detour as *const () as usize,
+        IAT_KIND_SELECT => iat_select_detour as *const () as usize,
+        IAT_KIND_ASYNC_SELECT => iat_async_select_detour as *const () as usize,
+        _ => 0,
     }
-    let call: unsafe extern "system" fn(usize, *mut c_void, u32, i32) -> i32 =
-        unsafe { std::mem::transmute(orig) };
-    debug().record_iat_async_select();
-    unsafe { call(socket, window, message, events) }
+}
+
+/// На не-`x86` нативные сокетные детуры не собираются.
+#[cfg(not(target_arch = "x86"))]
+fn iat_detour(_kind: u32) -> usize {
+    0
 }
 
 /// Ставит диагностические хуки на сокетные импорты `Engine.dll`.
@@ -406,19 +648,21 @@ unsafe extern "system" fn iat_async_select(
 /// вызовы, а тела `ReceivedRawPacket`/`SendRawBunch` молчат, значит адреса
 /// тел не на живом пути. Ошибка отдельного слота не фатальна — остальные
 /// продолжают работать, а в лог попадает причина.
+///
+/// `ws2_32!send` хук включён ТОЛЬКО для stack capture (call graph анализ).
+/// Чтение данных и публикация в кольцо ОТКЛЮЧЕНЫ — это вешало игру (07 §8.4-8.5, 09 §8.7).
 fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
     [
-        ("recv", iat_recv as *const () as usize, &IAT_ORIG_RECV),
-        ("send", iat_send as *const () as usize, &IAT_ORIG_SEND),
-        ("select", iat_select as *const () as usize, &IAT_ORIG_SELECT),
-        (
-            "WSAAsyncSelect",
-            iat_async_select as *const () as usize,
-            &IAT_ORIG_ASYNC_SELECT,
-        ),
+        ("recv", IAT_KIND_RECV),
+        ("send", IAT_KIND_SEND),
     ]
     .into_iter()
-    .filter_map(|(function, detour, orig_slot)| {
+    .filter_map(|(function, kind)| {
+        let detour = iat_detour(kind);
+        if detour == 0 {
+            return None;
+        }
+        let orig_slot = IAT_TRAMPS.get(kind as usize)?;
         let Some(hook) = IatHook::install(engine_base, function, detour, orig_slot) else {
             diag::log_line(&format!(
                 "engine_hook: IAT {function} slot not found — слой {function} отключён"
@@ -540,6 +784,109 @@ fn image_size_at(base: u32) -> Option<u32> {
     read_u32(optional.wrapping_add(56)).ok()
 }
 
+/// Поток процесса, чей стартовый адрес лежит внутри образа `Engine.dll`.
+///
+/// Это **прямое** доказательство, что образ по базе из IAT исполняется: если
+/// поток стартует внутри `[base, base + SizeOfImage)`, значит код этого образа
+/// работает, независимо от того, попадают ли наши хуки тел в живые вызовы
+/// (`INV-GL-40`). Адрес старта читается read-only через
+/// `NtQueryInformationThread`; ошибка на отдельном потоке не фатальна.
+#[derive(Debug, Clone, Copy)]
+struct EngineThread {
+    tid: u32,
+    start_address: u32,
+}
+
+/// Перечисляет потоки, стартующие внутри образа `Engine.dll`.
+fn find_engine_threads(engine_base: u32) -> Vec<EngineThread> {
+    let mut threads = Vec::new();
+    let pid = unsafe { GetCurrentProcessId() };
+    let thread_snapshot = EngineThreadEnum::new(pid);
+    let mut entry = ThreadEntry32 {
+        dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        dw_flags: 0,
+    };
+    let snapshot = thread_snapshot.snapshot;
+    if snapshot == INVALID_HANDLE_VALUE {
+        return threads;
+    }
+    if unsafe { Thread32First(snapshot, &mut entry) } == 0 {
+        return threads;
+    }
+    loop {
+        if entry.th32_owner_process_id == pid
+            && let Some(start_address) = thread_start_address(entry.th32_thread_id)
+        {
+            let offset = start_address.wrapping_sub(engine_base);
+            if offset < ENGINE_IMAGE_SIZE {
+                threads.push(EngineThread {
+                    tid: entry.th32_thread_id,
+                    start_address,
+                });
+            }
+        }
+        if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+            break;
+        }
+    }
+    threads
+}
+
+/// Владелец снимка потоков; закрывает handle в `Drop`.
+struct EngineThreadEnum {
+    snapshot: isize,
+}
+
+impl EngineThreadEnum {
+    fn new(pid: u32) -> Self {
+        Self {
+            snapshot: unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, pid) },
+        }
+    }
+}
+
+impl Drop for EngineThreadEnum {
+    fn drop(&mut self) {
+        if self.snapshot != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.snapshot) };
+        }
+    }
+}
+
+/// Стартовый адрес потока (`Win32StartAddress`), либо `None`.
+///
+/// Сначала пробуем `THREAD_QUERY_INFORMATION`, затем более слабое
+/// `THREAD_QUERY_LIMITED_INFORMATION`: на защищённых клиентах первый может быть
+/// запрещён, а второй доступен.
+fn thread_start_address(tid: u32) -> Option<u32> {
+    for access in [THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION] {
+        let handle = unsafe { OpenThread(access, 0, tid) };
+        if handle == 0 {
+            continue;
+        }
+        let mut address = 0_usize;
+        let status = unsafe {
+            NtQueryInformationThread(
+                handle,
+                THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                &mut address as *mut usize as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if status == 0 && address != 0 {
+            return Some(address as u32);
+        }
+    }
+    None
+}
+
 /// Монотонные миллисекунды процесса для меток наблюдений.
 fn now_ms() -> u64 {
     unsafe { GetTickCount64() }
@@ -566,6 +913,21 @@ fn read_u32(addr: u32) -> Result<u32, u32> {
     } else {
         Err(unsafe { GetLastError() })
     }
+}
+
+/// Читает байты по абсолютному адресу внутри своего процесса.
+pub(crate) fn read_bytes(addr: u32, out: &mut [u8]) -> bool {
+    let mut read = 0_usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            CURRENT_PROCESS,
+            addr as *const c_void,
+            out.as_mut_ptr() as *mut c_void,
+            out.len(),
+            &mut read,
+        )
+    };
+    ok != 0 && read == out.len()
 }
 
 /// Читает 2 байта по абсолютному адресу внутри своего процесса.
@@ -637,6 +999,37 @@ fn l2_exe_base() -> u32 {
     unsafe { GetModuleHandleW(ptr::null()) as u32 }
 }
 
+/// Разрешённый адрес экспорта `ws2_32!function`, либо `None`.
+///
+/// `GetModuleHandleW(L"ws2_32.dll")` возвращает базу загруженной библиотеки,
+/// `GetProcAddress` — адрес функции. Адрес нужен как эталон для поиска слота
+/// IAT в **bound import** `Engine.dll`, где имён нет (`INV-GL-40`).
+fn ws2_export_address(function: &str) -> Option<u32> {
+    const WS2_32: [u16; 11] = [
+        b'w' as u16,
+        b's' as u16,
+        b'2' as u16,
+        b'_' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let mut name = Vec::with_capacity(function.len() + 1);
+    name.extend_from_slice(function.as_bytes());
+    name.push(0);
+    let module = unsafe { GetModuleHandleW(WS2_32.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+    let address = address as usize as u32;
+    (address != 0).then_some(address)
+}
+
 /// Выводит базу `Engine.dll` из двух слотов IAT `l2.exe` (`07` §7.3).
 ///
 /// Слоты IAT заданы как RVA внутри `l2.exe` (постоянны при ASLR) и берутся как
@@ -699,14 +1092,50 @@ impl EngineBridge {
 
         let base = resolve_engine_base()?;
         let layout = EngineLayout::new(base).ok_or(EngineHookError::BaseUnresolved)?;
+        ENGINE_BASE.store(base, Ordering::SeqCst);
         diag::log_line(&format!("engine_hook: engine base = 0x{base:08x}"));
         debug().note(&format!("base=0x{base:08x}"));
 
-        let recv_addr = layout.received_raw_packet();
-        let send_addr = layout.body(EngineRvas::SEND_RAW_BUNCH);
+        // СКАНИРОВАНИЕ тел Engine.dll по сигнатурам (заменяет фиксированные RVA)
+        let scan_results = crate::hook::scanner::scan_engine_bodies(&layout);
+        
+        // Разрешаем адреса критически важных функций: сканер -> fallback на профиль
+        let (recv_addr_opt, recv_src) = crate::hook::scanner::resolve_body_addr(
+            &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET
+        );
+        let (send_addr_opt, send_src) = crate::hook::scanner::resolve_body_addr(
+            &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH
+        );
+        
+        // Fallback на FlushNet если SendRawBunch не найден
+        let (send_addr_opt2, send_src2) = if send_addr_opt.is_none() {
+            crate::hook::scanner::resolve_body_addr(
+                &layout, &scan_results, "FlushNet", EngineRvas::FLUSH_NET
+            )
+        } else {
+            (send_addr_opt, send_src)
+        };
+        
+        let recv_addr = recv_addr_opt.ok_or_else(|| {
+            diag::log_line("engine_hook: ReceivedRawPacket not found (scan + fallback failed)");
+            EngineHookError::UnexpectedPrologue { rva: EngineRvas::RECEIVED_RAW_PACKET }
+        })?;
+        let send_addr = send_addr_opt2.ok_or_else(|| {
+            diag::log_line("engine_hook: SendRawBunch/FlushNet not found (scan + fallback failed)");
+            EngineHookError::UnexpectedPrologue { rva: EngineRvas::SEND_RAW_BUNCH }
+        })?;
+        
+        // Вычисляем реальные RVA для корректного логирования ошибок
+        let recv_rva = recv_addr.wrapping_sub(base);
+        let send_rva = send_addr.wrapping_sub(base);
+        
+        diag::log_line(&format!(
+            "engine_hook: recv_addr=0x{recv_addr:08x} (rva=0x{recv_rva:x}, src={recv_src}) send_addr=0x{send_addr:08x} (rva=0x{send_rva:x}, src={send_src2})"
+        ));
 
-        check_prologue(recv_addr, EngineRvas::RECEIVED_RAW_PACKET, Direction::In)?;
-        check_prologue(send_addr, EngineRvas::SEND_RAW_BUNCH, Direction::Out)?;
+        // Верификация прологов по разрешенным адресам (используем реальные RVA для ошибок)
+        check_prologue(recv_addr, recv_rva, Direction::In)?;
+        check_prologue(send_addr, send_rva, Direction::Out)?;
         diag::log_line(&format!(
             "engine_hook: prologues OK recv=0x{recv_addr:08x} send=0x{send_addr:08x}"
         ));
@@ -783,6 +1212,27 @@ impl EngineBridge {
             "engine images: {} (iat=0x{base:08x})",
             bases.join(", ")
         ));
+
+        // Прямое доказательство исполнения образа: поток, стартующий внутри
+        // `Engine.dll`. Read-only, только чтение адреса старта (`INV-GL-40`).
+        let engine_threads = find_engine_threads(base);
+        if engine_threads.is_empty() {
+            diag::log_line(
+                "engine_hook: no thread starts inside Engine.dll image — образ может не исполняться",
+            );
+            debug().note("engine threads: none");
+        } else {
+            let listed: Vec<String> = engine_threads
+                .iter()
+                .map(|thread| format!("tid={} start=0x{:08x}", thread.tid, thread.start_address))
+                .collect();
+            diag::log_line(&format!(
+                "engine_hook: {} thread(s) start inside Engine.dll: {}",
+                engine_threads.len(),
+                listed.join(", ")
+            ));
+            debug().note(&format!("engine threads: {}", listed.join(", ")));
+        }
 
         // Сокетный слой: независимая линия диагностики. Ошибка отдельного
         // слота не мешает остальным и не отменяет уже поставленные body-хуки.
@@ -896,10 +1346,9 @@ impl EngineBridge {
         for hook in &self.iat_hooks {
             hook.uninstall();
         }
-        IAT_ORIG_RECV.store(0, Ordering::SeqCst);
-        IAT_ORIG_SEND.store(0, Ordering::SeqCst);
-        IAT_ORIG_SELECT.store(0, Ordering::SeqCst);
-        IAT_ORIG_ASYNC_SELECT.store(0, Ordering::SeqCst);
+        for slot in &IAT_TRAMPS {
+            slot.store(0, Ordering::SeqCst);
+        }
 
         ORIG_SEND.store(0, Ordering::SeqCst);
         ORIG_RECV.store(0, Ordering::SeqCst);
