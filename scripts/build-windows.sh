@@ -120,20 +120,21 @@ validate_segment purpose "$purpose"
 validate_segment version "$version"
 
 builds_dir="$root_dir/builds/$purpose"
-bundle_dir="$builds_dir/$version"
+# Чистое имя архива без git-хеша: ghostline-0.1.1.zip
+archive_name="ghostline-${pkg_version}.zip"
+archive_path="$builds_dir/$archive_name"
 
-if [ -e "$bundle_dir" ] && [ "${FORCE:-0}" != "1" ]; then
-    echo "Комплект $purpose/$version уже существует: $bundle_dir" >&2
-    echo "При изменении состава или бинарников выпустите новую версию:" >&2
-    echo "  BUNDLE_VERSION=<новая> $0" >&2
+if [ -e "$archive_path" ] && [ "${FORCE:-0}" != "1" ]; then
+    echo "Архив $purpose/$archive_name уже существует: $archive_path" >&2
+    echo "При изменении состава или бинарников выпустите новую версию (обновите version в Cargo.toml):" >&2
     echo "Для осознанной перезаписи: FORCE=1 $0" >&2
     exit 1
 fi
 
-mkdir -p "$(dirname "$bundle_dir")"
+mkdir -p "$builds_dir"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-publish_stage="$(mktemp -d "$(dirname "$bundle_dir")/.bundle.XXXXXXXX")"
+publish_stage="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
 trap 'rm -rf "$stage" "$publish_stage"' EXIT
 dist="$publish_stage/dist"
 mkdir -p "$dist"
@@ -258,7 +259,7 @@ now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$dist/BUILD-INFO.txt" <<EOF
 name=ghostline ${purpose}
 purpose=Этап 1: инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
-version=${version}
+version=${pkg_version}
 date=${now}
 git_rev=$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || echo unknown)
 git_dirty=$([ -n "$git_dirty" ] && echo 1 || echo 0)
@@ -272,7 +273,7 @@ EOF
 
 # --- README.md комплекта ---------------------------------------------------
 cat > "$dist/README.md" <<EOF
-# Комплект ghostline: этап 1 (${purpose}) ${version}
+# Комплект ghostline: этап 1 (${purpose}) ${pkg_version}
 
 Готовый Windows-комплект. Он описывает, что это за комплект, зачем он собран,
 что в него входит, как запустить и в каком состоянии проверен. Подробная
@@ -283,7 +284,7 @@ cat > "$dist/README.md" <<EOF
 | Назначение | Этап 1: инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
 | Причина создания | Проверка, что in-process хук \`Engine.dll\` снимает plaintext L2, до реализации отправки \`SendPacket\` |
 | Дата подготовки | ${now} |
-| Версия комплекта | ${version} |
+| Версия комплекта | ${pkg_version} |
 | Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта по \`INSTRUCTIONS.md\` |
 
 ## Состав комплекта
@@ -323,34 +324,18 @@ cat > "$dist/README.md" <<EOF
 EOF
 
 # --- Публикация ------------------------------------------------------------
-archive_name="ghostline-${bundle_dir##*/}.zip"
 (
     cd "$dist"
     zip -qr "$publish_stage/$archive_name" .
     unzip -tq "$publish_stage/$archive_name"
 )
 
-# Новая версия становится видна целиком. При явной пересборке сохраняем
-# пользовательские файлы в каталоге версии и заменяем ZIP последним.
-publish_lock="$bundle_dir.publishing"
-if ! mkdir "$publish_lock"; then
-    echo "Не удалось занять каталог для публикации: $publish_lock" >&2
-    echo "Если он остался после прерванной сборки, убедитесь, что сборка закончилась, и удалите пустой каталог блокировки." >&2
-    exit 1
-fi
-trap 'rmdir "$publish_lock"; rm -rf "$stage" "$publish_stage"' EXIT
-if [ -d "$bundle_dir" ] && [ "${FORCE:-0}" = "1" ]; then
-    cp -R "$dist"/. "$bundle_dir/"
-    mv -f "$publish_stage/$archive_name" "$bundle_dir/$archive_name"
-else
-    if [ -e "$bundle_dir" ]; then
-        echo "Каталог версии уже существует: $bundle_dir" >&2
-        exit 1
-    fi
-    mv "$publish_stage/$archive_name" "$dist/$archive_name"
-    mv "$dist" "$bundle_dir"
-fi
+# Перемещаем архив в builds/stage1-windows/ghostline-0.1.1.zip
+mv -f "$publish_stage/$archive_name" "$archive_path"
 
-echo "Комплект собран: $bundle_dir"
-echo "ZIP-архив: $bundle_dir/$archive_name"
-ls -la "$bundle_dir"
+# Очищаем временные каталоги
+rm -rf "$stage" "$publish_stage"
+
+echo "Комплект собран: $builds_dir"
+echo "ZIP-архив: $archive_path"
+ls -la "$archive_path"

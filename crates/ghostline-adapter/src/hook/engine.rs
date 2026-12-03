@@ -49,6 +49,14 @@ impl EngineRvas {
     /// Первый кадр после `call ws2_32!send` — адрес `0x3EFBF6`.
     /// Вероятно `FlushNet` или `SendRawBunch` с другим оффсетом в этом билде.
     pub const SEND_CANDIDATE_1: u32 = 0x3EFBF6;
+    /// Кандидат на отправку: первый валидный кадр в OUT-цепочке над 0x3EFBF6.
+    /// Выяснен через IAT send stack walk (dev19-send-stack): OUT цепочка
+    /// `0x102a4f 0x3efbf6 0x382079 0x25417e...`. Это вероятная точка входа
+    /// враппера отправки (вероятно `SendRawBunch` или `FlushNet`).
+    pub const SEND_CANDIDATE_2: u32 = 0x382079;
+    /// Кандидат на отправку: второй кадр в OUT-цепочке над 0x3EFBF6.
+    /// Альтернативная точка входа отправки.
+    pub const SEND_CANDIDATE_3: u32 = 0x25417E;
 }
 
 /// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
@@ -73,9 +81,11 @@ pub struct BodyProbe {
 /// приём, `TickFlush` — общий цикл сброса. Порядок строк снимка совпадает с
 /// порядком массива.
 ///
-/// Добавлен кандидат `send_candidate_1` (RVA 0x3EFBF6) — найден через
-/// IAT send stack walk (dev19-send-stack): первый кадр после `call ws2_32!send`.
-pub const BODY_PROBES: [BodyProbe; 6] = [
+/// Добавлены кандидаты `send_candidate_1..3` (RVA 0x3EFBF6, 0x382079, 0x25417E)
+/// — найдены через IAT send stack walk (dev19-send-stack): OUT цепочка
+/// `0x102a4f 0x3efbf6 0x382079 0x25417e...`. 0x3EFBF6 — внутри функции,
+/// 0x382079 — первый валидный кадр (точка входа), 0x25417E — второй кадр.
+pub const BODY_PROBES: [BodyProbe; 8] = [
     BodyProbe {
         label: "flushnet",
         rva: EngineRvas::FLUSH_NET,
@@ -99,6 +109,14 @@ pub const BODY_PROBES: [BodyProbe; 6] = [
     BodyProbe {
         label: "send_cand1",
         rva: EngineRvas::SEND_CANDIDATE_1,
+    },
+    BodyProbe {
+        label: "send_cand2",
+        rva: EngineRvas::SEND_CANDIDATE_2,
+    },
+    BodyProbe {
+        label: "send_cand3",
+        rva: EngineRvas::SEND_CANDIDATE_3,
     },
 ];
 
@@ -174,6 +192,9 @@ impl EngineLayout {
             EngineRvas::READ_INPUT,
             EngineRvas::TICK_FLUSH,
             EngineRvas::TICK_DISPATCH,
+            EngineRvas::SEND_CANDIDATE_1,
+            EngineRvas::SEND_CANDIDATE_2,
+            EngineRvas::SEND_CANDIDATE_3,
         ]
         .iter()
         .all(|&rva| rva_in_image(rva));

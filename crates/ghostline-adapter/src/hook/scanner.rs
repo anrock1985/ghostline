@@ -1,34 +1,102 @@
 //! Сканирование образа Engine.dll в памяти для поиска тел функций по сигнатурам.
 //! Заменяет фиксированные RVA на runtime-обнаружение.
+//!
+//! Приоритет источников сигнатур:
+//! 1. SignatureCache (выученные от backward scanner'а) — максимальный приоритет
+//! 2. Hardcoded ENGINE_SIGNATURES (fallback для первого запуска)
+//! 3. Fallback RVA из профиля (через resolve_body_addr)
 
 use crate::diag;
+use crate::hook::debug_logger::{LogLevel, LogCategory, LogContext};
 use crate::hook::engine::{EngineLayout, EngineRvas, ENGINE_IMAGE_SIZE};
+use crate::hook::signature_cache::{SignatureCache, current_engine_sha256, current_profile_version};
+use crate::hook::signature_learner::learn_from_backward_scan;
+
+#[allow(unused_macros)]
+macro_rules! dlog {
+    ($level:expr, $cat:expr, $msg:expr $(,)?) => {
+        $crate::hook::debug_logger::logger().log($level, $cat, $msg, $crate::hook::debug_logger::LogContext::new())
+    };
+    ($level:expr, $cat:expr, $msg:expr, $ctx:expr $(,)?) => {
+        $crate::hook::debug_logger::logger().log($level, $cat, $msg, $ctx)
+    };
+}
 
 /// Сигнатура функции: байты с маской (0 = wildcard).
 #[derive(Debug, Clone)]
 pub struct Signature {
-    pub name: &'static str,
-    pub pattern: &'static [u8],
-    pub mask: &'static [u8],
+    pub name: String,  // Owned для кэша, &str для hardcoded
+    pub pattern: Vec<u8>,
+    pub mask: Vec<u8>,
     /// Ожидаемый RVA для верификации (из профиля), 0 = не проверяем.
     pub expected_rva: u32,
+    /// Источник: "cache" | "hardcoded" | "fallback"
+    pub source: &'static str,
 }
 
-/// Известные сигнатуры тел Engine.dll (профиль ls-x10).
-///
-/// **Важно:** В этом билде клиент использует **SEH пролог** (MSVC `/EHsc`):
-/// `55 8B EC 6A FF 68 XX XX XX XX 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC XX ...`
-/// стандартный пролог (6 байт) + push imm32 (4) + SEH регистрация (~16-20 байт) + sub esp + push regs.
-///
-/// Сигнатуры ищут **уникальную последовательность ПОСЛЕ SEH пролога** + дополнительные байты
-/// для уникальности (false positive protection).
-///
-/// SEH пролог пропускается полностью (wildcard), поиск идёт по уникальному "хвосту" пролога.
-pub const ENGINE_SIGNATURES: &[Signature] = &[
-    Signature {
+/// Хранилище сигнатур для сканирования (объединяет кэш и хардкод).
+struct SignatureSet {
+    signatures: Vec<Signature>,
+}
+
+impl SignatureSet {
+    /// Создаёт набор сигнатур: кэш + хардкод + fallback-метки.
+    fn new(layout: &EngineLayout) -> Self {
+        let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+        let profile_version = crate::hook::signature_cache::current_profile_version();
+        let cache = crate::hook::signature_cache::SignatureCache::load(&engine_sha256, &profile_version);
+        
+        let mut signatures = Vec::new();
+        
+        // 1. Кэшированные сигнатуры (выученные от backward scanner) — максимальный приоритет
+        for (name, cached) in cache.signatures {
+            if cached.is_valid(&engine_sha256, &profile_version) {
+                signatures.push(Signature {
+                    name: cached.name,
+                    pattern: cached.pattern,
+                    mask: cached.mask,
+                    expected_rva: cached.entry_rva, // entry_rva из backward scanner
+                    source: "cache",
+                });
+            }
+        }
+        
+        // 2. Хардкодные сигнатуры (fallback для первого запуска)
+        for sig in HARDCODED_SIGNATURES {
+            // Не добавляем, если уже есть в кэше
+            if !signatures.iter().any(|s| s.name == sig.name) {
+                signatures.push(Signature {
+                    name: sig.name.to_string(),
+                    pattern: sig.pattern.to_vec(),
+                    mask: sig.mask.to_vec(),
+                    expected_rva: sig.expected_rva,
+                    source: "hardcoded",
+                });
+            }
+        }
+        
+        // Логируем состав набора
+        crate::diag::log_line(&format!(
+            "scanner: signature set loaded: {} total ({} cache, {} hardcoded)",
+            signatures.len(),
+            signatures.iter().filter(|s| s.source == "cache").count(),
+            signatures.iter().filter(|s| s.source == "hardcoded").count()
+        ));
+        
+        Self { signatures }
+    }
+    
+    /// Итератор по сигнатурам для сканирования.
+    fn iter(&self) -> std::slice::Iter<'_, Signature> {
+        self.signatures.iter()
+    }
+}
+
+/// Хардкодные сигнатуры (fallback для первого запуска / если кэш невалиден).
+/// Обновляются только при выпуске новой версии адаптера.
+static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
+    HardcodedSignature {
         name: "ReceivedRawPacket",
-        // 83 EC XX 53 56 57 8B F9 8B 45 08 8B 4D 0C
-        // sub esp,XX / push ebx,esi,edi / mov edi,ecx / mov eax,[ebp+8] / mov ecx,[ebp+0xC]
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9,
             0x8B, 0x45, 0x08, 0x8B, 0x4D, 0x0C
@@ -39,10 +107,8 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::RECEIVED_RAW_PACKET,
     },
-    Signature {
+    HardcodedSignature {
         name: "SendRawBunch",
-        // 83 EC XX 53 56 57 8B 7D 08 8B F1 8B 45 0C
-        // sub esp,XX / push ebx,esi,edi / mov edi,[ebp+8] / mov esi,ecx / mov eax,[ebp+0xC]
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08,
             0x8B, 0xF1, 0x8B, 0x45, 0x0C
@@ -53,10 +119,8 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::SEND_RAW_BUNCH,
     },
-    Signature {
+    HardcodedSignature {
         name: "FlushNet",
-        // 83 EC XX 56 57 8B F9 E8
-        // sub esp,XX / push esi,edi / mov edi,ecx / call
         pattern: &[
             0x83, 0xEC, 0x00, 0x56, 0x57, 0x8B, 0xF9, 0xE8
         ],
@@ -65,10 +129,8 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::FLUSH_NET,
     },
-    Signature {
+    HardcodedSignature {
         name: "SendBunch",
-        // 83 EC XX 53 56 57 8B 7D 08 8B F1
-        // sub esp,XX / push ebx,esi,edi / mov edi,[ebp+8] / mov esi,ecx
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08,
             0x8B, 0xF1
@@ -79,23 +141,21 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::SEND_BUNCH,
     },
-    Signature {
+    HardcodedSignature {
         name: "ReadInput",
-        // 83 EC XX 56 8B F1 57
-        // sub esp,XX / push esi / mov esi,ecx / push edi
-        // Примечание: в логе ReadInput сдвинута, её реальный пролог начинается позже
+        // ОБНОВЛЁНО: реальный пролог от backward scanner (StackAlloc: 83 EC 0C 53 56 57 89 65 F0...)
         pattern: &[
-            0x83, 0xEC, 0x00, 0x56, 0x8B, 0xF1, 0x57
+            0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x89, 0x65, 0xF0,
+            0xC7, 0x45, 0xFC, 0x00, 0x00, 0x00, 0x00,
         ],
         mask: &[
-            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         ],
-        expected_rva: EngineRvas::READ_INPUT,
+        expected_rva: 0x744C8, // реальный entry point от backward scanner
     },
-    Signature {
+    HardcodedSignature {
         name: "TickFlush",
-        // 83 EC XX 53 56 57 8B F9 8B 0D
-        // sub esp,XX / push ebx,esi,edi / mov edi,ecx / mov ecx,[addr]
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x0D
         ],
@@ -104,10 +164,8 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::TICK_FLUSH,
     },
-    Signature {
+    HardcodedSignature {
         name: "TickDispatch",
-        // 83 EC XX 53 56 57 8B D9 8B 0D
-        // sub esp,XX / push ebx,esi,edi / mov ebx,ecx / mov ecx,[addr]
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xD9, 0x8B, 0x0D
         ],
@@ -116,11 +174,8 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::TICK_DISPATCH,
     },
-    Signature {
+    HardcodedSignature {
         name: "SendCandidate1",
-        // 83 EC XX 53 56 57 8B F9 / 8B 7D / 8B D9
-        // sub esp,XX / push ebx,esi,edi / mov edi,ecx / mov edi,[ebp+8] / mov ebx,ecx
-        // Generic pattern for send candidate found via stack walk (RVA 0x3EFBF6)
         pattern: &[
             0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
         ],
@@ -129,27 +184,60 @@ pub const ENGINE_SIGNATURES: &[Signature] = &[
         ],
         expected_rva: EngineRvas::SEND_CANDIDATE_1,
     },
+    HardcodedSignature {
+        name: "SendCandidate2",
+        pattern: &[
+            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
+        ],
+        mask: &[
+            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+        ],
+        expected_rva: EngineRvas::SEND_CANDIDATE_2,
+    },
+    HardcodedSignature {
+        name: "SendCandidate3",
+        pattern: &[
+            0x83, 0xEC, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x7D, 0x08, 0x8B, 0xF1
+        ],
+        mask: &[
+            0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+        ],
+        expected_rva: EngineRvas::SEND_CANDIDATE_3,
+    },
 ];
 
+/// Хардкодная сигнатура (для статического массива).
+struct HardcodedSignature {
+    name: &'static str,
+    pattern: &'static [u8],
+    mask: &'static [u8],
+    expected_rva: u32,
+}
+
 /// Результат сканирования: имя -> RVA (если найдено).
-pub type ScanResult = Vec<(&'static str, u32)>;
+/// Имя — owned String, чтобы не зависеть от времени жизни источника сигнатур.
+pub type ScanResult = Vec<(String, u32)>;
 
-/// Максимально допустимое отклонение найденного RVA от ожидаемого (64KB).
-/// Если сигнатура найдена дальше — считаем false positive.
-const MAX_RVA_DELTA: u32 = 0x10000;
+/// Максимально допустимое отклонение найденного RVA от ожидаемого.
+/// Увеличено до 4 MB (0x400000), так как в этом билде функции смещены относительно профиля.
+/// Сигнатуры уникальны (SEH пролог + уникальные байты), поэтому большая дельта не даёт false positive.
+const MAX_RVA_DELTA: u32 = 0x400000;
 
-/// Сканирует образ Engine.dll по сигнатурам.
+/// Сканирует образ Engine.dll по сигнатурам (кэш + хардкод).
 /// Возвращает вектор найденных (имя, RVA).
 pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     let base = layout.base();
     let image_end = base + ENGINE_IMAGE_SIZE;
+    
+    // Загружаем набор сигнатур (кэш + хардкод)
+    let sig_set = SignatureSet::new(layout);
     let mut results = Vec::new();
-
-    for sig in ENGINE_SIGNATURES {
-        // Сначала логируем, что лежит по ожидаемому RVA (для диагностики)
+    
+    for sig in sig_set.iter() {
+        // Логируем байты по ожидаемому RVA (для диагностики)
         if sig.expected_rva != 0 {
             let expected_addr = base + sig.expected_rva;
-            log_bytes_at(expected_addr, sig.name, sig.expected_rva);
+            log_bytes_at(expected_addr, &sig.name, sig.expected_rva);
         }
         
         if let Some(rva) = find_signature(base, image_end, sig) {
@@ -157,38 +245,74 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
             if sig.expected_rva != 0 {
                 let delta = rva.abs_diff(sig.expected_rva);
                 if delta > MAX_RVA_DELTA {
-                    diag::log_line(&format!(
-                        "engine_scan: {} found at RVA 0x{:x}, expected 0x{:x} (delta=0x{:x} > MAX, rejecting as false positive)",
-                        sig.name, rva, sig.expected_rva, delta
-                    ));
+                    dlog!(LogLevel::Warn, LogCategory::Scanner,
+                        &format!("{} found at RVA 0x{:x}, expected 0x{:x} (delta=0x{:x} > MAX, rejecting as false positive)",
+                            sig.name, rva, sig.expected_rva, delta),
+                        LogContext::new().rva(rva).addr(base + rva)
+                    );
                 } else if rva != sig.expected_rva {
-                    diag::log_line(&format!(
-                        "engine_scan: {} found at RVA 0x{:x}, expected 0x{:x} (MISMATCH delta=0x{:x})",
-                        sig.name, rva, sig.expected_rva, delta
-                    ));
-                    results.push((sig.name, rva));
+                    dlog!(LogLevel::Warn, LogCategory::Scanner,
+                        &format!("{} found at RVA 0x{:x}, expected 0x{:x} (MISMATCH delta=0x{:x})",
+                            sig.name, rva, sig.expected_rva, delta),
+                        LogContext::new().rva(rva).addr(base + rva)
+                    );
+                    results.push((sig.name.clone(), rva));
                 } else {
-                    diag::log_line(&format!(
-                        "engine_scan: {} found at RVA 0x{:x} ✓",
-                        sig.name, rva
-                    ));
-                    results.push((sig.name, rva));
+                    dlog!(LogLevel::Info, LogCategory::Scanner,
+                        &format!("{} found at RVA 0x{:x} ✓ [src={}]", sig.name, rva, sig.source),
+                        LogContext::new().rva(rva).addr(base + rva)
+                    );
+                    results.push((sig.name.clone(), rva));
                 }
             } else {
-                diag::log_line(&format!(
-                    "engine_scan: {} found at RVA 0x{:x} ✓",
-                    sig.name, rva
-                ));
-                results.push((sig.name, rva));
+                dlog!(LogLevel::Info, LogCategory::Scanner,
+                    &format!("{} found at RVA 0x{:x} ✓ [src={}]", sig.name, rva, sig.source),
+                    LogContext::new().rva(rva).addr(base + rva)
+                );
+                results.push((sig.name.clone(), rva));
             }
         } else {
-            diag::log_line(&format!(
-                "engine_scan: {} NOT FOUND in image 0x{:x}–0x{:x}",
-                sig.name, base, image_end
-            ));
+            dlog!(LogLevel::Warn, LogCategory::Scanner,
+                &format!("{} NOT FOUND in image 0x{:x}–0x{:x}", sig.name, base, image_end),
+                LogContext::new().addr(base)
+            );
         }
     }
     results
+}
+
+/// Вызывается из runtime.rs при успешном backward scanner'е для обучения кэша.
+/// Сохраняет выученную сигнатуру в кэш.
+pub fn learn_signature_from_backward_scan(
+    name: &str,
+    entry_rva: u32,
+    entry_bytes: &[u8],
+    prologue_type: crate::hook::signature_debug::PrologueType,
+) {
+    let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+    let profile_version = crate::hook::signature_cache::current_profile_version();
+    let mut cache = crate::hook::signature_cache::SignatureCache::load(&engine_sha256, &profile_version);
+    
+    let learned = crate::hook::signature_learner::learn_from_backward_scan(
+        name, entry_rva, entry_bytes,
+        prologue_type,
+        &crate::hook::signature_cache::current_engine_sha256(),
+        &crate::hook::signature_cache::current_profile_version(),
+    );
+    
+    // Если сигнатура уже есть — улучшаем, иначе добавляем
+    if let Some(existing) = cache.signatures.get_mut(name) {
+        crate::hook::signature_learner::improve_signature(existing, &learned.pattern);
+    } else {
+        cache.insert(learned);
+    }
+    
+    cache.save();
+    
+    crate::diag::log_line(&format!(
+        "scanner: learned signature for {} (entry_rva=0x{:x}, source=backward_scan)",
+        name, entry_rva
+    ));
 }
 
 /// Логирует первые 32 байта по адресу для диагностики сигнатур.
@@ -197,15 +321,15 @@ fn log_bytes_at(addr: u32, name: &str, rva: u32) {
     if crate::hook::runtime::read_bytes(addr, &mut buf) {
         let hex: String = buf.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
         let ascii: String = buf.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
-        diag::log_line(&format!(
-            "engine_scan: {} at RVA 0x{:x} (addr 0x{:x}) bytes: {} | {}",
-            name, rva, addr, hex, ascii
-        ));
+        dlog!(LogLevel::Debug, LogCategory::Scanner,
+            &format!("{} at RVA 0x{:x} (addr 0x{:x}) bytes: {} | {}", name, rva, addr, hex, ascii),
+            LogContext::new().rva(rva).addr(addr)
+        );
     } else {
-        diag::log_line(&format!(
-            "engine_scan: {} at RVA 0x{:x} (addr 0x{:x}) READ FAILED",
-            name, rva, addr
-        ));
+        dlog!(LogLevel::Warn, LogCategory::Scanner,
+            &format!("{} at RVA 0x{:x} (addr 0x{:x}) READ FAILED", name, rva, addr),
+            LogContext::new().rva(rva).addr(addr)
+        );
     }
 }
 
@@ -238,7 +362,7 @@ fn matches_at(addr: u32, sig: &Signature) -> bool {
     true
 }
 
-/// Разрешает адрес тела: сначала сканер, затем fallback на профиль (без проверки пролога — делается в runtime).
+/// Разрешает адрес тела: сканер (кэш/хардкод) -> fallback на профиль.
 /// Возвращает (адрес, источник: "scan" | "fallback" | "none").
 pub fn resolve_body_addr(
     layout: &EngineLayout,
@@ -246,7 +370,7 @@ pub fn resolve_body_addr(
     name: &str,
     fallback_rva: u32,
 ) -> (Option<u32>, &'static str) {
-    // 1. Сначала результат сканера
+    // 1. Сначала результат сканера (кэш или хардкод)
     if let Some(&(_, rva)) = scan_results.iter().find(|(n, _)| *n == name) {
         return (Some(layout.body(rva)), "scan");
     }

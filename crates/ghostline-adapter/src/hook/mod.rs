@@ -38,7 +38,9 @@ pub mod memory_dumper;
 pub mod packet;
 pub mod profile;
 pub mod scanner;
+pub mod signature_cache;
 pub mod signature_debug;
+pub mod signature_learner;
 pub mod stack_walker;
 
 #[cfg(windows)]

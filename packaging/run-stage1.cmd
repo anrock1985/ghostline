@@ -10,6 +10,10 @@ rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+rem --- Debug logger ON by default (можно отключить: set GHOSTLINE_DEBUG=0) ---
+set "GHOSTLINE_DEBUG=1"
+set "GHOSTLINE_DEBUG_LEVEL=trace"
+
 set "RUN_LAUNCHER=%~f0"
 set "RUN_SCRIPT=%~dp0run-stage1.ps1"
 set "RESULT=1"

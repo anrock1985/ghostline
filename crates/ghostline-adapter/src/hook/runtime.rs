@@ -30,10 +30,12 @@ use super::engine::{
     BODY_PROBES, ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
     engine_base_from_iat, looks_like_body,
 };
+use super::scanner::{ScanResult, learn_signature_from_backward_scan};
+use super::signature_debug::find_function_entry_backward_default;
 use super::events::{ObservedPacket, PacketRing};
 use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value};
 use super::packet;
-use super::{InlineHook, PROLOGUE_LEN};
+use super::{InlineHook, HookError, PROLOGUE_LEN};
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
 use std::ffi::c_void;
@@ -268,6 +270,10 @@ body_probe_detour!(body_probe3, 3);
 body_probe_detour!(body_probe4, 4);
 #[cfg(target_arch = "x86")]
 body_probe_detour!(body_probe5, 5);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe6, 6);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe7, 7);
 
 /// Адрес naked-детура зонда по индексу в [`BODY_PROBES`] (`0` — вне диапазона).
 #[cfg(target_arch = "x86")]
@@ -279,6 +285,8 @@ fn body_probe_detour(index: usize) -> usize {
         3 => body_probe3 as *const () as usize,
         4 => body_probe4 as *const () as usize,
         5 => body_probe5 as *const () as usize,
+        6 => body_probe6 as *const () as usize,
+        7 => body_probe7 as *const () as usize,
         _ => 0,
     }
 }
@@ -652,9 +660,11 @@ fn iat_detour(_kind: u32) -> usize {
 /// `ws2_32!send` хук включён ТОЛЬКО для stack capture (call graph анализ).
 /// Чтение данных и публикация в кольцо ОТКЛЮЧЕНЫ — это вешало игру (07 §8.4-8.5, 09 §8.7).
 fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
+    // Временно ТОЛЬКО recv — send вешает игру (даже stack-only).
+    // Включить обратно после стабильного приёма.
     [
         ("recv", IAT_KIND_RECV),
-        ("send", IAT_KIND_SEND),
+        // ("send", IAT_KIND_SEND),
     ]
     .into_iter()
     .filter_map(|(function, kind)| {
@@ -682,25 +692,124 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
     .collect()
 }
 
+/// Маппинг метки body probe -> имя сигнатуры в сканере.
+fn probe_to_sig_name(label: &str) -> Option<&'static str> {
+    match label {
+        "flushnet" => Some("FlushNet"),
+        "sendbunch" => Some("SendBunch"),
+        "readinput" => Some("ReadInput"),
+        "tickflush" => Some("TickFlush"),
+        "tickdispatch" => Some("TickDispatch"),
+        "send_cand1" => Some("SendCandidate1"),
+        "send_cand2" => Some("SendCandidate2"),
+        "send_cand3" => Some("SendCandidate3"),
+        _ => None,
+    }
+}
+
 /// Множество установок зондов тел и их провал.
 ///
 /// Возвращает установленные хуки; для каждого тела печатает, поставлен ли зонд
 /// или почему нет. Недоступность одного тела не отменяет остальные: цель линии
 /// — увидеть, какое из тел на живом пути, а не упасть на первом промахе.
-fn install_body_probes(layout: &EngineLayout) -> Vec<(&'static str, InlineHook)> {
+///
+/// Адрес тела разрешается динамически: сначала результат сканера, затем fallback на профиль.
+fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<(&'static str, InlineHook)> {
     let mut hooks = Vec::new();
     for (index, probe) in BODY_PROBES.iter().enumerate() {
-        let addr = layout.body(probe.rva);
+        // Временно пропускаем send-путь: sendbunch, send_cand1/2/3 вешают игру.
+        // Оставляем только recv-сторону: flushnet, readinput, tickflush, tickdispatch.
+        if matches!(probe.label, "sendbunch" | "send_cand1" | "send_cand2" | "send_cand3") {
+            diag::log_line(&format!(
+                "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled)",
+                probe.label, probe.rva
+            ));
+            continue;
+        }
+
+        // Динамическое разрешение адреса: сканер -> fallback на профиль
+        let sig_name = probe_to_sig_name(probe.label);
+        let (addr, src) = if let Some(sig) = sig_name {
+            crate::hook::scanner::resolve_body_addr(&layout, scan_results, sig, probe.rva)
+        } else {
+            (Some(layout.body(probe.rva)), "fallback")
+        };
+
+        let Some(addr) = addr else {
+            diag::log_line(&format!(
+                "engine_hook: body probe {} rva=0x{:x} not found (scan + fallback failed)",
+                probe.label, probe.rva
+            ));
+            continue;
+        };
+
+        let rva = addr.wrapping_sub(layout.base());
+        diag::log_line(&format!(
+            "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}, src={})",
+            probe.label, probe.rva, rva, src
+        ));
+
         let detour = body_probe_detour(index);
         if detour == 0 {
             continue;
         }
+
+        // Логируем байты по resolved адресу ПЕРЕД попыткой хука (для диагностики пролога)
+        if let Some(bytes) = read_bytes_at_addr(addr, 32) {
+            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+            diag::log_line(&format!(
+                "engine_hook: PROBE BYTES {} @ 0x{:x} (rva=0x{:x}, src={}): {} | {}",
+                probe.label, addr, rva, src, hex, ascii
+            ));
+        } else {
+            diag::log_line(&format!(
+                "engine_hook: PROBE BYTES {} @ 0x{:x} (rva=0x{:x}, src={}): READ FAILED",
+                probe.label, addr, rva, src
+            ));
+        }
+
         let hook = match unsafe { InlineHook::install(addr as usize, detour) } {
             Ok(hook) => hook,
             Err(err) => {
+                // Если UnexpectedPrologue — запускаем backward scanner для поиска реальной точки входа
+                if matches!(err, HookError::UnexpectedPrologue) {
+                    diag::log_line(&format!(
+                        "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}) UnexpectedPrologue — запуск backward scanner...",
+                        probe.label, probe.rva, rva
+                    ));
+                    if let Some(entry) = crate::hook::signature_debug::find_function_entry_backward_default(&layout, rva) {
+                        diag::log_line(&format!(
+                            "engine_hook: BACKWARD SCANNER: probe {} entry=0x{:x} (offset={} bytes back), prologue={:?}",
+                            probe.label, entry.entry_rva, entry.offset_from_known, entry.prologue_type
+                        ));
+                        // Логируем байты реальной точки входа для обновления сигнатуры
+                        if let Some(bytes) = read_bytes_at_addr(entry.entry_addr, 32) {
+                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                            diag::log_line(&format!(
+                                "engine_hook: ENTRY BYTES {} @ 0x{:x}: {} | {}",
+                                probe.label, entry.entry_addr, hex, ascii
+                            ));
+                            
+                            // УЧИМСЯ: сохраняем выученную сигнатуру в кэш
+                            crate::hook::scanner::learn_signature_from_backward_scan(
+                                probe_to_sig_name(probe.label).unwrap_or(probe.label),
+                                entry.entry_rva,
+                                &bytes,
+                                entry.prologue_type,
+                            );
+                        }
+                    } else {
+                        diag::log_line(&format!(
+                            "engine_hook: backward scanner for {} found nothing (searched 2048 bytes back)",
+                            probe.label
+                        ));
+                    }
+                }
                 diag::log_line(&format!(
-                    "engine_hook: body probe {} rva=0x{:x} not hooked: {err:?}",
-                    probe.label, probe.rva
+                    "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}) not hooked: {err:?}",
+                    probe.label, probe.rva, rva
                 ));
                 debug().note(&format!("body probe {} not hooked: {err:?}", probe.label));
                 continue;
@@ -709,9 +818,11 @@ fn install_body_probes(layout: &EngineLayout) -> Vec<(&'static str, InlineHook)>
         #[cfg(target_arch = "x86")]
         BODY_TRAMPS[index].store(hook.trampoline() as usize, Ordering::SeqCst);
         diag::log_line(&format!(
-            "engine_hook: body probe {} rva=0x{:x} addr=0x{addr:08x} trampoline=0x{:08x}",
+            "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}, src={}) addr=0x{addr:08x} trampoline=0x{:08x}",
             probe.label,
             probe.rva,
+            rva,
+            src,
             hook.trampoline() as usize
         ));
         debug().note(&format!(
@@ -722,6 +833,16 @@ fn install_body_probes(layout: &EngineLayout) -> Vec<(&'static str, InlineHook)>
         hooks.push((probe.label, hook));
     }
     hooks
+}
+
+/// Читает байты по адресу (safe wrapper для backward scanner логирования).
+fn read_bytes_at_addr(addr: u32, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    if crate::hook::runtime::read_bytes(addr, &mut buf) {
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 /// Ищет все загруженные копии образа `Engine.dll` по сигнатуре PE32 и
@@ -1097,15 +1218,20 @@ impl EngineBridge {
         debug().note(&format!("base=0x{base:08x}"));
 
         // СКАНИРОВАНИЕ тел Engine.dll по сигнатурам (заменяет фиксированные RVA)
+        diag::log_line("engine_hook: starting scan_engine_bodies");
         let scan_results = crate::hook::scanner::scan_engine_bodies(&layout);
+        diag::log_line(&format!("engine_hook: scan complete, {} results", scan_results.len()));
         
         // Разрешаем адреса критически важных функций: сканер -> fallback на профиль
+        diag::log_line("engine_hook: resolving recv addr");
         let (recv_addr_opt, recv_src) = crate::hook::scanner::resolve_body_addr(
             &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET
         );
+        diag::log_line(&format!("engine_hook: recv resolved: opt={:?}, src={}", recv_addr_opt.is_some(), recv_src));
         let (send_addr_opt, send_src) = crate::hook::scanner::resolve_body_addr(
             &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH
         );
+        diag::log_line(&format!("engine_hook: send resolved: opt={:?}, src={}", send_addr_opt.is_some(), send_src));
         
         // Fallback на FlushNet если SendRawBunch не найден
         let (send_addr_opt2, send_src2) = if send_addr_opt.is_none() {
@@ -1115,6 +1241,7 @@ impl EngineBridge {
         } else {
             (send_addr_opt, send_src)
         };
+        diag::log_line(&format!("engine_hook: send2 resolved: opt={:?}, src={}", send_addr_opt2.is_some(), send_src2));
         
         let recv_addr = recv_addr_opt.ok_or_else(|| {
             diag::log_line("engine_hook: ReceivedRawPacket not found (scan + fallback failed)");
@@ -1180,7 +1307,7 @@ impl EngineBridge {
         // Диагностические зонды остальных тел ставятся тем же замороженным
         // проходом, что и функциональные хуки. Они только считают попадания и
         // не читают данные (`INV-GL-40`).
-        let body_hooks = install_body_probes(&layout);
+        let body_hooks = install_body_probes(&layout, &scan_results);
 
         drop(freezer); // возобновляем потоки после обоих патчей
 
