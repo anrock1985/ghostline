@@ -86,7 +86,14 @@ engine_hook: prologues OK recv=0x... send=0x...
 engine_hook: <K> threads suspended for patching
 engine_hook: recv hooked trampoline=0x...
 engine_hook: send hooked trampoline=0x...
-engine_hook: install done in <ms>
+engine_hook: body probe flushnet rva=0x4655e0 addr=0x... trampoline=0x...
+engine_hook: body probe sendbunch rva=0x45dde0 addr=0x... trampoline=0x...
+engine_hook: body probe readinput rva=0x462e80 addr=0x... trampoline=0x...
+engine_hook: body probe tickflush rva=0x46c110 addr=0x... trampoline=0x...
+engine_hook: body probe tickdispatch rva=0x46c1e0 addr=0x... trampoline=0x...
+engine_hook: engine images in memory (iat base=0x...): 0x...
+engine_hook: IAT recv hooked slot=0x... orig=0x...
+engine_hook: install done in <ms> (body probes=<P>, iat hooks=<I>)
 ```
 
 Сверяем полученную **базу** с известными значениями (будет меняться при каждом
@@ -95,7 +102,10 @@ engine_hook: install done in <ms>
 **Снимок перехвата (раз в секунду):**
 
 ```text
-hooks: calls: recv=<R> (<r>/s) send=<S> (<s>/s)
+hooks: patch now: body recv=<true|false> send=<true|false> iat=<slot>=<true|false>,... probes=<label>=<true|false>,...
+hooks: calls: recv=<R> (<r>/s) send=<S> (<s>/s) entries=<E>
+hooks: socket IAT: recv=<N> bytes=<B> last=<L> send=<N> bytes=<B> last=<L> select=<N> async=<N>
+hooks: body probes: flushnet=<N> sendbunch=<N> readinput=<N> tickflush=<N> tickdispatch=<N>
 hooks: stream: assembled_packets=<A> resyncs=<X> sample_store_busy=<B> dt=<t>s
 hooks: published: IN=<pi> lost=<li> OUT=<po> lost=<lo>
 hooks: last recv: this=0x... data=0x... len=<L>
@@ -119,6 +129,21 @@ client disconnected read_err=<E> session_ms=<ms>
 `recv=0` **нельзя** судить о верности адреса тела. Причины обрыва —
 транспорт probe (см. [`INV-GL-27`](../../crates/ghostline-probe/src/INVARIANTS.md#inv-gl-27)) или неверный PID. `patch verify ...=false`
 означает, что патч не встал или был перезаписан — хук нерабочий.
+
+**Несколько линий диагностики.** Кроме тел `Engine.dll`, адаптер подменяет в
+её IAT сокетные импорты `ws2_32!recv/send/select/WSAAsyncSelect`, ставит
+зонды на остальные тела-кандидаты (`FlushNet`, `SendBunch`, `ReadInput`,
+`TickFlush`, `TickDispatch`) и ищет все копии образа по `SizeOfImage`. В блоке
+установки (`hooks: engine images: ...`) видно, сколько копий `Engine.dll`
+загружено и совпадает ли база из IAT с исполняемой. Строка `socket IAT`
+показывает сетевой обмен независимо от выбора тел: если `recv` там растёт, а
+`calls: recv` — нет, значит выбранное тело не на живом пути. Строка
+`body probes:` показывает попадания в каждое тело-кандидат сразу, поэтому
+живое направление видно за один прогон; `patch now: ... probes=` подтверждает,
+что зонды ещё стоят. `entries=` — число **входов** в детур приёма, включая
+пустые вызовы; расхождение `entries` и `recv` означает вызовы с `len<=0`.
+Повторная проверка патчей видна в `patch now`: если при установке было
+`true`, а в снимке стало `false`, патч сняла защита клиента.
 
 ## 4. Итог приёмки и сигналы
 

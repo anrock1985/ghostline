@@ -568,6 +568,10 @@ function Invoke-BundleCaptureWithTimeout {
             -ArgumentList (Format-ProcessArguments $StepArgs) `
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
             -NoNewWindow -PassThru
+        # Касание Handle заставляет .NET сохранить дескриптор процесса. Без него
+        # Windows PowerShell 5.1 возвращает null из ExitCode даже после выхода:
+        # геттер проверяет наличие Handle и при его отсутствии отдаёт null.
+        [void]$process.Handle
     }
     catch {
         Write-Log ('[!] Не удалось запустить {0}: {1}' -f $Exe, $_.Exception.Message)
@@ -575,7 +579,10 @@ function Invoke-BundleCaptureWithTimeout {
 
     $timedOut = $false
     $code = 1
-    if ($null -ne $process) {
+    if ($null -eq $process) {
+        Write-Log ('[!] {0} не был запущен — код возврата неизвестен' -f $Exe)
+    }
+    else {
         $timedOut = -not $process.WaitForExit($TimeoutMs)
         if ($timedOut) {
             Write-Log ('[!] {0} не завершился за {1} мс — процесс остановлен' -f $Exe, $TimeoutMs)
@@ -584,7 +591,14 @@ function Invoke-BundleCaptureWithTimeout {
             $code = 124
         }
         else {
+            # Повторное ожидание без таймаута дописывает перенаправленный вывод,
+            # после чего ExitCode гарантированно доступен.
+            $process.WaitForExit()
             $code = $process.ExitCode
+        }
+        if ($null -eq $code) {
+            Write-Log ('[!] Не удалось получить код возврата {0}; считаем прогон неуспешным' -f $Exe)
+            $code = 1
         }
     }
 

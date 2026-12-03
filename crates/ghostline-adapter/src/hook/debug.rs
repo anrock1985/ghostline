@@ -15,6 +15,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use super::engine::BODY_PROBES;
+
 /// Сколько последних сэмплов хранить для снимка.
 pub const SAMPLE_CAPACITY: usize = 16;
 
@@ -55,8 +57,26 @@ pub struct Sample {
 /// опубликованные кадры (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 5).
 #[derive(Debug, Default)]
 pub struct Counters {
+    /// Сколько раз детур приёма был **вызван** (включая пустые `len<=0`).
+    pub recv_entries: AtomicU64,
+    /// Сколько из этих вызовов принесли непустой буфер и попали в разбор.
     pub recv_calls: AtomicU64,
     pub send_calls: AtomicU64,
+    /// Счётчики слоя сокетов (перехват IAT `ws2_32!recv/send/select`).
+    pub iat_recv_calls: AtomicU64,
+    pub iat_send_calls: AtomicU64,
+    pub iat_select_calls: AtomicU64,
+    pub iat_async_select_calls: AtomicU64,
+    pub iat_recv_bytes: AtomicU64,
+    pub iat_send_bytes: AtomicU64,
+    pub iat_last_recv_len: AtomicI64,
+    pub iat_last_send_len: AtomicI64,
+    /// Счётчики попаданий в тела `Engine.dll`, наблюдаемые диагностическим
+    /// слоем одновременно с функциональными `ReceivedRawPacket`/`SendRawBunch`
+    /// (`INV-GL-40`). Индекс — позиция в [`BODY_PROBES`]; снимок показывает,
+    /// какое тело реально на живом пути, поэтому направление определяется
+    /// одним прогоном.
+    pub body_hits: [AtomicU64; BODY_PROBES.len()],
     pub assembled_packets: AtomicU64,
     pub assembler_resyncs: AtomicU64,
     pub sample_store_busy: AtomicU64,
@@ -116,6 +136,64 @@ impl DebugState {
         }
     }
 
+    /// Учитывает **каждый** вход в детур приёма, даже с пустым буфером.
+    ///
+    /// Отдельно от [`record_recv`](Self::record_recv): это различает «детур не
+    /// вызывается вовсе» и «вызывается, но данных нет» — ключевая диагностика
+    /// при поиске живой точки.
+    pub fn record_recv_entry(&self) {
+        self.counters.recv_entries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает вызов сокетного `recv` и пришедший объём.
+    pub fn record_iat_recv(&self, len: i32) {
+        self.counters.iat_recv_calls.fetch_add(1, Ordering::Relaxed);
+        if len > 0 {
+            self.counters
+                .iat_recv_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
+        }
+        self.counters
+            .iat_last_recv_len
+            .store(len as i64, Ordering::Relaxed);
+    }
+
+    /// Учитывает вызов сокетного `send` и отправленный объём.
+    pub fn record_iat_send(&self, len: i32) {
+        self.counters.iat_send_calls.fetch_add(1, Ordering::Relaxed);
+        if len > 0 {
+            self.counters
+                .iat_send_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
+        }
+        self.counters
+            .iat_last_send_len
+            .store(len as i64, Ordering::Relaxed);
+    }
+
+    /// Учитывает вызов сокетного `select` (признак живого сетевого цикла).
+    pub fn record_iat_select(&self) {
+        self.counters
+            .iat_select_calls
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает вызов `WSAAsyncSelect` (регистрация сокета на окно).
+    pub fn record_iat_async_select(&self) {
+        self.counters
+            .iat_async_select_calls
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает попадание в диагностический зонд тела `Engine.dll` по индексу
+    /// из [`BODY_PROBES`]. Вызывается из naked-детура, поэтому только
+    /// атомарный инкремент, без блокировок и форматирования.
+    pub fn record_body_hit(&self, index: usize) {
+        if let Some(counter) = self.counters.body_hits.get(index) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Записывает вызов детура приёма: аргументы и, если есть, сэмпл байтов.
     ///
     /// Не блокируется: кольцо сэмплов берётся через `try_lock`, при занятости
@@ -134,7 +212,9 @@ impl DebugState {
     pub fn record_send(&self, this: usize, bunch: usize, merge: i32, thread_id: u32) {
         self.counters.send_calls.fetch_add(1, Ordering::Relaxed);
         self.counters.last_send_this.store(this, Ordering::Relaxed);
-        self.counters.last_send_bunch.store(bunch, Ordering::Relaxed);
+        self.counters
+            .last_send_bunch
+            .store(bunch, Ordering::Relaxed);
         self.counters
             .last_send_merge
             .store(merge as i64, Ordering::Relaxed);
@@ -168,7 +248,9 @@ impl DebugState {
                 .fetch_add(packets as u64, Ordering::Relaxed);
         }
         if resynced {
-            self.counters.assembler_resyncs.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .assembler_resyncs
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -206,7 +288,9 @@ impl DebugState {
 
     fn push_sample(&self, direction: Direction, bytes: &[u8], thread_id: u32) {
         let Ok(mut guard) = self.samples.try_lock() else {
-            self.counters.sample_store_busy.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .sample_store_busy
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         if guard.len() >= SAMPLE_CAPACITY {
@@ -235,8 +319,17 @@ impl DebugState {
         let mut out = String::new();
         let now = Instant::now();
 
+        let recv_entries = self.counters.recv_entries.load(Ordering::Relaxed);
         let recv = self.counters.recv_calls.load(Ordering::Relaxed);
         let send = self.counters.send_calls.load(Ordering::Relaxed);
+        let iat_recv = self.counters.iat_recv_calls.load(Ordering::Relaxed);
+        let iat_send = self.counters.iat_send_calls.load(Ordering::Relaxed);
+        let iat_select = self.counters.iat_select_calls.load(Ordering::Relaxed);
+        let iat_async = self.counters.iat_async_select_calls.load(Ordering::Relaxed);
+        let iat_recv_bytes = self.counters.iat_recv_bytes.load(Ordering::Relaxed);
+        let iat_send_bytes = self.counters.iat_send_bytes.load(Ordering::Relaxed);
+        let iat_last_recv = self.counters.iat_last_recv_len.load(Ordering::Relaxed);
+        let iat_last_send = self.counters.iat_last_send_len.load(Ordering::Relaxed);
         let assembled = self.counters.assembled_packets.load(Ordering::Relaxed);
         let resyncs = self.counters.assembler_resyncs.load(Ordering::Relaxed);
         let busy = self.counters.sample_store_busy.load(Ordering::Relaxed);
@@ -263,8 +356,27 @@ impl DebugState {
         };
 
         out.push_str(&format!(
-            "calls: recv={recv} ({rate_recv:.1}/s) send={send} ({rate_send:.1}/s)\n"
+            "calls: recv={recv} ({rate_recv:.1}/s) send={send} ({rate_send:.1}/s) entries={recv_entries}\n"
         ));
+        out.push_str(&format!(
+            "socket IAT: recv={iat_recv} bytes={iat_recv_bytes} last={iat_last_recv} \
+             send={iat_send} bytes={iat_send_bytes} last={iat_last_send} \
+             select={iat_select} async={iat_async}\n"
+        ));
+        let probes: Vec<String> = BODY_PROBES
+            .iter()
+            .enumerate()
+            .map(|(index, probe)| {
+                let hits = self
+                    .counters
+                    .body_hits
+                    .get(index)
+                    .map(|c| c.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                format!("{}={hits}", probe.label)
+            })
+            .collect();
+        out.push_str(&format!("body probes: {}\n", probes.join(" ")));
         out.push_str(&format!(
             "stream: assembled_packets={assembled} resyncs={resyncs} sample_store_busy={busy} dt={dt:.1}s\n"
         ));
@@ -330,6 +442,7 @@ mod tests {
     #[test]
     fn records_counters_and_sample_ring() {
         let state = DebugState::new();
+        state.record_recv_entry();
         state.record_recv(0x1000, 0x2000, 5, &[0x05, 0x00, 0x01, 0xAA, 0xBB], 7);
         state.record_recv(0x1000, 0x2001, 3, &[0x03, 0x00, 0x38], 7);
         state.record_send(0x1000, 0x3000, 1, 7);
@@ -347,10 +460,43 @@ mod tests {
         let snapshot = state.snapshot();
         assert!(snapshot.contains("recv=2"));
         assert!(snapshot.contains("send=1"));
+        assert!(snapshot.contains("entries=1"));
         assert!(snapshot.contains("declared=5"));
         assert!(snapshot.contains("prefix=050001aabb"));
         assert!(snapshot.contains("IN"));
         assert!(snapshot.contains("published: IN=2 lost=1 OUT=1 lost=0"));
+    }
+
+    #[test]
+    fn socket_layer_counters_appear_in_snapshot() {
+        let state = DebugState::new();
+        state.record_iat_recv(16384);
+        state.record_iat_recv(-1);
+        state.record_iat_send(120);
+        state.record_iat_select();
+        state.record_iat_async_select();
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.contains("socket IAT: recv=2 bytes=16384 last=-1"));
+        assert!(snapshot.contains("send=1 bytes=120 last=120"));
+        assert!(snapshot.contains("select=1 async=1"));
+    }
+
+    #[test]
+    fn body_probe_counters_appear_in_snapshot() {
+        let state = DebugState::new();
+        state.record_body_hit(0);
+        state.record_body_hit(1);
+        state.record_body_hit(1);
+        // Вне диапазона — не паникует и не учитывается.
+        state.record_body_hit(BODY_PROBES.len());
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.contains("body probes:"));
+        let first = BODY_PROBES[0].label;
+        let second = BODY_PROBES[1].label;
+        assert!(snapshot.contains(&format!("{first}=1")));
+        assert!(snapshot.contains(&format!("{second}=2")));
     }
 
     #[test]

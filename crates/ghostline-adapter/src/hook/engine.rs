@@ -47,6 +47,50 @@ impl EngineRvas {
     pub const TICK_DISPATCH: u32 = 0x46C1E0;
 }
 
+/// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
+///
+/// Функциональные хуки (`ReceivedRawPacket`, `SendRawBunch`) обрабатывают
+/// данные; остальные тела — только счётчики попаданий. Список задаёт и порядок
+/// строки снимка (`INV-GL-40`): по нему видно, какое тело реально на живом
+/// пути, без отдельного прогона на каждую гипотезу.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyProbe {
+    /// Короткое имя для строки снимка.
+    pub label: &'static str,
+    /// RVA тела в `Engine.dll`.
+    pub rva: u32,
+}
+
+/// Тела `Engine.dll`, наблюдаемые диагностическим слоем за один прогон.
+///
+/// Помимо двух функциональных точек (`ReceivedRawPacket`, `SendRawBunch`) сюда
+/// входят кандидаты «живого пути», которые различают приём и отправку на разных
+/// уровнях: `FlushNet`/`SendBunch` — отправка, `ReadInput`/`TickDispatch` —
+/// приём, `TickFlush` — общий цикл сброса. Порядок строк снимка совпадает с
+/// порядком массива.
+pub const BODY_PROBES: [BodyProbe; 5] = [
+    BodyProbe {
+        label: "flushnet",
+        rva: EngineRvas::FLUSH_NET,
+    },
+    BodyProbe {
+        label: "sendbunch",
+        rva: EngineRvas::SEND_BUNCH,
+    },
+    BodyProbe {
+        label: "readinput",
+        rva: EngineRvas::READ_INPUT,
+    },
+    BodyProbe {
+        label: "tickflush",
+        rva: EngineRvas::TICK_FLUSH,
+    },
+    BodyProbe {
+        label: "tickdispatch",
+        rva: EngineRvas::TICK_DISPATCH,
+    },
+];
+
 /// RVA первого слота IAT `Engine.dll` внутри `l2.exe` (при базе `l2.exe`
 /// `0x10900000` это VA `0x109A41E8`).
 pub const L2_IAT_SLOT0_RVA: u32 = 0x000A_41E8;
@@ -209,6 +253,20 @@ mod tests {
         }
         assert!(!rva_in_image(0));
         assert!(!rva_in_image(ENGINE_IMAGE_SIZE));
+    }
+
+    #[test]
+    fn body_probes_are_inside_the_image_and_distinct() {
+        let mut seen = Vec::new();
+        for probe in &BODY_PROBES {
+            assert!(rva_in_image(probe.rva), "RVA 0x{:x} вне образа", probe.rva);
+            assert!(
+                seen.iter().all(|&rva| rva != probe.rva),
+                "RVA 0x{:x} повторяется",
+                probe.rva
+            );
+            seen.push(probe.rva);
+        }
     }
 
     #[test]
