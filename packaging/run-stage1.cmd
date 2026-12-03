@@ -20,13 +20,20 @@ rem  процесса и возвращаем его код в исходный 
 rem  (`%*`, включая -DurationMs) передаются как есть одной строкой, поэтому
 rem  границы аргументов и пути с пробелами сохраняются.
 fltmc >nul 2>&1
-if errorlevel 1 (
-    echo Требуются права администратора. Открываю запрос UAC...
-    set "RUN_CHILD_ARGS=%*"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$a = @(); if ($env:RUN_CHILD_ARGS) { $a = @($env:RUN_CHILD_ARGS) }; $p = Start-Process -FilePath $env:RUN_LAUNCHER -ArgumentList $a -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
-    set "RESULT=%ERRORLEVEL%"
-    goto :finish
-)
+if not errorlevel 1 goto :elevated
+
+echo Требуются права администратора. Открываю запрос UAC...
+set "RUN_CHILD_ARGS=%*"
+rem  Хэш-таблица splatting: `ArgumentList` добавляется только когда есть
+rem  аргументы, иначе Start-Process в PowerShell 5.1 отвергает пустую
+rem  коллекцию (`Cannot validate argument on parameter 'ArgumentList'`).
+rem  Код выхода читаем ВНЕ блока `( )`: внутри него `%ERRORLEVEL%` подставляется
+rem  при разборе и вернул бы код `fltmc`, а не дочернего процесса.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = @{ FilePath = $env:RUN_LAUNCHER; Verb = 'RunAs'; PassThru = $true; Wait = $true }; if ($env:RUN_CHILD_ARGS) { $p['ArgumentList'] = $env:RUN_CHILD_ARGS }; $proc = Start-Process @p; exit $proc.ExitCode"
+set "RESULT=%ERRORLEVEL%"
+goto :finish
+
+:elevated
 
 if not exist "%RUN_SCRIPT%" (
     echo [!] Не найден run-stage1.ps1 рядом с этим файлом.
