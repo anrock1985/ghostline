@@ -338,9 +338,24 @@ impl EngineBridge {
         SEND_HITS.load(Ordering::Relaxed)
     }
 
+    /// Отмечает успешную публикацию кадра наблюдения в Pipe (шаг 5).
+    pub fn record_published(&self, direction: Direction) {
+        debug().record_published(direction);
+    }
+
+    /// Отмечает потерянное наблюдение: пакет не влез в кадр (шаг 5).
+    pub fn record_lost(&self, direction: Direction) {
+        debug().record_lost(direction);
+    }
+
     /// Подробный снимок диагностики перехвата (для лога `DebugHooks`).
     pub fn debug_snapshot(&self) -> String {
         debug().snapshot()
+    }
+
+    /// Сведения об установке хука (база, трамплины, прологи); печатаются один раз.
+    pub fn install_notes(&self) -> String {
+        debug().install_notes()
     }
 
     /// Снимает хуки и запрещает детурам вызывать трамплин.
@@ -437,8 +452,10 @@ unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32
         let (packets, resynced) = assemble_chunk(slice);
         debug().record_assembled(packets.len(), resynced);
         for packet in packets {
-            if let Some(ring) = RING_IN.get() {
-                let _ = ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet));
+            if let Some(ring) = RING_IN.get()
+                && !ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet))
+            {
+                debug().record_lost(Direction::In);
             }
         }
     }

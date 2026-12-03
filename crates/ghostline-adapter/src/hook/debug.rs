@@ -49,6 +49,10 @@ pub struct Sample {
 }
 
 /// Счётчики вызовов и результатов разбора (все — атомарные).
+///
+/// Счётчики **накопительные** и живут всё время процесса: по ним видно, на
+/// какой границе расходятся вызовы детура, сформированные события и успешно
+/// опубликованные кадры (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 5).
 #[derive(Debug, Default)]
 pub struct Counters {
     pub recv_calls: AtomicU64,
@@ -56,6 +60,14 @@ pub struct Counters {
     pub assembled_packets: AtomicU64,
     pub assembler_resyncs: AtomicU64,
     pub sample_store_busy: AtomicU64,
+    /// Сколько кадров `PacketIn` успешно записано в Pipe.
+    pub recv_published: AtomicU64,
+    /// Сколько входящих наблюдений потеряно (кольцо занято/переполнено).
+    pub recv_lost: AtomicU64,
+    /// Сколько кадров `PacketOut` успешно записано в Pipe.
+    pub send_published: AtomicU64,
+    /// Сколько исходящих наблюдений потеряно.
+    pub send_lost: AtomicU64,
     pub last_recv_data: AtomicUsize,
     pub last_recv_len: AtomicI64,
     pub last_recv_this: AtomicUsize,
@@ -131,6 +143,22 @@ impl DebugState {
             .store(u64::from(thread_id), Ordering::Relaxed);
     }
 
+    /// Учитывает успешную публикацию кадра наблюдения в Pipe.
+    pub fn record_published(&self, direction: Direction) {
+        match direction {
+            Direction::In => self.counters.recv_published.fetch_add(1, Ordering::Relaxed),
+            Direction::Out => self.counters.send_published.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// Учитывает потерянное наблюдение (кольцо занято или пакет не влез).
+    pub fn record_lost(&self, direction: Direction) {
+        match direction {
+            Direction::In => self.counters.recv_lost.fetch_add(1, Ordering::Relaxed),
+            Direction::Out => self.counters.send_lost.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
     /// Учитывает результат нарезки потока: сколько целых пакетов и была ли
     /// рассинхронизация.
     pub fn record_assembled(&self, packets: usize, resynced: bool) {
@@ -156,6 +184,15 @@ impl DebugState {
             guard.push('\n');
         }
         guard.push_str(&line);
+    }
+
+    /// Сведения об установке (база, трамплины, прологи) — печатаются **один
+    /// раз** при установке, а не в каждом периодическом снимке (шаг 5.3).
+    pub fn install_notes(&self) -> String {
+        self.session_note
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Добавляет произвольную заметку об установке (база, трамплины, потоки).
@@ -203,6 +240,10 @@ impl DebugState {
         let assembled = self.counters.assembled_packets.load(Ordering::Relaxed);
         let resyncs = self.counters.assembler_resyncs.load(Ordering::Relaxed);
         let busy = self.counters.sample_store_busy.load(Ordering::Relaxed);
+        let recv_published = self.counters.recv_published.load(Ordering::Relaxed);
+        let recv_lost = self.counters.recv_lost.load(Ordering::Relaxed);
+        let send_published = self.counters.send_published.load(Ordering::Relaxed);
+        let send_lost = self.counters.send_lost.load(Ordering::Relaxed);
 
         let (rate_recv, rate_send, dt) = {
             let mut cursor = self.last_snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +269,9 @@ impl DebugState {
             "stream: assembled_packets={assembled} resyncs={resyncs} sample_store_busy={busy} dt={dt:.1}s\n"
         ));
         out.push_str(&format!(
+            "published: IN={recv_published} lost={recv_lost} OUT={send_published} lost={send_lost}\n"
+        ));
+        out.push_str(&format!(
             "last recv: this=0x{:08x} data=0x{:08x} len={}\n",
             self.counters.last_recv_this.load(Ordering::Relaxed),
             self.counters.last_recv_data.load(Ordering::Relaxed),
@@ -240,14 +284,6 @@ impl DebugState {
             self.counters.last_send_merge.load(Ordering::Relaxed),
             self.counters.last_send_thread.load(Ordering::Relaxed),
         ));
-
-        let notes = self.session_note.lock().unwrap_or_else(|e| e.into_inner());
-        if !notes.is_empty() {
-            out.push_str("install notes:\n");
-            out.push_str(&notes);
-            out.push('\n');
-        }
-        drop(notes);
 
         let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         out.push_str(&format!("last {} samples:\n", samples.len()));
@@ -303,12 +339,18 @@ mod tests {
         assert_eq!(state.counters.send_calls.load(Ordering::Relaxed), 1);
         assert_eq!(state.counters.assembled_packets.load(Ordering::Relaxed), 2);
 
+        state.record_published(Direction::In);
+        state.record_published(Direction::In);
+        state.record_lost(Direction::In);
+        state.record_published(Direction::Out);
+
         let snapshot = state.snapshot();
         assert!(snapshot.contains("recv=2"));
         assert!(snapshot.contains("send=1"));
         assert!(snapshot.contains("declared=5"));
         assert!(snapshot.contains("prefix=050001aabb"));
         assert!(snapshot.contains("IN"));
+        assert!(snapshot.contains("published: IN=2 lost=1 OUT=1 lost=0"));
     }
 
     #[test]
@@ -322,13 +364,19 @@ mod tests {
     }
 
     #[test]
-    fn notes_appear_in_snapshot() {
+    fn install_notes_are_separate_from_periodic_snapshot() {
         let state = DebugState::new();
         state.note("base=0x00c30000");
         state.record_prologue(Direction::In, 0x00C3_0000 + 0x465450, &[0x55, 0x8B, 0xEC]);
+
+        let notes = state.install_notes();
+        assert!(notes.contains("base=0x00c30000"));
+        assert!(notes.contains("prologue"));
+        assert!(notes.contains("0x01095450"));
+
+        // Периодический снимок не повторяет сведения об установке (шаг 5.3).
         let snapshot = state.snapshot();
-        assert!(snapshot.contains("base=0x00c30000"));
-        assert!(snapshot.contains("prologue"));
-        assert!(snapshot.contains("0x01095450"));
+        assert!(!snapshot.contains("install notes"));
+        assert!(!snapshot.contains("base=0x00c30000"));
     }
 }

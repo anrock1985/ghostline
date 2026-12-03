@@ -5,13 +5,18 @@
 //! периодическим `Ping` для живости и RTT) и пишет дамп с полными байтами пакетов.
 //! В игру probe ничего не отправляет — это первый шаг «attach → наблюдать»
 //! (`02` §7, `INV-GL-24`).
+//!
+//! Итог всегда печатается один раз. Неустранимая ошибка прогона даёт
+//! `status="error"` в отчёте и ненулевой код процесса; ошибка запуска (канал,
+//! дамп) — отдельное сообщение `ERR-GL-*` до начала наблюдения
+//! (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 1).
 
-use ghostline_probe::{Options, open_dump, parse_args, run_watch};
 use ghostline_probe::pipe::PipeTransport;
+use ghostline_probe::{Options, parse_args, run_watch};
 use std::env;
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -24,7 +29,10 @@ fn main() -> ExitCode {
     };
 
     match run(&opts) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        // Наблюдение состоялось, но прогон завершился неустранимой ошибкой:
+        // отчёт уже напечатан со `status="error"`.
+        Ok(false) => ExitCode::from(1),
         Err(err) => {
             emit_error(&args, "ERR-GL-024", &err);
             ExitCode::from(1)
@@ -32,24 +40,30 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(opts: &Options) -> Result<(), String> {
+/// Возвращает `Ok(true)` для успешного прогона и `Ok(false)`, если наблюдение
+/// состоялось, но завершилось неустранимой ошибкой транспорта или дампа.
+fn run(opts: &Options) -> Result<bool, String> {
     let ready_timeout = Duration::from_secs(5);
+    let connect_started = Instant::now();
     let mut transport = PipeTransport::connect(opts.pid, ready_timeout)
         .map_err(|err| format!("не удалось открыть пайп: {err}"))?;
+    let connect_ms = connect_started.elapsed().as_millis() as u64;
 
-    let mut dump = open_dump(&opts.dump)
+    let mut dump = std::fs::File::create(&opts.dump)
+        .map(std::io::BufWriter::new)
         .map_err(|err| format!("не удалось создать дамп {}: {err}", opts.dump.display()))?;
-    let _ = writeln!(
+    writeln!(
         dump,
         "# ghostline-probe watch pid={} protocol={} abi={}",
         opts.pid,
         ghostline_proto::PROTOCOL_VERSION,
         ghostline_proto::ABI_VERSION
-    );
+    )
+    .map_err(|err| format!("запись заголовка дампа {}: {err}", opts.dump.display()))?;
 
-    let stats = run_watch(&mut transport, opts, Some(&mut dump))
+    let mut stats = run_watch(&mut transport, opts, Some(&mut dump))
         .map_err(|err| format!("наблюдение прервалось: {err}"))?;
-    let _ = dump.flush();
+    stats.connect_ms = connect_ms;
 
     if opts.json {
         println!("{}", stats.to_json(opts));
@@ -57,7 +71,7 @@ fn run(opts: &Options) -> Result<(), String> {
         print!("{}", stats.format_summary(opts));
         println!("dump={}", opts.dump.display());
     }
-    Ok(())
+    Ok(stats.fatal_error.is_none())
 }
 
 fn emit_error(args: &[String], code: &str, message: &str) {
