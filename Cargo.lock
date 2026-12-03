@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ghostline-adapter"
-version = "0.1.15"
+version = "0.1.24"
 dependencies = [
  "ghostline-proto",
  "serde",
@@ -13,21 +13,21 @@ dependencies = [
 
 [[package]]
 name = "ghostline-ctl"
-version = "0.1.15"
+version = "0.1.24"
 dependencies = [
  "ghostline-proto",
 ]
 
 [[package]]
 name = "ghostline-probe"
-version = "0.1.15"
+version = "0.1.24"
 dependencies = [
  "ghostline-proto",
 ]
 
 [[package]]
 name = "ghostline-proto"
-version = "0.1.15"
+version = "0.1.24"
 
 [[package]]
 name = "itoa"
