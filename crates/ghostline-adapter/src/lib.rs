@@ -2,7 +2,7 @@
 
 use ghostline_proto::{ABI_VERSION, PROTOCOL_VERSION};
 use std::ffi::c_void;
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 
 pub mod backend;
 pub mod diag;
@@ -128,42 +128,62 @@ mod win {
         }
     }
 
-    pub fn spawn_server(hwnd_val: usize, mode: BackendMode) {
+    /// Запускает сервер: сначала **синхронно** создаёт канал (чтобы неудача
+    /// создания была видна вызывающему, шаг 8.4 плана 12), затем поднимает
+    /// поток обслуживания. Возврат: `Ok(())` — сервер запущен, `Err(code)` —
+    /// определённая причина отказа.
+    pub fn spawn_server(hwnd_val: usize, mode: BackendMode) -> Result<(), u32> {
+        let pid = unsafe { GetCurrentProcessId() };
+        let pipe_str = pipe_name_for_pid(pid);
+        let pipe_w = utf16z(&pipe_str);
+
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
+                1,
+                MAX_FRAME_LEN as u32,
+                MAX_FRAME_LEN as u32,
+                0,
+                null_mut(),
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            log_line(&format!("CreateNamedPipeW failed err={err} pipe={pipe_str}"));
+            return Err(err);
+        }
+        log_line(&format!(
+            "started pipe={pipe_str} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}"
+        ));
+        debug_assert_ne!(pipe, INVALID_HANDLE_VALUE);
+
+        let hwnd = hwnd_val as *mut c_void;
+        let mut title_buf = [0_u16; 256];
+        let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let original_title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            format!("PID {pid}")
+        };
+
         thread::spawn(move || {
-            let pid = unsafe { GetCurrentProcessId() };
-            let pipe_str = pipe_name_for_pid(pid);
-            let pipe_w = utf16z(&pipe_str);
+            serve(pipe, pid, hwnd_val, original_title, mode);
+        });
+        Ok(())
+    }
 
-            let hwnd = hwnd_val as *mut c_void;
-            let mut title_buf = [0_u16; 256];
-            let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-            let original_title = if title_len > 0 {
-                String::from_utf16_lossy(&title_buf[..title_len as usize])
-            } else {
-                format!("PID {pid}")
-            };
-
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    pipe_w.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
-                    1,
-                    MAX_FRAME_LEN as u32,
-                    MAX_FRAME_LEN as u32,
-                    0,
-                    null_mut(),
-                )
-            };
-            if pipe == INVALID_HANDLE_VALUE {
-                let err = unsafe { GetLastError() };
-                log_line(&format!("CreateNamedPipeW failed err={err} pipe={pipe_str}"));
-                return;
-            }
-            log_line(&format!(
-                "started pipe={pipe_str} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}"
-            ));
-
+    /// Цикл обслуживания канала (в отдельном потоке).
+    fn serve(
+        pipe: isize,
+        pid: u32,
+        hwnd_val: usize,
+        original_title: String,
+        mode: BackendMode,
+    ) {
+        let hwnd = hwnd_val as *mut c_void;
+        {
             let (bridge, bridge_error) = install_bridge(mode);
             log_line(&format!(
                 "backend mode={mode:?} code={} engine_hooks={} error={:?} log={}",
@@ -192,10 +212,13 @@ mod win {
             let mut buf = vec![0_u8; MAX_FRAME_LEN];
 
             loop {
-                // Пока решение не стабилизировано — периодический подробный
-                // снимок счётчиков и сэмплов перехвата в лог, независимо от
-                // того, подключён ли probe.
-                log_hook_diagnostics(&mut state);
+                // Периодический подробный снимок счётчиков и сэмплов перехвата —
+                // только пока идёт подтверждённый сеанс (шаг 5.2 плана 12). После
+                // конца сеанса подготовка и запись снимков прекращаются, а
+                // компонент остаётся в процессе и ждёт нового подключения.
+                if connected {
+                    log_hook_diagnostics(&mut state);
+                }
 
                 if !connected {
                     let rc = unsafe { ConnectNamedPipe(pipe, null_mut()) };
@@ -207,6 +230,13 @@ mod win {
                         state.session_id = (pid.rotate_left(7) ^ tick ^ state.generation).max(1);
                         state.event_seq = 0;
                         state.connected_ms = unsafe { GetTickCount64() };
+                        // Наблюдения нового поколения разрешены только после
+                        // подключения: события, накопленные до него, помечены
+                        // прежним (нулевым) поколением и будут отброшены
+                        // (шаг 6.2 плана 12).
+                        if let Some(bridge) = state.bridge.as_ref() {
+                            bridge.set_epoch(state.generation as u64);
+                        }
                         log_line(&format!(
                             "client connected generation={} session={:08x}",
                             state.generation, state.session_id
@@ -231,6 +261,7 @@ mod win {
                         focused: foc_now,
                     };
                     if !write_frame(pipe, &evt, state.event_seq) {
+                        end_session(&mut state, "write_failed");
                         unsafe { DisconnectNamedPipe(pipe) };
                         connected = false;
                         continue;
@@ -239,6 +270,7 @@ mod win {
 
                 // Публикация накопленных наблюдений движка (PacketIn/PacketOut).
                 if !publish_observed(pipe, &mut state) {
+                    end_session(&mut state, "write_failed");
                     unsafe { DisconnectNamedPipe(pipe) };
                     connected = false;
                     continue;
@@ -261,11 +293,10 @@ mod win {
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
-                    let elapsed = unsafe { GetTickCount64() }.saturating_sub(state.connected_ms);
-                    log_line(&format!(
-                        "client disconnected read_err={err} session_ms={elapsed} \
-                         (короткая сессия = probe оборвался сразу после подключения)"
-                    ));
+                    // EOF или ошибка чтения — единое завершение сеанса. Причину
+                    // фиксирует probe; адаптер называет только транспортный исход
+                    // (шаг 5.1 плана 12), без прежней безусловной приписки.
+                    end_session(&mut state, &format!("read_err={err}"));
                     unsafe { DisconnectNamedPipe(pipe) };
                     connected = false;
                     continue;
@@ -275,6 +306,7 @@ mod win {
                 match Message::decode_frame(frame_slice) {
                     Ok((header, msg)) => {
                         if !handle_message(pipe, pid, hwnd, &mut state, header, msg) {
+                            end_session(&mut state, "write_failed");
                             unsafe { DisconnectNamedPipe(pipe) };
                             connected = false;
                         }
@@ -289,7 +321,7 @@ mod win {
                     }
                 }
             }
-        });
+        }
     }
 
     fn handle_message(
@@ -344,6 +376,40 @@ mod win {
         write_frame(pipe, &reply, header.seq)
     }
 
+    /// Фиксирует **одно** завершение активного сеанса и прекращает накопление
+    /// диагностики этого сеанса (шаг 5.1–5.2 плана 12).
+    ///
+    /// Вызывается из всех выходов активной сессии (EOF, ошибка чтения, отказ
+    /// записи). Остаток очереди наблюдений, принятый, но не отправленный в
+    /// канал, учитывается как потерянный: он принадлежит завершённому сеансу и
+    /// не должен «утечь» в следующее подключение задним числом (шаг 6.2).
+    fn end_session(state: &mut SessionState, transport_reason: &str) {
+        let elapsed = unsafe { GetTickCount64() }.saturating_sub(state.connected_ms);
+        log_line(&format!(
+            "session end generation={} session={:08x} session_ms={} reason={transport_reason}",
+            state.generation, state.session_id, elapsed
+        ));
+
+        if let Some(bridge) = state.bridge.as_ref() {
+            // Сначала забираем весь остаток текущего сеанса (он помечен тем же
+            // поколением) и учитываем его как потерянный, затем помечаем конец
+            // сеанса нулевым поколением: события, пришедшие до следующего
+            // подключения, не припишутся новому наблюдателю (шаг 6.2 плана 12).
+            let leftover_in = bridge.ring_in().drain(usize::MAX).len();
+            let leftover_out = bridge.ring_out().drain(usize::MAX).len();
+            bridge.set_epoch(0);
+            for _ in 0..leftover_in {
+                bridge.record_lost(hook::debug::Direction::In);
+            }
+            for _ in 0..leftover_out {
+                bridge.record_lost(hook::debug::Direction::Out);
+            }
+            log_line(&format!(
+                "session end drained remaining observations IN={leftover_in} OUT={leftover_out}"
+            ));
+        }
+    }
+
     /// Периодически пишет подробный снимок диагностики перехвата в лог.
     ///
     /// Пока решение не стабилизировано, это позволяет видеть в логе адаптера
@@ -377,40 +443,91 @@ mod win {
     /// отправляется ограниченное число кадров, чтобы не вытеснить чтение
     /// запросов (backpressure, `03` §6.4).
     fn publish_observed(pipe: isize, state: &mut SessionState) -> bool {
+        if state.bridge.is_none() {
+            return true;
+        }
+
+        const MAX_PER_PASS: usize = 32;
+        if !publish_direction(pipe, state, hook::debug::Direction::In, MAX_PER_PASS) {
+            return false;
+        }
+        if !publish_direction(pipe, state, hook::debug::Direction::Out, MAX_PER_PASS) {
+            return false;
+        }
+
+        true
+    }
+
+    /// Публикует пачку одного направления и учитывает все три исхода (шаг 6.3).
+    ///
+    /// Возвращает `false`, если запись в канал оборвалась. При этом весь
+    /// недоставленный остаток пачки — и запись с неизвестным результатом, и
+    /// элементы, до которых код не дошёл, — учитывается как потерянный с
+    /// раздельными счётчиками по направлениям ([`hook::events::account_publish`]).
+    /// Повторная отправка не выполняется: пачка уже извлечена из очереди.
+    fn publish_direction(
+        pipe: isize,
+        state: &mut SessionState,
+        direction: hook::debug::Direction,
+        max_per_pass: usize,
+    ) -> bool {
         let Some(bridge) = state.bridge.as_ref() else {
             return true;
         };
+        let ring = match direction {
+            hook::debug::Direction::In => bridge.ring_in(),
+            hook::debug::Direction::Out => bridge.ring_out(),
+        };
 
-        const MAX_PER_PASS: usize = 32;
-        for packet in bridge.ring_in().drain(MAX_PER_PASS) {
+        let batch = ring.drain(max_per_pass);
+        let total = batch.len();
+        let mut delivered = 0_usize;
+        let mut write_failed = false;
+        // Номер события ведём локально и пишем обратно один раз: так не нужно
+        // заимствовать `state` изменяемо, пока живёт `bridge`.
+        let mut seq = state.event_seq;
+
+        for packet in batch {
             if !backend::fits_observed_frame(packet.raw.len()) {
                 // Пакет длиннее кадра наблюдения — отбрасываем с явным счётчиком.
-                bridge.record_lost(hook::debug::Direction::In);
-                state.event_seq = state.event_seq.wrapping_add(1);
+                bridge.record_lost(direction);
+                seq = seq.wrapping_add(1);
                 continue;
             }
-            state.event_seq = state.event_seq.wrapping_add(1);
-            let msg = hook::packet::packet_in(packet.tick_ms, packet.raw, packet.pkt_flags);
-            if !write_frame(pipe, &msg, state.event_seq) {
-                return false;
+            seq = seq.wrapping_add(1);
+            let msg = match direction {
+                hook::debug::Direction::In => {
+                    hook::packet::packet_in(packet.tick_ms, packet.raw, packet.pkt_flags)
+                }
+                hook::debug::Direction::Out => {
+                    hook::packet::packet_out(packet.tick_ms, packet.raw, packet.pkt_flags)
+                }
+            };
+            if !write_frame(pipe, &msg, seq) {
+                write_failed = true;
+                break;
             }
-            bridge.record_published(hook::debug::Direction::In);
+            bridge.record_published(direction);
+            delivered += 1;
         }
 
-        for packet in bridge.ring_out().drain(MAX_PER_PASS) {
-            if !backend::fits_observed_frame(packet.raw.len()) {
-                bridge.record_lost(hook::debug::Direction::Out);
-                state.event_seq = state.event_seq.wrapping_add(1);
-                continue;
-            }
-            state.event_seq = state.event_seq.wrapping_add(1);
-            let msg = hook::packet::packet_out(packet.tick_ms, packet.raw, packet.pkt_flags);
-            if !write_frame(pipe, &msg, state.event_seq) {
-                return false;
-            }
-            bridge.record_published(hook::debug::Direction::Out);
-        }
+        state.event_seq = seq;
 
+        if write_failed {
+            let accounting = hook::events::account_publish(total, delivered, true);
+            for _ in 0..accounting.lost() {
+                bridge.record_lost(direction);
+            }
+            log_line(&format!(
+                "publish {:?} aborted: dequeued={} delivered={} failed_unknown={} not_attempted={}",
+                direction,
+                total,
+                accounting.delivered,
+                accounting.failed_unknown,
+                accounting.not_attempted
+            ));
+            return false;
+        }
         true
     }
 
@@ -457,7 +574,6 @@ mod win {
     }
 }
 
-static INIT: Once = Once::new();
 static INITIALIZED_HWND: Mutex<usize> = Mutex::new(0);
 
 /// Режим бэкенда, переданный лоадером через [`GhostlineSetBackend`] до
@@ -479,6 +595,59 @@ fn chosen_backend_mode() -> BackendMode {
     } else {
         BackendMode::from_code(requested)
     }
+}
+
+/// Снимок **фактически работающего** экземпляра адаптера: заполняется при
+/// успешном запуске сервера, читается при повторной инициализации
+/// (шаг 8.3 плана 12). `None` — сервер ещё не запускался.
+static RUNNING_ADAPTER: Mutex<Option<RunningAdapter>> = Mutex::new(None);
+
+/// Снимок фактически работающего экземпляра адаптера для проверки совместимости
+/// при повторной инициализации (шаг 8.3 плана 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunningAdapter {
+    /// Фактический режим бэкенда уже работающего сервера.
+    pub mode: BackendMode,
+    /// Версия протокола действующего экземпляра.
+    pub protocol: u16,
+    /// Версия ABI действующего экземпляра.
+    pub abi: u16,
+}
+
+/// Решение о повторной инициализации при уже работающем сервере (шаг 8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReinitsDecision {
+    /// Первый запуск — инициализируем.
+    FirstRun,
+    /// Экземпляр совместим, режим совпал — второй сервер не нужен.
+    Compatible,
+    /// Уже работает экземпляр с другим фактическим режимом.
+    ModeMismatch,
+    /// Действующий экземпляр несовместим по протоколу или ABI.
+    VersionMismatch,
+}
+
+/// Решает, можно ли повторно инициализировать сервер (переносимо, тестируется
+/// на хосте, шаг 8.3 плана 12).
+///
+/// Совпадения имени DLL и хеша файла на диске недостаточно: сверяем фактический
+/// режим и версии **действующего** экземпляра с запрошенными.
+pub fn decide_reinit(
+    running: Option<RunningAdapter>,
+    requested_mode: BackendMode,
+    requested_protocol: u16,
+    requested_abi: u16,
+) -> ReinitsDecision {
+    let Some(adapter) = running else {
+        return ReinitsDecision::FirstRun;
+    };
+    if adapter.protocol != requested_protocol || adapter.abi != requested_abi {
+        return ReinitsDecision::VersionMismatch;
+    }
+    if adapter.mode != requested_mode {
+        return ReinitsDecision::ModeMismatch;
+    }
+    ReinitsDecision::Compatible
 }
 
 #[unsafe(no_mangle)]
@@ -528,14 +697,144 @@ pub extern "C" fn GhostlineSetLogDir(dir: *const c_void) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn GhostlineInit(hwnd: *mut c_void) -> u32 {
     let hwnd_val = hwnd as usize;
-    INIT.call_once(|| {
-        if let Ok(mut guard) = INITIALIZED_HWND.lock() {
-            *guard = hwnd_val;
+    if let Ok(mut guard) = INITIALIZED_HWND.lock() {
+        *guard = hwnd_val;
+    }
+
+    let requested_mode = chosen_backend_mode();
+
+    // Готовность связываем с действующим сервером (шаг 8.4 плана 12): повторный
+    // запрос не поднимает второй сервер. Перед этим сверяем фактический режим и
+    // версии работающего экземпляра с запрошенными (шаг 8.3): совпадения имени
+    // файла и хеша на диске недостаточно.
+    let running = RUNNING_ADAPTER.lock().ok().and_then(|guard| *guard);
+    match decide_reinit(running, requested_mode, PROTOCOL_VERSION, ABI_VERSION) {
+        ReinitsDecision::ModeMismatch => {
+            diag::log_line(&format!(
+                "init refused: уже работает экземпляр в режиме {:?}, запрошен {requested_mode:?}",
+                running.map(|r| r.mode)
+            ));
+            return INIT_REFUSED_MODE;
         }
-        #[cfg(windows)]
-        win::spawn_server(hwnd_val, chosen_backend_mode());
-    });
-    0
+        ReinitsDecision::VersionMismatch => {
+            diag::log_line(&format!(
+                "init refused: несовместимая версия работающего экземпляра {running:?}"
+            ));
+            return INIT_REFUSED_VERSION;
+        }
+        ReinitsDecision::Compatible => {
+            diag::log_line("init: совместимый экземпляр уже работает, второй сервер не создаётся");
+            return InitOutcome::AlreadyReady.as_code();
+        }
+        ReinitsDecision::FirstRun => {}
+    }
+
+    #[cfg(windows)]
+    {
+        let outcome = init_once(|| win::spawn_server(hwnd_val, requested_mode));
+        if matches!(outcome, InitOutcome::Ready) {
+            if let Ok(mut guard) = RUNNING_ADAPTER.lock() {
+                *guard = Some(RunningAdapter {
+                    mode: requested_mode,
+                    protocol: PROTOCOL_VERSION,
+                    abi: ABI_VERSION,
+                });
+            }
+        }
+        outcome.as_code()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Код отказа повторной инициализации при конфликте фактического режима
+/// (шаг 8.3 плана 12). Отказ безопасный — второй сервер не создаётся.
+pub const INIT_REFUSED_MODE: u32 = 4;
+/// Код отказа повторной инициализации при несовместимой версии действующего
+/// экземпляра (шаг 8.3 плана 12).
+pub const INIT_REFUSED_VERSION: u32 = 6;
+
+/// Доказанный режим действующего экземпляра адаптера в этом процессе.
+///
+/// `None` — сервер ещё не создавался, режим не подтверждён. Иначе — режим,
+/// зафиксированный при успешном запуске сервера (шаг 8.3 плана 12: печатаем
+/// доказанный режим, а не запрошенный аргумент).
+pub fn running_adapter_mode() -> Option<BackendMode> {
+    RUNNING_ADAPTER.lock().ok().and_then(|guard| guard.map(|r| r.mode))
+}
+
+/// Доказанный фактический режим действующего сервера через границу процесса.
+///
+/// Возврат: код режима (`ghostline_proto::BACKEND_MODE_*`) либо
+/// [`NO_BACKEND_SET`], если сервер ещё не создавался — режим не подтверждён.
+/// Лоадер печатает именно это значение после `GhostlineInit` (шаг 8.3 плана 12:
+/// печатаем доказанный режим, а не аргумент запуска).
+#[unsafe(no_mangle)]
+pub extern "C" fn GhostlineRunningMode() -> u32 {
+    match running_adapter_mode() {
+        Some(mode) => mode.to_code(),
+        None => NO_BACKEND_SET,
+    }
+}
+
+/// Исход `GhostlineInit`: определённое состояние готовности (шаг 8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitOutcome {
+    /// Сервер запущен (канал создан, поток обслуживания поднят).
+    Ready,
+    /// Запрос повторён при уже работающем сервере: второй сервер не создаётся.
+    AlreadyReady,
+    /// Создание сервера не удалось; код — причина (например, ошибка канала).
+    Failed(u32),
+}
+
+impl InitOutcome {
+    /// Код, возвращаемый через границу процесса.
+    ///
+    /// `0` — готовность (в том числе подтверждённая повторным запросом):
+    /// действующий сервер есть, вызывающему не нужно поднимать второй.
+    /// Ненулевое значение — неудача создания с причиной (шаг 8.4).
+    pub fn as_code(self) -> u32 {
+        match self {
+            Self::Ready | Self::AlreadyReady => 0,
+            Self::Failed(code) => code.max(1),
+        }
+    }
+}
+
+/// Переносимый переход готовности: по предыдущему состоянию и результату
+/// попытки создания выдаёт определённый исход. Тестируется на хосте.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn classify_init(already_ready: bool, spawn_result: Result<(), u32>) -> InitOutcome {
+    if already_ready {
+        return InitOutcome::AlreadyReady;
+    }
+    match spawn_result {
+        Ok(()) => InitOutcome::Ready,
+        Err(code) => InitOutcome::Failed(code),
+    }
+}
+
+/// Состояние готовности сервера: `0` — не инициализирован, `1` — готов.
+#[cfg_attr(not(windows), allow(dead_code))]
+static SERVER_READY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Пытается инициализировать сервер ровно один раз, возвращая определённый исход.
+#[cfg(windows)]
+fn init_once(
+    spawn: impl FnOnce() -> Result<(), u32>,
+) -> InitOutcome {
+    use std::sync::atomic::Ordering;
+    if SERVER_READY.load(Ordering::SeqCst) == 1 {
+        return InitOutcome::AlreadyReady;
+    }
+    let outcome = classify_init(false, spawn());
+    if matches!(outcome, InitOutcome::Ready) {
+        SERVER_READY.store(1, Ordering::SeqCst);
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -557,5 +856,56 @@ mod tests {
         assert_eq!(GhostlineSetBackend(0xDEAD), 4);
         assert_eq!(chosen_backend_mode(), BackendMode::None);
         REQUESTED_BACKEND.store(previous, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn init_outcome_reports_ready_failed_and_repeat() {
+        // Успешная готовность.
+        assert_eq!(classify_init(false, Ok(())), InitOutcome::Ready);
+        assert_eq!(InitOutcome::Ready.as_code(), 0);
+        // Ресурс создания недоступен — определённая причина, ненулевой код.
+        assert_eq!(classify_init(false, Err(6)), InitOutcome::Failed(6));
+        assert_eq!(InitOutcome::Failed(6).as_code(), 6);
+        // Повтор при действующем сервере не поднимает второй.
+        assert_eq!(classify_init(true, Ok(())), InitOutcome::AlreadyReady);
+        assert_eq!(InitOutcome::AlreadyReady.as_code(), 0);
+        // Нулевая причина отказа всё равно даёт ненулевой код возврата.
+        assert_eq!(InitOutcome::Failed(0).as_code(), 1);
+    }
+
+    #[test]
+    fn reinit_refuses_when_running_instance_differs() {
+        // Шаг 8.3 плана 12: уже загруженный экземпляр — сверяем фактический
+        // режим и версии, а не имя/хеш файла на диске.
+        let compatible = RunningAdapter {
+            mode: BackendMode::EnginePacket,
+            protocol: PROTOCOL_VERSION,
+            abi: ABI_VERSION,
+        };
+        assert_eq!(
+            decide_reinit(Some(compatible), BackendMode::EnginePacket, PROTOCOL_VERSION, ABI_VERSION),
+            ReinitsDecision::Compatible
+        );
+        // Другой фактический режим — отказ до повторной инициализации.
+        assert_eq!(
+            decide_reinit(Some(compatible), BackendMode::None, PROTOCOL_VERSION, ABI_VERSION),
+            ReinitsDecision::ModeMismatch
+        );
+        // Несовместимая версия протокола.
+        assert_eq!(
+            decide_reinit(Some(compatible), BackendMode::EnginePacket, 2, ABI_VERSION),
+            ReinitsDecision::VersionMismatch
+        );
+        // Несовместимый ABI.
+        assert_eq!(
+            decide_reinit(Some(compatible), BackendMode::EnginePacket, PROTOCOL_VERSION, 2),
+            ReinitsDecision::VersionMismatch
+        );
+        // Повторная инициализация в другом процессе (нет работающего) — первый
+        // запуск.
+        assert_eq!(
+            decide_reinit(None, BackendMode::EnginePacket, PROTOCOL_VERSION, ABI_VERSION),
+            ReinitsDecision::FirstRun
+        );
     }
 }

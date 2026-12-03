@@ -2,6 +2,11 @@
 
 **Этап 0 закрыт 29 ноября 2026 года.** Комплект `v0.4.9` прошёл 21 из 21 прогона на Windows. Принят двусторонний служебный канал для проверенной сборки Interlude LS [x10]. Для клиентского транспортного моста и внешнего IG на этапе 1 выбрана связка Rust; сам транспортный мост вынесен в автономный репозиторий **`ghostline`** и используется основным проектом как внешний «чёрный ящик» по [спецификации IPC `ghostline` v1](../protocol-v1.md) ([разделение проектов](https://github.com/anrock1985/eidolon/blob/1d855bcccb7c1e86b0b0c62eb44a34bded2447d4/docs/architecture/08-project-split.md)). [Итоговые измерения](04-windows-results.md#v049) · [Требование REQUIREMENT-IG-12](../requirements.md#requirement-ig-12) · [Паспорт клиента LS](https://github.com/anrock1985/eidolon/blob/1d855bcccb7c1e86b0b0c62eb44a34bded2447d4/plans/ig-interlude/README.md#stand)
 
+## Документы этапа
+
+- [00. План реализации и сравнения локального интерфейса IG на Windows](00-implementation.md)
+- [04. Результаты прогонов стенда этапа 0 на Windows](04-windows-results.md)
+
 ## Компоненты и граница этапа
 
 Работы, состав независимых поставок, последовательность испытаний и правила выбора описаны в [подробном плане реализации этапа 0](00-implementation.md).

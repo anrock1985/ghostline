@@ -45,6 +45,17 @@ $runsBase = if ([string]::IsNullOrWhiteSpace($RunsDir)) {
     $RunsDir
 }
 $variantTag = Get-VariantTag $bundleRoot $PSScriptRoot
+# Ожидаемый язык адаптера выводится из пути варианта (`go\...` или `rust\...`):
+# приёмка должна сверить его с языком, который назвала сама DLL, а не доверять
+# расположению файлов (шаг 11 плана 12). Если путь не распознан, сверка
+# пропускается и это отмечается в журнале.
+$expectedLang = ''
+if ($variantTag -match '(^|[-\\/])go([-\\/]|$)') {
+    $expectedLang = 'go'
+}
+if ($variantTag -match '(^|[-\\/])rust([-\\/]|$)') {
+    $expectedLang = 'rust'
+}
 $idParts = @([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ'), 'acceptance')
 if ($variantTag) {
     $idParts += $variantTag
@@ -161,7 +172,20 @@ function Assert-NotMatch([string]$Text, [string]$Pattern, [string]$Message) {
     }
 }
 
-function Start-Captured([string]$FilePath, [string]$Arguments, [string]$Name) {
+function Assert-AdapterLang([string]$Text) {
+    # Сверяет язык адаптера, названный DLL, с языком варианта по пути (шаг 11
+    # плана 12). Если язык варианта не распознан, проверка не делается.
+    $match = [regex]::Match($Text, 'ig phase=adapter lang=(\w+)')
+    if (-not $match.Success) {
+        throw 'ASSERT adapter language is present pattern=ig phase=adapter lang='
+    }
+    if ($script:expectedLang -and $match.Groups[1].Value -ne $script:expectedLang) {
+        throw "ASSERT adapter language expected=$($script:expectedLang) actual=$($match.Groups[1].Value)"
+    }
+    Write-DebugLine "adapter_lang=$($match.Groups[1].Value) expected_lang=$($script:expectedLang)"
+}
+
+function Start-Captured([string]$FilePath, [string]$Arguments, [string]$Name, [string]$WorkingDirectory = '') {
     $outPath = Join-Path $root ($Name + '.stdout.log')
     $errPath = Join-Path $root ($Name + '.stderr.log')
     $outStream = [IO.FileStream]::new($outPath, [IO.FileMode]::Create, [IO.FileAccess]::Write,
@@ -171,7 +195,7 @@ function Start-Captured([string]$FilePath, [string]$Arguments, [string]$Name) {
     $process = New-Object Diagnostics.Process
     $process.StartInfo.FileName = $FilePath
     $process.StartInfo.Arguments = $Arguments
-    $process.StartInfo.WorkingDirectory = $PSScriptRoot
+    $process.StartInfo.WorkingDirectory = if ($WorkingDirectory) { $WorkingDirectory } else { $PSScriptRoot }
     $process.StartInfo.UseShellExecute = $false
     $process.StartInfo.CreateNoWindow = $true
     $process.StartInfo.RedirectStandardOutput = $true
@@ -430,6 +454,8 @@ Invoke-Step 'basic-auto' {
         Assert-Equal 0 $ig.ExitCode 'basic IG exit'
         Assert-Match $ig.Stdout 'ig phase=passed' 'basic passed'
         Assert-Match $ig.Stdout 'generation=2' 'reconnect generation'
+        # Язык отвечающей DLL должен совпасть с языком варианта (шаг 11 плана 12).
+        Assert-AdapterLang $ig.Stdout
         $sessions = @(Get-SessionIds $ig.Stdout)
         Assert-True ($sessions.Count -ge 2) 'two sessions'
         Assert-True ($sessions[0] -ne $sessions[1]) 'session id changed'
@@ -521,15 +547,21 @@ Invoke-Step 'host-loss-during-request' {
 }
 
 Invoke-Step 'missing-dll' {
-    $adapter = Join-Path $PSScriptRoot 'stage0_adapter.dll'
-    $backup = Join-Path $PSScriptRoot 'stage0_adapter.dll.bak'
-    Move-Item -LiteralPath $adapter -Destination $backup
+    # Негативная проверка идёт в изолированной временной копии: рабочая DLL
+    # комплекта не меняется, поэтому её хеш сохраняется даже при прерывании
+    # между подменой и восстановлением (шаг 11 плана 12).
+    $sandbox = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("stage0-neg-missing-" + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
     try {
+        foreach ($name in @('stage0.exe', 'stage0_adapter.dll')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $sandbox.FullName
+        }
+        $sandboxAdapter = Join-Path $sandbox.FullName 'stage0_adapter.dll'
+        Remove-Item -LiteralPath $sandboxAdapter -Force
         try {
-            $context = Start-Captured (Join-Path $PSScriptRoot 'stage0.exe') '--smoke' 'missing-dll'
+            $context = Start-Captured (Join-Path $sandbox.FullName 'stage0.exe') '--smoke' 'missing-dll' $sandbox.FullName
             $exitCode = Wait-Captured $context 15000
             $stderr = Read-CapturedError $context
-            Write-DebugLine "missing_dll loader=$loader exit=$exitCode stderr=$stderr"
+            Write-DebugLine "missing_dll loader=$loader exit=$exitCode stderr=$stderr sandbox=$($sandbox.FullName)"
             if ($loader -eq 'runtime') {
                 Assert-Equal 2 $exitCode 'missing DLL runtime exit'
                 Assert-Match $stderr 'ERR-STAGE0-002' 'missing DLL runtime diagnostic'
@@ -542,25 +574,30 @@ Invoke-Step 'missing-dll' {
             }
             Write-DebugLine "missing_dll loader=import start_error=$($_.Exception.Message)"
         }
+        # Рабочая DLL комплекта осталась нетронутой.
+        Assert-True (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'stage0_adapter.dll')) 'bundle adapter preserved'
     } finally {
-        Move-Item -LiteralPath $backup -Destination $adapter -Force
+        Remove-Item -LiteralPath $sandbox.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 Invoke-Step 'incompatible-dll' {
-    $adapter = Join-Path $PSScriptRoot 'stage0_adapter.dll'
-    $backup = Join-Path $PSScriptRoot 'stage0_adapter.dll.real'
-    Copy-Item -LiteralPath $adapter -Destination $backup
+    # Та же изоляция: подмена ABI несовместимой DLL выполняется в копии.
+    $sandbox = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("stage0-neg-abi-" + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
     try {
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stage0_bad_abi.dll') -Destination $adapter -Force
-        $context = Start-Captured (Join-Path $PSScriptRoot 'stage0.exe') '--smoke' 'bad-abi'
+        foreach ($name in @('stage0.exe', 'stage0_adapter.dll')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $sandbox.FullName
+        }
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stage0_bad_abi.dll') -Destination (Join-Path $sandbox.FullName 'stage0_adapter.dll') -Force
+        $context = Start-Captured (Join-Path $sandbox.FullName 'stage0.exe') '--smoke' 'bad-abi' $sandbox.FullName
         $exitCode = Wait-Captured $context 15000
         $stderr = Read-CapturedError $context
-        Write-DebugLine "bad_abi loader=$loader exit=$exitCode stderr=$stderr"
+        Write-DebugLine "bad_abi loader=$loader exit=$exitCode stderr=$stderr sandbox=$($sandbox.FullName)"
         Assert-Equal 2 $exitCode 'bad ABI exit'
         Assert-Match $stderr 'ERR-STAGE0-002' 'bad ABI diagnostic'
+        Assert-True (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'stage0_adapter.dll')) 'bundle adapter preserved'
     } finally {
-        Move-Item -LiteralPath $backup -Destination $adapter -Force
+        Remove-Item -LiteralPath $sandbox.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 

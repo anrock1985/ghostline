@@ -1,7 +1,9 @@
 param(
     [ValidateRange(0, 10000)][int]$Samples = 100,
     [switch]$Watch,
-    [string]$RunsDir = ''
+    [ValidateSet('go', 'rust', '')][string]$ExpectedLang = '',
+    [string]$RunsDir = '',
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +53,6 @@ if ($variantTag) {
 $idParts += [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $runId = $idParts -join '-'
 $root = Join-Path $runsBase $runId
-New-Item -ItemType Directory -Path $root -Force | Out-Null
 $debugLog = Join-Path $root 'debug.log'
 $success = $false
 $hostProcess = $null
@@ -70,6 +71,25 @@ function Write-DebugLine([string]$Line) {
     Add-Content -LiteralPath $debugLog -Value $Line -Encoding UTF8
 }
 
+function Resolve-AdapterLanguage {
+    # Разбор языка адаптера из вывода IG и сверка с ожиданием ячейки матрицы.
+    # Возвращает объект со статусом, чтобы проверку можно было вызвать и на
+    # синтетическом тексте, и на живом прогоне (шаг 11 плана 12).
+    param(
+        [string]$Text,
+        [string]$Expected
+    )
+    $match = [regex]::Match($Text, 'ig phase=adapter lang=(\w+)')
+    if (-not $match.Success) {
+        return New-Object PSObject -Property @{ Ok = $false; Lang = ''; Reason = 'missing' }
+    }
+    $lang = $match.Groups[1].Value
+    if ($Expected -and $lang -ne $Expected) {
+        return New-Object PSObject -Property @{ Ok = $false; Lang = $lang; Reason = 'mismatch' }
+    }
+    return New-Object PSObject -Property @{ Ok = $true; Lang = $lang; Reason = 'ok' }
+}
+
 function Stop-RunProcess($Process, [bool]$TryCloseWindow) {
     if ($null -eq $Process -or $Process.HasExited) {
         return
@@ -80,6 +100,42 @@ function Stop-RunProcess($Process, [bool]$TryCloseWindow) {
     $Process.Kill()
     $Process.WaitForExit()
 }
+
+if ($SelfTest) {
+    # Проверка чистой функции сверки языка на хосте, без Windows-стенда
+    # (шаг 11 плана 12). Тесты ловят основную ошибку ревью: пара Go/Rust могла
+    # принять чужой ответ, потому что язык не сверялся с ячейкой матрицы.
+    $cases = @(
+        @{ Name = 'go ждёт go';         Text = 'ig phase=adapter lang=go id=1';   Expect = 'go';   Ok = $true }
+        @{ Name = 'rust ждёт rust';     Text = 'ig phase=adapter lang=rust id=2'; Expect = 'rust'; Ok = $true }
+        @{ Name = 'go ждёт rust — отказ'; Text = 'ig phase=adapter lang=go id=1'; Expect = 'rust'; Ok = $false }
+        @{ Name = 'rust ждёт go — отказ'; Text = 'ig phase=adapter lang=rust id=2'; Expect = 'go'; Ok = $false }
+        @{ Name = 'нет строки — отказ';  Text = 'ig phase=passed';                Expect = 'go';   Ok = $false }
+    )
+    $failed = 0
+    foreach ($case in $cases) {
+        $result = Resolve-AdapterLanguage -Text $case.Text -Expected $case.Expect
+        if ($result.Ok -ne $case.Ok) {
+            $failed++
+            Write-Host "[FAIL] $($case.Name): Ok=$($result.Ok), ожидалось $($case.Ok)"
+        } else {
+            Write-Host "[PASS] $($case.Name) -> Ok=$($result.Ok)"
+        }
+    }
+    # Отрицательный контроль: заведомо неверное ожидание обязано дать отказ.
+    if ((Resolve-AdapterLanguage -Text 'ig phase=adapter lang=go id=1' -Expected 'rust').Ok) {
+        $failed++
+        Write-Host 'Отрицательный контроль не сработал: чужой язык принят'
+    }
+    if ($failed -gt 0) {
+        Write-Host "Самопроверка провалена: $failed из $($cases.Count)"
+        exit 1
+    }
+    Write-Host "Самопроверка пройдена: $($cases.Count) случаев"
+    exit 0
+}
+
+New-Item -ItemType Directory -Path $root -Force | Out-Null
 
 try {
     $mode = if ($Watch) { 'watch' } else { 'auto' }
@@ -209,6 +265,25 @@ try {
         }
     }
     $igOutput = Join-Path $root 'ig.stdout.log'
+    if ($success -and (Test-Path -LiteralPath $igOutput)) {
+        # Язык отвечающей DLL берётся из её же ответа `ig phase=adapter lang=...`.
+        # Ожидание задаётся поставляющим каталогом: без этой сверки вариант Go
+        # мог бы подтвердить ответ DLL Rust и наоборот (шаг 11 плана 12). Здесь
+        # проверяется язык адаптера, а не аргумент запуска IG.
+        $igText = Get-Content -LiteralPath $igOutput -Raw
+        $lang = Resolve-AdapterLanguage -Text $igText -Expected $ExpectedLang
+        Write-DebugLine "adapter_lang=$($lang.Lang) expected_lang=$ExpectedLang status=$($lang.Reason)"
+        if (-not $lang.Ok) {
+            $success = $false
+            if ($lang.Reason -eq 'missing') {
+                Write-DebugLine 'phase=adapter_lang_missing error=ERR-STAGE0-071'
+                Write-Warning 'IG не сообщил язык адаптера (ig phase=adapter lang=...)'
+            } else {
+                Write-DebugLine "phase=adapter_lang_mismatch expected=$ExpectedLang actual=$($lang.Lang) error=ERR-STAGE0-072"
+                Write-Warning "Язык адаптера не совпал: ожидался $ExpectedLang, ответил $($lang.Lang)"
+            }
+        }
+    }
     if (Test-Path -LiteralPath $igOutput) {
         $values = @(Get-Content -LiteralPath $igOutput |
             ForEach-Object {

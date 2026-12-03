@@ -1,4 +1,6 @@
-# Среда разработки ghostline на Windows
+# 03. Среда разработки ghostline на Windows
+
+<a id="среда-разработки-ghostline-на-windows" name="среда-разработки-ghostline-на-windows"></a>
 
 Пример стенда — чистая Windows 11 ARM64 в VMware Fusion на Mac с Apple Silicon. Windows запускает приложения x86 и x64 через встроенную эмуляцию. Для сценариев x32dbg проверенные данные сняты на отдельной Windows 11 x64 (Intel/NVIDIA): там точка `recv` работает, а `Engine.dll` скрыта от списка модулей. Пусковые файлы `.cmd` вызывают штатный Windows PowerShell 5.1. [Windows 11 ARM64](https://www.microsoft.com/software-download/windows11arm64) · [Windows 11 в VMware Fusion](https://knowledge.broadcom.com/external/article/315609/) · [Эмуляция x86 и x64](https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation)
 
@@ -27,10 +29,10 @@ rustup target add i686-pc-windows-gnu
 cargo test --workspace --locked
 ```
 
-В терминале **MSYS2 MINGW64** (не MINGW32 — там только 32-битный GCC) обновите пакеты командой `pacman -Syu`. Если MSYS2 попросит перезапустить терминал, откройте его снова и повторите обновление. Затем установите 32-битный компилятор и соберите комплект из корня репозитория:
+В терминале **MSYS2 MINGW64** (не MINGW32 — там только 32-битный GCC) обновите пакеты командой `pacman -Syu`. Если MSYS2 попросит перезапустить терминал, откройте его снова и повторите обновление. Затем установите 32-битный компилятор и утилиты ZIP и соберите комплект из корня репозитория.
 
 ```bash
-pacman -S mingw-w64-i686-gcc
+pacman -S --needed mingw-w64-i686-gcc zip unzip
 export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
 i686-w64-mingw32-gcc --version
 bash scripts/build-windows.sh
@@ -40,7 +42,7 @@ MSYS2 по умолчанию сокращает унаследованный `P
 
 ### Вариант B. Собрать на macOS/Linux и перенести
 
-Соберите комплект на хосте с `i686-w64-mingw32-gcc` и `x86_64-w64-mingw32-gcc`:
+Для сборки на хосте нужны `i686-w64-mingw32-gcc`, `x86_64-w64-mingw32-gcc`, `zip` и `unzip`. Запустите скрипт из корня репозитория.
 
 ```bash
 bash scripts/build-windows.sh
@@ -52,13 +54,13 @@ bash scripts/build-windows.sh
 BUNDLE_VERSION=0.2.0 bash scripts/build-windows.sh
 ```
 
-Скопируйте **всё** содержимое этого каталога в одну папку на Windows (например, `C:\Bot\ghostline`). Файлы должны лежать рядом: `ghostline-ctl.exe` ищет `ghostline-loader-x86.exe` и `ghostline_adapter_x86.dll` в своём каталоге, а `run-stage1.cmd` — файлы комплекта. · [Выбор тулчейна в rustup](https://rust-lang.github.io/rustup/overrides.html)
+После сборки строка `ZIP-архив` показывает полный путь к `ghostline-<версия>.zip`. Скопируйте архив на Windows и выберите в Проводнике **Извлечь всё…**. В выбранной папке появятся `README.md`, `INSTRUCTIONS.md`, пусковые и остальные файлы комплекта. Их важно оставить вместе. · [Выбор тулчейна в rustup](https://rust-lang.github.io/rustup/overrides.html)
 
 ## Проверка статического сборщика
 
 Запустите `tools\collect\collect-static.cmd` двойным кликом, подтвердите UAC и выберите нужный `l2.exe`. Для полного отчёта рядом с ним должен лежать `Engine.dll`. В `C:\ghostline-data\00-summary.txt` проверьте хеши и путь к `dumpbin`, а в `02-headers.txt`, `03-imports.txt` и `04-exports.txt` — вывод PE-операций. Для списка модулей в момент сбора должен быть запущен клиент. [Инструкция для сборщика](../../tools/collect/README.md#1-статика-collect-staticcmd)
 
-На исходной Windows 11 ARM64 в VMware Fusion подтверждены запуск `.cmd`, запись хешей и получение списка модулей. Полный PE-отчёт и журнал сценария 1 получены 2 декабря 2026 года на Windows 11 x64: `dumpbin` найден в `Hostx64`, разбор — в `docs/stage1/07-static-results.md`, сырые файлы — в `tools/collect/results/static-2026-12-02-x64/`. Сборка Windows-комплекта на ARM64-ВМ ещё предстоит.
+На исходной Windows 11 ARM64 в VMware Fusion подтверждены запуск `.cmd`, запись хешей и получение списка модулей. Полный PE-отчёт и журнал сценария 1 получены 2 декабря 2026 года на Windows 11 x64: `dumpbin` найден в `Hostx64`, разбор — в [`docs/stage1/07-static-results.md`](../stage1/07-static-results.md), сырые файлы — в `tools/collect/results/static-2026-12-02-x64/`. Сборка Windows-комплекта на ARM64-ВМ ещё предстоит.
 
 ## Дополнительные инструменты
 

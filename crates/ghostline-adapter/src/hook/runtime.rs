@@ -348,6 +348,13 @@ impl EngineBridge {
         debug().record_lost(direction);
     }
 
+    /// Задаёт поколение сеанса, которым помечаются новые наблюдения в обоих
+    /// буферах (шаг 6.2 плана 12). Вызывается потребителем при подключении.
+    pub fn set_epoch(&self, epoch: u64) {
+        self.ring_in().set_epoch(epoch);
+        self.ring_out().set_epoch(epoch);
+    }
+
     /// Подробный снимок диагностики перехвата (для лога `DebugHooks`).
     pub fn debug_snapshot(&self) -> String {
         debug().snapshot()

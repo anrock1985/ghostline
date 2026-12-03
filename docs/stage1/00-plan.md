@@ -1,9 +1,11 @@
-# План проверки отправки игровых команд через DLL (`verify-dll-game-commands`)
+# 00. План проверки отправки игровых команд через DLL (`verify-dll-game-commands`)
+
+<a id="план-проверки-отправки-игровых-команд-через-dll-verify-dll-game-commands" name="план-проверки-отправки-игровых-команд-через-dll-verify-dll-game-commands"></a>
 
 ## Requirements
 
 ### Overview & Goals
-Этап 0 (`docs/stage0/04-windows-results.md`) подтвердил только служебный IPC-канал: инжект Rust-DLL `ghostline-adapter` в `l2.exe` (x86) и обмен кадрами `0x2501` по Named Pipe `\\.\pipe\ghostline-<pid>`. В текущей реализации `Message::SendPacket` возвращает `CapabilityNotSupported`, а перехват игровых событий отсутствует.
+Этап 0 ([`docs/stage0/04-windows-results.md`](../stage0/04-windows-results.md)) подтвердил только служебный IPC-канал: инжект Rust-DLL `ghostline-adapter` в `l2.exe` (x86) и обмен кадрами `0x2501` по Named Pipe `\\.\pipe\ghostline-<pid>`. В текущей реализации `Message::SendPacket` возвращает `CapabilityNotSupported`, а перехват игровых событий отсутствует.
 
 **Цель задачи** — экспериментально подтвердить на живом клиенте **LS [x10]** (`E:\L2CAT\system\l2.exe`), что внедрённая DLL способна отправлять игровые команды персонажу и получать подтверждённый результат, а также **независимо проверить три архитектурных варианта интеграции**, чтобы выбрать наиболее надёжный для дальнейшей разработки.
 
@@ -21,8 +23,8 @@
 - Отдельный диагностический инструмент `crates/ghostline-probe` для прогона сценариев, замера RTT и сохранения логов.
 
 #### Out of Scope
-- Изменение стабильного CLI-контракта `ghostline-ctl` (`INV-GL-05`).
-- Несовместимые изменения бинарного заголовка `ghostline` v1 (`INV-GL-01`, `INV-GL-04`).
+- Изменение стабильного CLI-контракта `ghostline-ctl` ([`INV-GL-05`](../../crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05)).
+- Несовместимые изменения бинарного заголовка `ghostline` v1 ([`INV-GL-01`](../../crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01), [`INV-GL-04`](../../INVARIANTS.md#inv-gl-04)).
 - Полноценный игровой бот, навигация или автоматический фарм.
 
 ### Functional Requirements
@@ -45,8 +47,8 @@
 
 ### Key Decisions
 1. **Единый внутренний интерфейс `GameBackend` в `ghostline-adapter` с выбором режима через `GHOSTLINE_BACKEND`**: позволяет скомпилировать все три варианта (`engine_packet`, `engine_call`, `winsock`, плюс `none`) в один адаптер и запускать их строго по одному без пересборки между прогонами.
-2. **Отдельный крейт `crates/ghostline-probe`**: выносит логику тестовых сценариев, парсинга минимальных Interlude-пакетов и журналирования за пределы `ghostline-ctl`, сохраняя `INV-GL-05`.
-3. **Сохранение контракта `protocol-v1.md` (`INV-GL-04`)**: для вариантов A и C используются штатные кадры `PacketIn`, `PacketOut`, `SendPacket` (`stream = Game`). Для варианта B тестовые вызовы инкапсулируются в `SendPacket` с флагом `PKT_SYNTHETIC` (`0x02`), чтобы не менять заголовок и типы сообщений v1 на этапе эксперимента.
+2. **Отдельный крейт `crates/ghostline-probe`**: выносит логику тестовых сценариев, парсинга минимальных Interlude-пакетов и журналирования за пределы `ghostline-ctl`, сохраняя [`INV-GL-05`](../../crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05).
+3. **Сохранение контракта `protocol-v1.md` ([`INV-GL-04`](../../INVARIANTS.md#inv-gl-04))**: для вариантов A и C используются штатные кадры `PacketIn`, `PacketOut`, `SendPacket` (`stream = Game`). Для варианта B тестовые вызовы инкапсулируются в `SendPacket` с флагом `PKT_SYNTHETIC` (`0x02`), чтобы не менять заголовок и типы сообщений v1 на этапе эксперимента.
 4. **Диспетчеризация команд в поток игры**: вызовы в `Engine.dll` (варианты A и B) не выполняются напрямую из потока Named Pipe — адаптер кладёт команду в потокобезопасную очередь, которая дренируется из перехваченного игрового потока (или оконной процедуры `hwnd`), чтобы избежать гонок памяти в `l2.exe`.
 
 ### Proposed Changes
@@ -80,7 +82,7 @@ pub trait GameBackend: Send + Sync {
 - `crates/ghostline-adapter/src/backend_winsock.rs` *(added)* — Вариант C.
 - `crates/ghostline-probe/Cargo.toml` & `src/main.rs` *(added)* — стенд прогона команд и фиксации результатов.
 - `Cargo.toml` *(modified)* — включение `crates/ghostline-probe` в workspace.
-- `docs/stage1/ls-x10-hooks.md` *(added)* — паспорт найденных адресов/экспортов LS [x10].
+- [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md) *(added)* — паспорт найденных адресов/экспортов LS [x10].
 - `docs/stage1/command-verification-results.md` *(added)* — итоговая матрица проверки A/B/C.
 
 ### Architecture Diagram
@@ -118,7 +120,7 @@ graph LR
 
 ### Edge Cases
 - **Исчезнувший или невалидный `ObjectId` при `Target`**: клиент не должен падать; `ghostline-probe` корректно фиксирует отсутствие `MyTargetSelected` по таймауту.
-- **Переподключение `ghostline-probe`**: повторное подключение к тому же `\\.\pipe\ghostline-<pid>` увеличивает `generation`, сбрасывает `event_seq` (`INV-GL-03`) и не дублирует хуки.
+- **Переподключение `ghostline-probe`**: повторное подключение к тому же `\\.\pipe\ghostline-<pid>` увеличивает `generation`, сбрасывает `event_seq` ([`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03)) и не дублирует хуки.
 - **Штатное закрытие `l2.exe`**: после прогона не остаётся зависших процессов или заблокированных дескрипторов.
 
 ### Test Changes
@@ -134,7 +136,7 @@ graph LR
 - Проверить SHA-256 `l2.exe` (`790D9068...10EE`) и `Engine.dll`, зафиксировать таблицу экспортов/импортов (`Engine.dll`, `Core.dll`, `ws2_32.dll`).
 - Найти адреса/экспорты для Варианта A (обработчик расшифрованных входящих/исходящих пакетов в `Engine.dll`), Варианта B (методы `UNetworkHandler` для `Say2`/`SocialAction`, `Action`/Target, `MoveToLocation`) и Варианта C (цепочка `ws2_32.dll` `send`/`recv` и точка инициализации XOR-ключа).
 - Проверить наличие защиты/античита на запись в секции кода (`VirtualProtect`) и на хуки IAT/inline.
-- Сохранить паспорт адресов и оффсетов в `docs/stage1/ls-x10-hooks.md`.
+- Сохранить паспорт адресов и оффсетов в [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md).
 
 ### Step 2: Создать ghostline-probe и каркас бэкендов в ghostline-adapter
 Готов автономный тестовый клиент `ghostline-probe` и единый интерфейс бэкендов `GameBackend` внутри `ghostline-adapter`.
@@ -156,7 +158,7 @@ graph LR
 Вариант B (прямой вызов методов `Engine.dll`) реализован и проверен на живом сервере LS [x10] по всем трём контрольным командам.
 
 - Реализовать модуль `crates/ghostline-adapter/src/backend_engine_call.rs` с вызовом внутренних методов `UNetworkHandler` (`Say`/`SocialAction`, `Action`/Target, `MoveToLocation`) с корректным соглашением о вызове (`__thiscall` / x86) в потоке игры.
-- Подключить минимальный диспетчер тестовых команд поверх `SendPacket` с флагом `PKT_SYNTHETIC` (без изменения заголовка `protocol-v1.md` и без нарушения `INV-GL-04`) и наблюдение результата (через `PacketIn` или чтение состояния героя).
+- Подключить минимальный диспетчер тестовых команд поверх `SendPacket` с флагом `PKT_SYNTHETIC` (без изменения заголовка `protocol-v1.md` и без нарушения [`INV-GL-04`](../../INVARIANTS.md#inv-gl-04)) и наблюдение результата (через `PacketIn` или чтение состояния героя).
 - Собрать комплект и прогнать те же три команды через `ghostline-probe` на LS [x10], зафиксировав факт исполнения в окне клиента, ответ и возможные краши/ограничения.
 
 ### Step 5: Реализовать Вариант C (Winsock + XOR) и оформить сводную матрицу

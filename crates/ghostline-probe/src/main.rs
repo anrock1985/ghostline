@@ -54,16 +54,27 @@ fn run(opts: &Options) -> Result<bool, String> {
         .map_err(|err| format!("не удалось создать дамп {}: {err}", opts.dump.display()))?;
     writeln!(
         dump,
-        "# ghostline-probe watch pid={} protocol={} abi={}",
+        "# ghostline-probe watch pid={} protocol={} abi={} run_id={}",
         opts.pid,
         ghostline_proto::PROTOCOL_VERSION,
-        ghostline_proto::ABI_VERSION
+        ghostline_proto::ABI_VERSION,
+        opts.run_id.as_deref().unwrap_or("-")
     )
     .map_err(|err| format!("запись заголовка дампа {}: {err}", opts.dump.display()))?;
 
+    // Внешние монотонные часы вокруг наблюдения (шаг 7.4 плана 12).
+    let watch_started = Instant::now();
     let mut stats = run_watch(&mut transport, opts, Some(&mut dump))
         .map_err(|err| format!("наблюдение прервалось: {err}"))?;
     stats.connect_ms = connect_ms;
+    stats.external_elapsed_ms = Some(watch_started.elapsed().as_millis() as u64);
+
+    // Длительность собственно закрытия транспорта измеряем отдельно и явно
+    // названным полем (шаг 7.3 плана 12): прежний `close_ms` — это молчание
+    // канала в конце окна, а не время освобождения дескриптора.
+    let close_started = Instant::now();
+    drop(transport);
+    stats.transport_close_ms = Some(close_started.elapsed().as_millis() as u64);
 
     if opts.json {
         println!("{}", stats.to_json(opts));

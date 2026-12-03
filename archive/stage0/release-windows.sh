@@ -16,6 +16,15 @@ if [[ -e "$destination/$archive" || -e "$destination/SHA256SUMS" ]]; then
     exit 2
 fi
 
+# Каталог публикации создаётся на том же томе, что и конечное место: тогда
+# перенос проверенного комплекта в конечный каталог — это одна атомарная
+# операция переименования. Два выпуска одной версии не могут оставить
+# несогласованный ZIP и SHA256SUMS (шаг 11 плана 12).
+destination_parent="$repo/builds/stage0-windows"
+mkdir -p -- "$destination_parent"
+publish_stage="$(mktemp -d "$destination_parent/.stage.XXXXXXXX")"
+trap 'rm -rf -- "$publish_stage"' EXIT
+
 # Комплект собирается из рабочего дерева: незакоммиченные изменения должны
 # попадать в артефакты. Ревизия и состояние дерева фиксируются в BUILD-INFO.
 source_revision=$(git -C "$repo" rev-parse HEAD)
@@ -26,7 +35,7 @@ else
 fi
 
 staging=$(mktemp -d)
-trap 'rm -rf -- "$staging"' EXIT
+trap 'rm -rf -- "$staging" "$publish_stage"' EXIT
 bundle="$staging/bundle"
 mkdir -- "$bundle"
 
@@ -384,7 +393,8 @@ def make_simple_launcher(ps_rel_path: str, args: str) -> list[str]:
         "exit /b %EXIT_CODE%",
     ]
 
-def make_inject_launcher(lang: str) -> list[str]:
+def make_inject_launcher(lang: str, destructive: bool) -> list[str]:
+    destructive_flag = " -DestructiveKill" if destructive else ""
     ps_cmd = (
         "$targetPid = 0; "
         "if ($env:STAGE0_PID) { "
@@ -409,7 +419,7 @@ def make_inject_launcher(lang: str) -> list[str]:
         "$targetPid = [int]$raw "
         "} "
         "}; "
-        "& $env:STAGE0_SCRIPT -TargetPid $targetPid -Lang $env:STAGE0_LANG -AutoWindowEvents; "
+        "& $env:STAGE0_SCRIPT -TargetPid $targetPid -Lang $env:STAGE0_LANG -AutoWindowEvents" + destructive_flag + "; "
         "exit $LASTEXITCODE"
     )
     return [
@@ -444,8 +454,10 @@ write_cmd("1-run-single.cmd", make_simple_launcher(r"go\import\run.ps1", "-Sampl
 write_cmd("2-run-watch.cmd", make_simple_launcher(r"go\import\run.ps1", "-Samples 100 -Watch"))
 write_cmd("3-run-acceptance.cmd", make_simple_launcher(r"go\import\run-acceptance.ps1", "-Samples 100 -AutoWindowEvents"))
 write_cmd("4-run-matrix.cmd", make_simple_launcher("run-matrix.ps1", "-Samples 100"))
-write_cmd("5-inject-l2-go.cmd", make_inject_launcher("go"))
-write_cmd("6-inject-l2-rust.cmd", make_inject_launcher("rust"))
+write_cmd("5-inject-l2-go.cmd", make_inject_launcher("go", False))
+write_cmd("6-inject-l2-rust.cmd", make_inject_launcher("rust", False))
+write_cmd("7-kill-l2-go.cmd", make_inject_launcher("go", True))
+write_cmd("8-kill-l2-rust.cmd", make_inject_launcher("rust", True))
 PY
 
 {
@@ -472,8 +484,10 @@ cat > "$bundle/README.md" <<'EOF'
 | `2-run-watch.cmd` | События окна вручную x64 (`go\import\run.ps1 -Samples 100 -Watch`) |
 | `3-run-acceptance.cmd` | Полная приёмка отказов x64 (`go\import\run-acceptance.ps1 -Samples 100 -AutoWindowEvents`) |
 | `4-run-matrix.cmd` | Матрица 16 прогонов x64 (`run-matrix.ps1 -Samples 100`) |
-| `5-inject-l2-go.cmd` | Внедрение в `l2.exe` x86 (Go): сам запрашивает права администратора и находит PID `l2.exe` |
-| `6-inject-l2-rust.cmd` | Внедрение в `l2.exe` x86 (Rust): сам запрашивает права администратора и находит PID `l2.exe` |
+| `5-inject-l2-go.cmd` | Внедрение в `l2.exe` x86 (Go), без завершения клиента: сам запрашивает права администратора и находит PID `l2.exe` |
+| `6-inject-l2-rust.cmd` | Внедрение в `l2.exe` x86 (Rust), без завершения клиента |
+| `7-kill-l2-go.cmd` | Внедрение (Go) **и завершение клиента**: разрушительный режим, только для одноразового `l2.exe` |
+| `8-kill-l2-rust.cmd` | Внедрение (Rust) **и завершение клиента**: разрушительный режим, только для одноразового `l2.exe` |
 
 При запуске двойным кликом окно останется открытым после завершения, чтобы можно было увидеть итог и путь к отчёту.
 
@@ -590,9 +604,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\x86-injection\run-inje
 3. ждёт самостоятельные события сворачивания и восстановления;
 4. дважды перезапускает IG при живом клиенте и проверяет смену `session`;
 5. дважды повторяет автоматический обмен и проверяет четыре разных `session` без повторных событий;
-6. завершает клиент при ожидающем запросе `HOLD_REQUEST` и ожидает исход `unknown` с кодом 22.
+6. **только в разрушительном режиме** (`7-kill-l2-*.cmd` или `-DestructiveKill`): завершает клиент при ожидающем запросе `HOLD_REQUEST` и ожидает исход `unknown` с кодом 22.
 
-Без `-AutoWindowEvents` шаг событий окна ждёт ручного сворачивания и восстановления. Шаг завершения клиента разрушительный; для прогона без него добавьте `-SkipKill`. Если DLL уже внедрена, добавьте `-SkipInjection`.
+Без `-AutoWindowEvents` шаг событий окна ждёт ручного сворачивания и восстановления. Шаг завершения клиента выполняется **только** при явном `-DestructiveKill` (пусковые файлы `7-kill-l2-go.cmd` и `8-kill-l2-rust.cmd`); обычные `5-inject-l2-go.cmd` и `6-inject-l2-rust.cmd` клиент не завершают. Разрушительный режим предназначен только для одноразового `l2.exe`, созданного тестом. Если DLL уже внедрена, добавьте `-SkipInjection`.
 
 ### 2.2. Где результаты
 Все логи всех сценариев сохраняются в общую папку `runs\` в корне архива: для внедрения это `runs\<timestamp>-inject-<go|rust>-<id>\debug.log` и файлы рядом (снимок метки, журналы IG, копия журнала адаптера `adapter-<PID>-*.log`). Исходный журнал адаптера создаётся в `%TEMP%\lineage2-stage0-adapter-<PID>.log`.
@@ -623,8 +637,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\x86-injection\run-inje
 Все запуски (стенд, приёмка, матрица, внедрение в `l2.exe`, `LS-Preflight.exe`) пишут журналы в общую папку `runs\` в корне архива. Пришлите каталог `runs\<ID>` целиком: `debug.log`, `*.stdout.log`, `*.stderr.log`, снимки и журнал адаптера. Не удаляйте исходные файлы прогона.
 EOF
 
-# 6. Упаковка и проверка
-python3 - "$bundle" "$staging/$archive" <<'PY'
+# 6. Упаковка и проверка (артефакты сразу в каталоге публикации)
+python3 - "$bundle" "$publish_stage/$archive" <<'PY'
 import hashlib
 from pathlib import Path
 import sys
@@ -635,6 +649,7 @@ expected = {
     "README.md", "BUILD-INFO.txt", "run-matrix.ps1", "LS-Preflight.exe",
     "1-run-single.cmd", "2-run-watch.cmd", "3-run-acceptance.cmd",
     "4-run-matrix.cmd", "5-inject-l2-go.cmd", "6-inject-l2-rust.cmd",
+    "7-kill-l2-go.cmd", "8-kill-l2-rust.cmd",
     "x86-injection/stage0-injector.exe", "x86-injection/run-inject.ps1",
     "x86-injection/go/stage0_adapter_go_x86.dll", "x86-injection/go/stage0-ig_x86.exe",
     "x86-injection/go/adapter.h",
@@ -685,6 +700,20 @@ checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
 archive.with_name("SHA256SUMS").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
 PY
 
-mkdir -p -- "$destination"
-mv -- "$staging/$archive" "$staging/SHA256SUMS" "$destination/"
+# 7. Публикация: занять каталог версии, перенести проверенный комплект целиком.
+# Расходный каталог `.stage.*` гарантирует, что финальный каталог появляется
+# только с полным ZIP и соответствующим ему SHA256SUMS. Оставшийся от
+# прерванной сборки пустой каталог блокировки снимается вручную.
+publish_lock="$destination.lock"
+if ! mkdir -- "$publish_lock" 2>/dev/null; then
+    echo "Не удалось занять каталог публикации: $publish_lock" >&2
+    echo "Если он остался после прерванного выпуска, убедитесь, что сборка закончилась, и удалите пустой каталог блокировки." >&2
+    exit 1
+fi
+trap 'rmdir -- "$publish_lock" 2>/dev/null; rm -rf -- "$staging" "$publish_stage"' EXIT
+if [[ -e "$destination" ]]; then
+    echo "Release already exists: $destination" >&2
+    exit 2
+fi
+mv -- "$publish_stage" "$destination"
 printf '%s\n' "$destination/$archive"

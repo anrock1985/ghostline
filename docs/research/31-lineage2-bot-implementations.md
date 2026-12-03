@@ -1,6 +1,8 @@
-# Реальные примеры реализаций ботов для Lineage 2 (из открытых источников)
+# 31. Реальные примеры реализаций ботов для Lineage 2 (из открытых источников)
 
-В этом документе разобраны реальные open-source проекты и задокументированные реализации ботов для Lineage 2. Они наглядно показывают, как теоретические подходы из `28-existing-bots-architecture.md`, `29-dll-injection-and-hooking.md` и `30-ipc-mechanisms-and-patterns.md` применяются на практике именно в контексте клиента `l2.exe` (`Engine.dll`).
+<a id="реальные-примеры-реализаций-ботов-для-lineage-2-из-открытых-источников" name="реальные-примеры-реализаций-ботов-для-lineage-2-из-открытых-источников"></a>
+
+В этом документе разобраны реальные open-source проекты и задокументированные реализации ботов для Lineage 2. Они наглядно показывают, как теоретические подходы из [`28-existing-bots-architecture.md`](28-existing-bots-architecture.md), [`29-dll-injection-and-hooking.md`](29-dll-injection-and-hooking.md) и [`30-ipc-mechanisms-and-patterns.md`](30-ipc-mechanisms-and-patterns.md) применяются на практике именно в контексте клиента `l2.exe` (`Engine.dll`).
 
 ---
 
