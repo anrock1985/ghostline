@@ -27,10 +27,11 @@
 
 use super::debug::{DebugState, Direction};
 use super::engine::{
-    EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA, engine_base_from_iat,
-    looks_like_body,
+    BODY_PROBES, ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
+    engine_base_from_iat, looks_like_body,
 };
 use super::events::{ObservedPacket, PacketRing};
+use super::imports::{ImageMemory, find_import_slot};
 use super::packet;
 use super::{InlineHook, PROLOGUE_LEN};
 use crate::diag;
@@ -43,6 +44,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 const CURRENT_PROCESS: isize = -1;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const PAGE_READWRITE: u32 = 0x04;
+const MEM_COMMIT: u32 = 0x1000;
+/// Верхняя граница пользовательского адресного пространства 32-битного процесса.
+const USER_SPACE_END: usize = 0x8000_0000;
+
+/// Минимальные поля `MEMORY_BASIC_INFORMATION` (32-битная раскладка).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
 
 /// Запись о потоке для [`CreateToolhelp32Snapshot`] (`THREADENTRY32`).
 ///
@@ -77,6 +95,24 @@ unsafe extern "system" {
         size: usize,
         read: *mut usize,
     ) -> i32;
+    fn WriteProcessMemory(
+        process: isize,
+        base: *mut c_void,
+        buffer: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn VirtualProtect(
+        address: *mut c_void,
+        size: usize,
+        new_protect: u32,
+        old_protect: *mut u32,
+    ) -> i32;
+    fn VirtualQuery(
+        address: *const c_void,
+        buffer: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
     fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
     fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
@@ -157,6 +193,353 @@ fn current_tid() -> u32 {
 static ORIG_SEND: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RECV: AtomicUsize = AtomicUsize::new(0);
 
+/// Трамплины диагностических зондов тел `Engine.dll` (позиция — индекс в
+/// [`BODY_PROBES`]). Зонд попадает в `jmp dword ptr [BODY_TRAMPS + idx*4]`,
+/// поэтому таблица обязана жить всё время процесса.
+#[cfg(target_arch = "x86")]
+static BODY_TRAMPS: [AtomicUsize; BODY_PROBES.len()] =
+    [const { AtomicUsize::new(0) }; BODY_PROBES.len()];
+
+/// Записывает попадание в зонд тела из naked-детура.
+///
+/// Вызывается из горячего пути: только атомарный инкремент в
+/// [`DebugState::record_body_hit`], без блокировок и форматирования
+/// (`INV-GL-11`).
+#[cfg(target_arch = "x86")]
+extern "C" fn record_body_probe(index: usize) {
+    debug().record_body_hit(index);
+}
+
+/// Генерирует naked-детур зонда: сохраняет регистры и флаги, учитывает
+/// попадание и переходит в трамплин (оригинальный пролог + возврат в тело).
+///
+/// Соглашение вызова не нарушается: `pushad`/`popad` и `push`/`add esp,4`
+/// сбалансированы, а трамплин исполняет тот же пролог, что и тело. Поэтому
+/// аргументы и `this` доходят до оригинала без изменений.
+#[cfg(target_arch = "x86")]
+macro_rules! body_probe_detour {
+    ($name:ident, $index:literal) => {
+        #[unsafe(naked)]
+        #[allow(unsafe_op_in_unsafe_fn)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfd",
+                "pushad",
+                "push {index}",
+                "call {record}",
+                "add esp, 4",
+                "popad",
+                "popfd",
+                "jmp dword ptr [{tramps} + {offset}]",
+                index = const $index,
+                offset = const $index * 4,
+                record = sym record_body_probe,
+                tramps = sym BODY_TRAMPS,
+            );
+        }
+    };
+}
+
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe0, 0);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe1, 1);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe2, 2);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe3, 3);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe4, 4);
+
+/// Адрес naked-детура зонда по индексу в [`BODY_PROBES`] (`0` — вне диапазона).
+#[cfg(target_arch = "x86")]
+fn body_probe_detour(index: usize) -> usize {
+    match index {
+        0 => body_probe0 as *const () as usize,
+        1 => body_probe1 as *const () as usize,
+        2 => body_probe2 as *const () as usize,
+        3 => body_probe3 as *const () as usize,
+        4 => body_probe4 as *const () as usize,
+        _ => 0,
+    }
+}
+
+/// На `x86_64` нативные зонды тел не собираются: массив пуст, установка
+/// пропускается. В проекте целевой платформы `i686-pc-windows-gnu` этот путь
+/// не задействуется.
+#[cfg(not(target_arch = "x86"))]
+fn body_probe_detour(_index: usize) -> usize {
+    0
+}
+
+/// Оригиналы сокетного слоя (подмена слотов IAT `Engine.dll`).
+/// Отдельная линия диагностики: она работает, даже если тела `Engine.dll`
+/// окажутся не на живом пути.
+static IAT_ORIG_RECV: AtomicUsize = AtomicUsize::new(0);
+static IAT_ORIG_SEND: AtomicUsize = AtomicUsize::new(0);
+static IAT_ORIG_SELECT: AtomicUsize = AtomicUsize::new(0);
+static IAT_ORIG_ASYNC_SELECT: AtomicUsize = AtomicUsize::new(0);
+
+/// Подменённый слот импорта: адрес ячейки IAT и исходный указатель.
+struct IatHook {
+    slot_addr: u32,
+    original: usize,
+    detour: usize,
+}
+
+impl IatHook {
+    /// Находит слот `ws2_32!function` в образе `Engine.dll` и подменяет
+    /// указатель на `detour`.
+    ///
+    /// Исходный указатель публикуется в `orig_slot` **до** записи в IAT:
+    /// иначе первый же вызов детура мог бы увидеть `orig=0` и вернуть ошибку
+    /// игре. При неудаче `orig_slot` сбрасывается обратно.
+    fn install(
+        engine_base: u32,
+        function: &str,
+        detour: usize,
+        orig_slot: &AtomicUsize,
+    ) -> Option<Self> {
+        let image = ProcessImage { base: engine_base };
+        let slot_rva = find_import_slot(&image, "ws2_32.dll", function)?;
+        let slot_addr = engine_base.wrapping_add(slot_rva);
+        let original = read_u32(slot_addr).ok()? as usize;
+        if original == 0 || original == detour {
+            return None;
+        }
+        orig_slot.store(original, Ordering::SeqCst);
+        let installed = write_u32(slot_addr, detour as u32)
+            && read_u32(slot_addr).map(|v| v as usize) == Ok(detour);
+        if !installed {
+            orig_slot.store(0, Ordering::SeqCst);
+            write_u32(slot_addr, original as u32);
+            return None;
+        }
+        Some(Self {
+            slot_addr,
+            original,
+            detour,
+        })
+    }
+
+    /// Стоит ли в слоте по-прежнему наш детур (защита могла восстановить IAT).
+    fn verify(&self) -> bool {
+        read_u32(self.slot_addr).map(|v| v as usize) == Ok(self.detour)
+    }
+
+    /// Возвращает исходный указатель в слот.
+    fn uninstall(&self) {
+        write_u32(self.slot_addr, self.original as u32);
+    }
+}
+
+/// Детур `ws2_32!recv`: считает вызовы и объём, байты не публикует
+/// (на этом слое поток ещё зашифрован). Вызывает оригинал.
+unsafe extern "system" fn iat_recv(socket: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    let orig = IAT_ORIG_RECV.load(Ordering::SeqCst);
+    if orig == 0 {
+        return -1;
+    }
+    let call: unsafe extern "system" fn(usize, *mut u8, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(orig) };
+    let received = unsafe { call(socket, buf, len, flags) };
+    debug().record_iat_recv(received);
+    received
+}
+
+/// Детур `ws2_32!send`: считает вызовы и объём, затем вызывает оригинал.
+unsafe extern "system" fn iat_send(socket: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+    let orig = IAT_ORIG_SEND.load(Ordering::SeqCst);
+    if orig == 0 {
+        return -1;
+    }
+    let call: unsafe extern "system" fn(usize, *const u8, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(orig) };
+    let sent = unsafe { call(socket, buf, len, flags) };
+    debug().record_iat_send(sent);
+    sent
+}
+
+/// Детур `ws2_32!select`: только счётчик живого сетевого цикла.
+unsafe extern "system" fn iat_select(
+    nfds: i32,
+    readfds: *mut c_void,
+    writefds: *mut c_void,
+    exceptfds: *mut c_void,
+    timeout: *const c_void,
+) -> i32 {
+    let orig = IAT_ORIG_SELECT.load(Ordering::SeqCst);
+    if orig == 0 {
+        return -1;
+    }
+    let call: unsafe extern "system" fn(
+        i32,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+    ) -> i32 = unsafe { std::mem::transmute(orig) };
+    debug().record_iat_select();
+    unsafe { call(nfds, readfds, writefds, exceptfds, timeout) }
+}
+
+/// Детур `ws2_32!WSAAsyncSelect`: счётчик регистрации сокета на окно.
+unsafe extern "system" fn iat_async_select(
+    socket: usize,
+    window: *mut c_void,
+    message: u32,
+    events: i32,
+) -> i32 {
+    let orig = IAT_ORIG_ASYNC_SELECT.load(Ordering::SeqCst);
+    if orig == 0 {
+        return -1;
+    }
+    let call: unsafe extern "system" fn(usize, *mut c_void, u32, i32) -> i32 =
+        unsafe { std::mem::transmute(orig) };
+    debug().record_iat_async_select();
+    unsafe { call(socket, window, message, events) }
+}
+
+/// Ставит диагностические хуки на сокетные импорты `Engine.dll`.
+///
+/// Это независимая от тел линия наблюдения: если сокетный слой считает
+/// вызовы, а тела `ReceivedRawPacket`/`SendRawBunch` молчат, значит адреса
+/// тел не на живом пути. Ошибка отдельного слота не фатальна — остальные
+/// продолжают работать, а в лог попадает причина.
+fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
+    [
+        ("recv", iat_recv as *const () as usize, &IAT_ORIG_RECV),
+        ("send", iat_send as *const () as usize, &IAT_ORIG_SEND),
+        ("select", iat_select as *const () as usize, &IAT_ORIG_SELECT),
+        (
+            "WSAAsyncSelect",
+            iat_async_select as *const () as usize,
+            &IAT_ORIG_ASYNC_SELECT,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(function, detour, orig_slot)| {
+        let Some(hook) = IatHook::install(engine_base, function, detour, orig_slot) else {
+            diag::log_line(&format!(
+                "engine_hook: IAT {function} slot not found — слой {function} отключён"
+            ));
+            return None;
+        };
+        diag::log_line(&format!(
+            "engine_hook: IAT {function} hooked slot=0x{:08x} orig=0x{:08x}",
+            hook.slot_addr, hook.original
+        ));
+        debug().note(&format!(
+            "IAT {function} slot=0x{:08x} orig=0x{:08x}",
+            hook.slot_addr, hook.original
+        ));
+        Some(hook)
+    })
+    .collect()
+}
+
+/// Множество установок зондов тел и их провал.
+///
+/// Возвращает установленные хуки; для каждого тела печатает, поставлен ли зонд
+/// или почему нет. Недоступность одного тела не отменяет остальные: цель линии
+/// — увидеть, какое из тел на живом пути, а не упасть на первом промахе.
+fn install_body_probes(layout: &EngineLayout) -> Vec<(&'static str, InlineHook)> {
+    let mut hooks = Vec::new();
+    for (index, probe) in BODY_PROBES.iter().enumerate() {
+        let addr = layout.body(probe.rva);
+        let detour = body_probe_detour(index);
+        if detour == 0 {
+            continue;
+        }
+        let hook = match unsafe { InlineHook::install(addr as usize, detour) } {
+            Ok(hook) => hook,
+            Err(err) => {
+                diag::log_line(&format!(
+                    "engine_hook: body probe {} rva=0x{:x} not hooked: {err:?}",
+                    probe.label, probe.rva
+                ));
+                debug().note(&format!("body probe {} not hooked: {err:?}", probe.label));
+                continue;
+            }
+        };
+        #[cfg(target_arch = "x86")]
+        BODY_TRAMPS[index].store(hook.trampoline() as usize, Ordering::SeqCst);
+        diag::log_line(&format!(
+            "engine_hook: body probe {} rva=0x{:x} addr=0x{addr:08x} trampoline=0x{:08x}",
+            probe.label,
+            probe.rva,
+            hook.trampoline() as usize
+        ));
+        debug().note(&format!(
+            "body probe {} addr=0x{addr:08x} trampoline=0x{:08x}",
+            probe.label,
+            hook.trampoline() as usize
+        ));
+        hooks.push((probe.label, hook));
+    }
+    hooks
+}
+
+/// Ищет все загруженные копии образа `Engine.dll` по сигнатуре PE32 и
+/// `SizeOfImage`.
+///
+/// Проверяет гипотезу «в памяти две копии»: клиент может исполнять одну, а
+/// IAT `l2.exe` указывать на другую. Если найдено больше одной, координаты
+/// хуков надо брать из исполняемой копии, а не из IAT.
+fn find_engine_images() -> Vec<u32> {
+    let mut images = Vec::new();
+    let mut checked: Vec<usize> = Vec::new();
+    let mut address = 0_usize;
+    while address < USER_SPACE_END {
+        let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let written = unsafe {
+            VirtualQuery(
+                address as *const c_void,
+                &mut info,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if written == 0 {
+            break;
+        }
+        let size = info.region_size.max(0x1000);
+        // Образ разбит на регионы по защите (заголовки, код, данные), поэтому
+        // проверяем PE-заголовок по базе выделения один раз — при первом
+        // исполняемом регионе. `PAGE_*EXECUTE*` — это биты 0x10/0x20/0x40/0x80.
+        let executable = info.state == MEM_COMMIT && (info.protect & 0xF0) != 0;
+        let allocation_base = info.allocation_base;
+        if executable && !checked.contains(&allocation_base) {
+            checked.push(allocation_base);
+            if image_size_at(allocation_base as u32) == Some(ENGINE_IMAGE_SIZE) {
+                images.push(allocation_base as u32);
+            }
+        }
+        let next = info.base_address.saturating_add(size);
+        if next <= address {
+            break;
+        }
+        address = next;
+    }
+    images
+}
+
+/// `SizeOfImage` PE32-образа по его базе, если по адресу действительно PE32.
+fn image_size_at(base: u32) -> Option<u32> {
+    if read_u16(base).ok()? != 0x5A4D {
+        return None;
+    }
+    let pe_offset = read_u32(base.wrapping_add(0x3C)).ok()?;
+    let pe = base.wrapping_add(pe_offset);
+    if read_u32(pe).ok()? != 0x0000_4550 {
+        return None;
+    }
+    let optional = pe.wrapping_add(4).wrapping_add(20);
+    if read_u16(optional).ok()? != 0x010B {
+        return None;
+    }
+    read_u32(optional.wrapping_add(56)).ok()
+}
+
 /// Монотонные миллисекунды процесса для меток наблюдений.
 fn now_ms() -> u64 {
     unsafe { GetTickCount64() }
@@ -185,6 +568,69 @@ fn read_u32(addr: u32) -> Result<u32, u32> {
     }
 }
 
+/// Читает 2 байта по абсолютному адресу внутри своего процесса.
+fn read_u16(addr: u32) -> Result<u16, u32> {
+    let mut value = 0_u16;
+    let mut read = 0_usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            CURRENT_PROCESS,
+            addr as *const c_void,
+            &mut value as *mut u16 as *mut c_void,
+            std::mem::size_of::<u16>(),
+            &mut read,
+        )
+    };
+    if ok != 0 && read == std::mem::size_of::<u16>() {
+        Ok(value)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Записывает 4 байта по абсолютному адресу, временно снимая защиту страницы.
+fn write_u32(addr: u32, value: u32) -> bool {
+    let mut old_protect = 0_u32;
+    let page = (addr & !0xFFF) as *mut c_void;
+    let protected = unsafe { VirtualProtect(page, 0x1000, PAGE_READWRITE, &mut old_protect) } != 0;
+    let mut written = 0_usize;
+    let ok = unsafe {
+        WriteProcessMemory(
+            CURRENT_PROCESS,
+            addr as *mut c_void,
+            &value as *const u32 as *const c_void,
+            std::mem::size_of::<u32>(),
+            &mut written,
+        )
+    };
+    if protected {
+        let mut ignored = 0_u32;
+        unsafe { VirtualProtect(page, 0x1000, old_protect, &mut ignored) };
+    }
+    ok != 0 && written == std::mem::size_of::<u32>()
+}
+
+/// Чтение образа `Engine.dll` по RVA для поиска слотов импорта.
+struct ProcessImage {
+    base: u32,
+}
+
+impl ImageMemory for ProcessImage {
+    fn read(&self, rva: u32, out: &mut [u8]) -> bool {
+        let mut read = 0_usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                CURRENT_PROCESS,
+                self.base.wrapping_add(rva) as *const c_void,
+                out.as_mut_ptr() as *mut c_void,
+                out.len(),
+                &mut read,
+            )
+        };
+        ok != 0 && read == out.len()
+    }
+}
+
 /// База `l2.exe`: `GetModuleHandleW(NULL)` возвращает HMODULE основного
 /// исполняемого файла.
 fn l2_exe_base() -> u32 {
@@ -198,23 +644,25 @@ fn l2_exe_base() -> u32 {
 pub fn resolve_engine_base() -> Result<u32, EngineHookError> {
     let l2_base = l2_exe_base();
     diag::log_line(&format!("engine_hook: l2.exe base = 0x{l2_base:08x}"));
-    let slot0 = read_u32(l2_base.wrapping_add(L2_IAT_SLOT0_RVA))
-        .map_err(|code| {
-            diag::log_line(&format!("engine_hook: IAT slot0 read failed code={code}"));
-            EngineHookError::IatRead { slot: "slot0", code }
-        })?;
-    let slot1 = read_u32(l2_base.wrapping_add(L2_IAT_SLOT1_RVA))
-        .map_err(|code| {
-            diag::log_line(&format!("engine_hook: IAT slot1 read failed code={code}"));
-            EngineHookError::IatRead { slot: "slot1", code }
-        })?;
+    let slot0 = read_u32(l2_base.wrapping_add(L2_IAT_SLOT0_RVA)).map_err(|code| {
+        diag::log_line(&format!("engine_hook: IAT slot0 read failed code={code}"));
+        EngineHookError::IatRead {
+            slot: "slot0",
+            code,
+        }
+    })?;
+    let slot1 = read_u32(l2_base.wrapping_add(L2_IAT_SLOT1_RVA)).map_err(|code| {
+        diag::log_line(&format!("engine_hook: IAT slot1 read failed code={code}"));
+        EngineHookError::IatRead {
+            slot: "slot1",
+            code,
+        }
+    })?;
     diag::log_line(&format!(
         "engine_hook: IAT slot0=0x{slot0:08x} slot1=0x{slot1:08x}"
     ));
     engine_base_from_iat(slot0, slot1).ok_or_else(|| {
-        diag::log_line(
-            "engine_hook: IAT slots unresolved or mismatched — engine base unknown",
-        );
+        diag::log_line("engine_hook: IAT slots unresolved or mismatched — engine base unknown");
         EngineHookError::BaseUnresolved
     })
 }
@@ -225,6 +673,12 @@ pub fn resolve_engine_base() -> Result<u32, EngineHookError> {
 /// обнуляет `orig`-указатели; `Drop` делает то же самое.
 pub struct EngineBridge {
     hooks: Vec<InlineHook>,
+    /// Диагностические зонды тел `Engine.dll` (имя для лога + хук). Только
+    /// счётчик попаданий; в [`BODY_PROBES`] нет поля хука, поэтому имя хранится
+    /// рядом.
+    body_hooks: Vec<(&'static str, InlineHook)>,
+    /// Диагностические хуки сокетного слоя (подмена IAT `Engine.dll`).
+    iat_hooks: Vec<IatHook>,
     base: u32,
 }
 
@@ -276,7 +730,10 @@ impl EngineBridge {
             "engine_hook: recv hooked trampoline=0x{:08x}",
             recv_hook.trampoline() as usize
         ));
-        debug().note(&format!("recv trampoline=0x{:08x}", recv_hook.trampoline() as usize));
+        debug().note(&format!(
+            "recv trampoline=0x{:08x}",
+            recv_hook.trampoline() as usize
+        ));
 
         let send_hook =
             unsafe { InlineHook::install(send_addr as usize, hook_send as *const () as usize) }
@@ -286,7 +743,15 @@ impl EngineBridge {
             "engine_hook: send hooked trampoline=0x{:08x}",
             send_hook.trampoline() as usize
         ));
-        debug().note(&format!("send trampoline=0x{:08x}", send_hook.trampoline() as usize));
+        debug().note(&format!(
+            "send trampoline=0x{:08x}",
+            send_hook.trampoline() as usize
+        ));
+
+        // Диагностические зонды остальных тел ставятся тем же замороженным
+        // проходом, что и функциональные хуки. Они только считают попадания и
+        // не читают данные (`INV-GL-40`).
+        let body_hooks = install_body_probes(&layout);
 
         drop(freezer); // возобновляем потоки после обоих патчей
 
@@ -302,13 +767,38 @@ impl EngineBridge {
             "patch verify recv={recv_patched} send={send_patched}"
         ));
 
+        // Проверка «двух копий»: IAT `l2.exe` может указывать на один образ,
+        // а исполняться будет другой. Тогда хуки по телам молчат, хотя пролог
+        // и патч выглядят корректно.
+        let images = find_engine_images();
+        let mut bases: Vec<String> = images.iter().map(|addr| format!("0x{addr:08x}")).collect();
+        if bases.is_empty() {
+            bases.push("none".to_owned());
+        }
         diag::log_line(&format!(
-            "engine_hook: install done in {}ms",
-            started.elapsed().as_millis()
+            "engine_hook: engine images in memory (iat base=0x{base:08x}): {}",
+            bases.join(", ")
+        ));
+        debug().note(&format!(
+            "engine images: {} (iat=0x{base:08x})",
+            bases.join(", ")
+        ));
+
+        // Сокетный слой: независимая линия диагностики. Ошибка отдельного
+        // слота не мешает остальным и не отменяет уже поставленные body-хуки.
+        let iat_hooks = install_iat_hooks(base);
+
+        diag::log_line(&format!(
+            "engine_hook: install done in {}ms (body probes={}, iat hooks={})",
+            started.elapsed().as_millis(),
+            body_hooks.len(),
+            iat_hooks.len()
         ));
 
         Ok(Self {
             hooks: vec![recv_hook, send_hook],
+            body_hooks,
+            iat_hooks,
             base,
         })
     }
@@ -356,8 +846,37 @@ impl EngineBridge {
     }
 
     /// Подробный снимок диагностики перехвата (для лога `DebugHooks`).
+    ///
+    /// Перед счётчиками печатается состояние патчей на текущий момент: защита
+    /// клиента может восстановить пролог или IAT после установки, и без
+    /// повторной проверки это выглядело бы как «хук молчит без причины».
     pub fn debug_snapshot(&self) -> String {
-        debug().snapshot()
+        let recv_ok = self.hooks.first().is_some_and(InlineHook::verify_patched);
+        let send_ok = self.hooks.get(1).is_some_and(InlineHook::verify_patched);
+        let iat: Vec<String> = self
+            .iat_hooks
+            .iter()
+            .map(|hook| format!("0x{:08x}={}", hook.slot_addr, hook.verify()))
+            .collect();
+        let iat_text = if iat.is_empty() {
+            "none".to_owned()
+        } else {
+            iat.join(",")
+        };
+        let body: Vec<String> = self
+            .body_hooks
+            .iter()
+            .map(|(label, hook)| format!("{label}={}", hook.verify_patched()))
+            .collect();
+        let body_text = if body.is_empty() {
+            "none".to_owned()
+        } else {
+            body.join(",")
+        };
+        format!(
+            "patch now: body recv={recv_ok} send={send_ok} iat={iat_text} probes={body_text}\n{}",
+            debug().snapshot()
+        )
     }
 
     /// Сведения об установке хука (база, трамплины, прологи); печатаются один раз.
@@ -372,10 +891,23 @@ impl EngineBridge {
             self.recv_hits(),
             self.send_hits()
         ));
+        // Сначала возвращаем слоты IAT, чтобы новые вызовы шли в оригинал, и
+        // только потом обнуляем указатели: детур не должен увидеть `orig=0`.
+        for hook in &self.iat_hooks {
+            hook.uninstall();
+        }
+        IAT_ORIG_RECV.store(0, Ordering::SeqCst);
+        IAT_ORIG_SEND.store(0, Ordering::SeqCst);
+        IAT_ORIG_SELECT.store(0, Ordering::SeqCst);
+        IAT_ORIG_ASYNC_SELECT.store(0, Ordering::SeqCst);
+
         ORIG_SEND.store(0, Ordering::SeqCst);
         ORIG_RECV.store(0, Ordering::SeqCst);
         let freezer = ThreadFreezer::suspend_all();
         for hook in &mut self.hooks {
+            hook.uninstall();
+        }
+        for (_, hook) in &mut self.body_hooks {
             hook.uninstall();
         }
         drop(freezer);
@@ -452,6 +984,7 @@ fn check_prologue(addr: u32, rva: u32, direction: Direction) -> Result<(), Engin
 /// в буфер (не блокируясь), затем вызывает оригинал.
 unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32) {
     RECV_HITS.fetch_add(1, Ordering::Relaxed);
+    debug().record_recv_entry();
 
     if len > 0 && !data.is_null() {
         let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
@@ -549,7 +1082,8 @@ impl ThreadFreezer {
                 let belongs_here = entry.th32_owner_process_id == pid;
                 let is_self = entry.th32_thread_id == self_tid;
                 if belongs_here && !is_self {
-                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                    let handle =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
                     if handle != 0 {
                         let previous = unsafe { SuspendThread(handle) };
                         if previous == u32::MAX {

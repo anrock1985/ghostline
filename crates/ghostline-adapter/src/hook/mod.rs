@@ -31,6 +31,7 @@
 pub mod debug;
 pub mod engine;
 pub mod events;
+pub mod imports;
 pub mod packet;
 pub mod profile;
 
@@ -83,7 +84,10 @@ mod tests {
     fn encodes_relative_jump() {
         let bytes = encode_jmp_rel32(0x1000, 0x2000);
         assert_eq!(bytes[0], 0xE9);
-        assert_eq!(i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]), 0xFFB);
+        assert_eq!(
+            i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
+            0xFFB
+        );
     }
 
     #[test]
