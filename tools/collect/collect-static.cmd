@@ -11,6 +11,7 @@ cd /d "%~dp0"
 set "L2_PATH="
 set "ENGINE_PATH="
 set "GAME_DIR="
+set "CLIENT_PID=0"
 set "OUT_DIR=C:\ghostline-data"
 set "COLLECT_LAUNCHER=%~f0"
 set "RESULT=1"
@@ -21,6 +22,16 @@ if errorlevel 1 (
     echo Требуются права администратора. Открываю запрос UAC...
     powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:COLLECT_LAUNCHER -Verb RunAs"
     exit /b
+)
+
+rem --- Приватный каталог временных файлов этого вызова ----------------------
+rem Разные вызовы (в том числе параллельные) не должны делить один и тот же
+rem файл выбора PID или пути: иначе один запуск затирает результат другого
+rem (шаг 9 плана 12, INV-GL-15).
+call :make_scratch
+if not defined SCRATCH (
+    echo [!] Не удалось создать временный каталог.
+    goto :finish
 )
 
 echo.
@@ -69,10 +80,13 @@ set /p "OUT_DIR=Каталог результатов [%OUT_DIR%]: "
 set "OUT_DIR=%OUT_DIR:"=%"
 echo.
 
+set "RUN_DIR_FILE=%SCRATCH%\rundir.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0collect-static.ps1" ^
     -L2Path "%L2_PATH%" ^
     -EnginePath "%ENGINE_PATH%" ^
-    -OutDir "%OUT_DIR%"
+    -OutDir "%OUT_DIR%" ^
+    -ClientPid "%CLIENT_PID%" ^
+    -RunDirFile "%RUN_DIR_FILE%"
 
 if errorlevel 1 (
     echo.
@@ -80,16 +94,21 @@ if errorlevel 1 (
     goto :finish
 )
 
+set "RUN_DIR="
+if exist "%RUN_DIR_FILE%" set /p RUN_DIR=<"%RUN_DIR_FILE%"
+if not defined RUN_DIR set "RUN_DIR=%OUT_DIR%"
+
 echo.
-echo [+] Готово. Результат: "%OUT_DIR%"
-if exist "%OUT_DIR%\00-summary.txt" (
+echo [+] Готово. Результат: "%RUN_DIR%"
+if exist "%RUN_DIR%\00-summary.txt" (
     echo [+] Открываю 00-summary.txt - читать начинайте с него.
-    start "" notepad "%OUT_DIR%\00-summary.txt"
-    start "" explorer "%OUT_DIR%"
+    start "" notepad "%RUN_DIR%\00-summary.txt"
+    start "" explorer "%RUN_DIR%"
 )
 set "RESULT=0"
 
 :finish
+if defined SCRATCH rmdir /s /q "%SCRATCH%" >nul 2>&1
 echo.
 pause
 exit /b %RESULT%
@@ -98,15 +117,32 @@ rem ===========================================================================
 rem  Подпрограммы
 rem ===========================================================================
 
+:make_scratch
+rem Уникальный каталог для временных файлов выбора этого запуска. Имя строится
+rem только средствами cmd, а `mkdir` служит признаком занятости: параллельные
+rem вызовы не мешают друг другу (шаг 9 плана 12).
+set "SCRATCH="
+set /a "__scratch_try=0"
+:make_scratch_loop
+set /a "__scratch_try+=1"
+set "SCRATCH=%TEMP%\ghostline-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%SCRATCH%" >nul 2>&1
+if not errorlevel 1 exit /b 0
+if %__scratch_try% lss 20 goto :make_scratch_loop
+set "SCRATCH="
+exit /b 1
+
 :pick_client
 rem %1 = browse - принудительно открыть диалог выбора файла.
-set "PICK_RESULT=%TEMP%\ghostline-client.txt"
+set "PICK_RESULT=%SCRATCH%\client.txt"
+set "PICK_PID=%SCRATCH%\client-pid.txt"
 if exist "%PICK_RESULT%" del "%PICK_RESULT%" >nul 2>&1
+if exist "%PICK_PID%" del "%PICK_PID%" >nul 2>&1
 
 if /i "%~1"=="browse" (
-    powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0lib\pick-path.ps1" -Kind client -OutFile "%PICK_RESULT%" -Browse
+    powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0lib\pick-path.ps1" -Kind client -OutFile "%PICK_RESULT%" -PidFile "%PICK_PID%" -Browse
 ) else (
-    powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0lib\pick-path.ps1" -Kind client -OutFile "%PICK_RESULT%"
+    powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0lib\pick-path.ps1" -Kind client -OutFile "%PICK_RESULT%" -PidFile "%PICK_PID%"
 )
 
 if errorlevel 1 exit /b 1
@@ -115,6 +151,12 @@ if not exist "%PICK_RESULT%" exit /b 1
 set "L2_PATH="
 set /p L2_PATH=<"%PICK_RESULT%"
 del "%PICK_RESULT%" >nul 2>&1
+
+rem PID работающего экземпляра, если путь взят у процесса. Иначе 0.
+set "CLIENT_PID=0"
+if exist "%PICK_PID%" set /p CLIENT_PID=<"%PICK_PID%"
+del "%PICK_PID%" >nul 2>&1
+if not defined CLIENT_PID set "CLIENT_PID=0"
 
 if not defined L2_PATH exit /b 1
 call :derive_engine

@@ -7,7 +7,7 @@
 правильно.
 
 Прогон **ничего не меняет в игре**: `ghostline-probe watch` только читает канал
-(`INV-GL-24`). Вмешательство ограничено установкой самого хука.
+([`INV-GL-24`](../../crates/ghostline-probe/src/INVARIANTS.md#inv-gl-24)). Вмешательство ограничено установкой самого хука.
 
 ## 1. Что понадобится
 
@@ -117,7 +117,7 @@ client disconnected read_err=<E> session_ms=<ms>
 (единицы/десятки мс) означает, что probe оборвался почти сразу: прогон
 недействителен, счётчики перехвата могли не успеть набрать ничего, и по
 `recv=0` **нельзя** судить о верности адреса тела. Причины обрыва —
-транспорт probe (см. `INV-GL-27`) или неверный PID. `patch verify ...=false`
+транспорт probe (см. [`INV-GL-27`](../../crates/ghostline-probe/src/INVARIANTS.md#inv-gl-27)) или неверный PID. `patch verify ...=false`
 означает, что патч не встал или был перезаписан — хук нерабочий.
 
 ## 4. Итог приёмки и сигналы
@@ -129,7 +129,7 @@ client disconnected read_err=<E> session_ms=<ms>
 `connect_ms`, `close_ms`, счётчики `packet_in`/`packet_out`. Пусковой файл
 `run-stage1.ps1` сверяет `host_pid`, `protocol` и `abi` с фактическим клиентом и
 версией комплекта и применяет таблицу (чистая функция `Get-AcceptanceVerdict`,
-`INV-GL-30`):
+[`INV-GL-30`](../../packaging/INVARIANTS.md#inv-gl-30)):
 
 | Условие | Вердикт |
 |---|---|
@@ -144,7 +144,7 @@ client disconnected read_err=<E> session_ms=<ms>
 
 Каждый прогон привязывается к сборке: в начале `logs\run-<...>.log` печатаются
 `run_id`, версия/ревизия из `BUILD-INFO.txt` и SHA-256 `ghostline-probe.exe` и
-`ghostline_adapter_x86.dll` (`INV-GL-31`). Если `already_attached=1`, хеш файла
+`ghostline_adapter_x86.dll` ([`INV-GL-31`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-31)). Если `already_attached=1`, хеш файла
 на диске **не** описывает уже загруженный экземпляр DLL — это отмечается в
 журнале.
 
@@ -152,17 +152,17 @@ client disconnected read_err=<E> session_ms=<ms>
 
 | Наблюдение | Вывод | Действие |
 |---|---|---|
-| `session_ms` мало (единицы/десятки мс), probe отпал сразу после `Hello` | Прогон недействителен: наблюдение не началось | Проверить транспорт probe (`INV-GL-27`), повторить; по `recv=0` вывод о слое **не делать** |
+| `session_ms` мало (единицы/десятки мс), probe отпал сразу после `Hello` | Прогон недействителен: наблюдение не началось | Проверить транспорт probe ([`INV-GL-27`](../../crates/ghostline-probe/src/INVARIANTS.md#inv-gl-27)), повторить; по `recv=0` вывод о слое **не делать** |
 | `patch verify recv=false`/`send=false` | Патч не встал или перезаписан (античит/промах базы) | Проверить базу и RVA; хук считать нерабочим |
 | `recv=0` при подтверждённой живой сессии и активных действиях | Адрес тела приёма неверен либо слой не вызывается | Проверить RVA `ReceivedRawPacket` (`07` §7.3), повторить |
 | `recv>0`, но `assembled_packets=0` и `resyncs>0` | Байты не L2-поток (не тот слой, ещё зашифровано) | Разобрать `prefix` сэмпла руками; проверить, что это `[u16 len][opcode]` |
-| `assembled_packets>0`, `prefix` выглядит как `len opcode ...` | **Слой верный**: снимаем plaintext приёма | Зафиксировать в `ls-x10-hooks.md` |
+| `assembled_packets>0`, `prefix` выглядит как `len opcode ...` | **Слой верный**: снимаем plaintext приёма | Зафиксировать в [`ls-x10-hooks.md`](ls-x10-hooks.md) |
 | `recv_calls>0`, но `published IN=0` | Детур приёма вызывается, кадры до `probe` не доходят | Прислать лог: разобрать кольцо/канал |
 | `send>0` | Тело `SendRawBunch` угадано верно, детур вызывается | Раскладка `bunch` — следующий шаг |
 | `send=0` при активной отправке | Неверное тело отправки или другой путь исходящих | Проверить RVA `SendRawBunch` |
 | `lost>0` | Наблюдения теряются (кольцо занято или кадр не влез) | Сообщить; не критично для вердикта |
 | `sample_store_busy>0` | Кольцо диагностики не успевает | Увеличить `SAMPLE_CAPACITY`, не влияет на основное кольцо |
-| `error=... profile check failed` | SHA-256 `l2.exe`/`Engine.dll` не совпал с профилем | Обновить хеши в `ls-x10-hooks.md`, если сборка клиента иная |
+| `error=... profile check failed` | SHA-256 `l2.exe`/`Engine.dll` не совпал с профилем | Обновить хеши в [`ls-x10-hooks.md`](ls-x10-hooks.md), если сборка клиента иная |
 
 Ключевая проверка «это plaintext»: возьмите `prefix` из сэмпла и убедитесь, что
 первые два байта — правдоподобная длина (совпадает с числом байт пакета), а
@@ -177,7 +177,7 @@ client disconnected read_err=<E> session_ms=<ms>
   адаптера. Проверьте, что `ghostline-ctl attach` передал третий аргумент загрузчику
   (см. `03` §3.3) и что экспорт `GhostlineSetBackend` есть в DLL.
 - `profile check failed` — сборка клиента не совпала с зафиксированными хешами;
-  это защита от чужого процесса (`INV-GL-09`), а не ошибка логики.
+  это защита от чужого процесса ([`INV-GL-09`](03-injection-and-control-flow.md#inv-gl-09)), а не ошибка логики.
 - Probe не открывает пайп (`pipe ... did not become ready`) — адаптер ещё не
   поднял канал; повторите после `attach`.
 

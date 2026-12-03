@@ -43,10 +43,16 @@ impl ObservedPacket {
 /// или переполнении наблюдение отбрасывается, счётчик `dropped` растёт. Потребитель
 /// (IPC-поток) вызывает [`drain`](Self::drain), забирая до `max` наблюдений.
 pub struct PacketRing {
-    inner: Mutex<VecDeque<ObservedPacket>>,
+    /// Наблюдение хранится вместе с номером поколения сеанса, при котором оно
+    /// попало в очередь (шаг 6.2 плана 12). Так событие, пришедшее одновременно
+    /// с отключением, нельзя задним числом приписать новому наблюдателю.
+    inner: Mutex<VecDeque<(u64, ObservedPacket)>>,
     capacity: usize,
     dropped: AtomicU64,
     published: AtomicU64,
+    /// Поколение, которым помечаются новые наблюдения. Ставится потребителем
+    /// при подключении; `0` означает «сеанса нет».
+    epoch: AtomicU64,
 }
 
 impl PacketRing {
@@ -57,19 +63,33 @@ impl PacketRing {
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
             published: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
         }
     }
 
+    /// Задаёт поколение новых наблюдений (вызывается потребителем при
+    /// подключении). Продюсер читает его в [`try_push`](Self::try_push).
+    pub fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    /// Текущее поколение наблюдений.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
     /// Складывает наблюдение, не блокируясь. Возвращает `false`, если оно
-    /// отброшено (мьютекс занят или буфер полон).
+    /// отброшено (мьютекс занят или буфер полон). Наблюдение помечается
+    /// текущим поколением очереди.
     pub fn try_push(&self, packet: ObservedPacket) -> bool {
+        let epoch = self.epoch.load(Ordering::SeqCst);
         match self.inner.try_lock() {
             Ok(mut guard) => {
                 if guard.len() >= self.capacity {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                guard.push_back(packet);
+                guard.push_back((epoch, packet));
                 self.published.fetch_add(1, Ordering::Relaxed);
                 true
             }
@@ -80,13 +100,32 @@ impl PacketRing {
         }
     }
 
-    /// Забирает до `max` наблюдений в порядке фиксации.
+    /// Забирает до `max` наблюдений **текущего** поколения в порядке фиксации.
+    ///
+    /// Наблюдения другого (устаревшего) поколения отбрасываются и учитываются
+    /// как потери: их нельзя приписать новому наблюдателю задним числом
+    /// (шаг 6.2 плана 12).
     pub fn drain(&self, max: usize) -> Vec<ObservedPacket> {
+        let current = self.epoch.load(Ordering::SeqCst);
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
-        let take = max.min(guard.len());
-        guard.drain(..take).collect()
+        let mut out = Vec::new();
+        let mut kept = VecDeque::with_capacity(guard.len());
+        for (packet_epoch, packet) in guard.drain(..) {
+            if packet_epoch == current {
+                if out.len() < max {
+                    out.push(packet);
+                } else {
+                    kept.push_back((packet_epoch, packet));
+                }
+            } else {
+                // Событие прежнего поколения: это потеря старого сеанса.
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        *guard = kept;
+        out
     }
 
     /// Сколько наблюдений отброшено из-за занятости/переполнения.
@@ -162,6 +201,50 @@ impl CommandQueue {
     }
 }
 
+/// Итог публикации одной пачки наблюдений в канал.
+///
+/// Различаем три исхода (шаг 6.3 плана 12): **доставленные** кадры, **отказ
+/// записи** (результат конкретной записи неизвестен — повторять её нельзя) и
+/// **недошедшие** элементы, до отправки которых код заведомо не дошёл. И то, и
+/// другое — потери, но природа разная, и в отчёте они разделены.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishAccounting {
+    pub delivered: usize,
+    pub failed_unknown: usize,
+    pub not_attempted: usize,
+}
+
+impl PublishAccounting {
+    /// Всего потеряно из пачки.
+    pub fn lost(&self) -> usize {
+        self.failed_unknown + self.not_attempted
+    }
+}
+
+/// Разбирает пачку наблюдений при публикации: `total` — сколько взято из
+/// очереди, `delivered` — сколько записей подтверждено, `write_failed` — была
+/// ли явная ошибка записи.
+///
+/// Если отказа не было, все остальные элементы — `not_attempted` (до них не
+/// дошли по лимиту прохода, но они уже извлечены из очереди и теряются для
+/// этого сеанса). При явном отказе один элемент — `failed_unknown`, остаток —
+/// `not_attempted`.
+pub fn account_publish(total: usize, delivered: usize, write_failed: bool) -> PublishAccounting {
+    if !write_failed {
+        return PublishAccounting {
+            delivered,
+            failed_unknown: 0,
+            not_attempted: total.saturating_sub(delivered),
+        };
+    }
+    let remaining = total.saturating_sub(delivered);
+    PublishAccounting {
+        delivered,
+        failed_unknown: usize::from(remaining > 0),
+        not_attempted: remaining.saturating_sub(1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +283,79 @@ mod tests {
         assert!(!q.push(vec![3]));
         assert_eq!(q.drain(10), vec![vec![1], vec![2]]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn publish_accounting_splits_delivered_failed_and_remaining() {
+        // Пять событий, успешно записаны два, явный отказ на третьем: доставлено
+        // 2, потеряно 3, из них один — с неизвестным результатом (шаг 6.3).
+        let acct = account_publish(5, 2, true);
+        assert_eq!(acct.delivered, 2);
+        assert_eq!(acct.failed_unknown, 1);
+        assert_eq!(acct.not_attempted, 2);
+        assert_eq!(acct.lost(), 3);
+
+        // Все пять доставлены — потерь нет.
+        let ok = account_publish(5, 5, false);
+        assert_eq!(ok.delivered, 5);
+        assert_eq!(ok.lost(), 0);
+
+        // Без отказа, но с остатком по лимиту прохода: потерянные считаются
+        // «не начатыми», не «неопределёнными».
+        let partial = account_publish(8, 3, false);
+        assert_eq!(partial.delivered, 3);
+        assert_eq!(partial.failed_unknown, 0);
+        assert_eq!(partial.not_attempted, 5);
+        assert_eq!(partial.lost(), 5);
+    }
+
+    #[test]
+    fn ring_drops_events_from_a_previous_generation() {
+        // Шаг 6.2 плана 12: наблюдения прежнего поколения не попадают в новый
+        // сеанс, даже если были в очереди к моменту подключения.
+        let ring = PacketRing::with_capacity(8);
+        ring.set_epoch(0);
+        assert!(ring.try_push(ObservedPacket::new(1, 1, vec![1])));
+        assert!(ring.try_push(ObservedPacket::new(2, 1, vec![2])));
+        // Потребитель подключается: новое поколение 7.
+        ring.set_epoch(7);
+        assert!(ring.try_push(ObservedPacket::new(3, 1, vec![3])));
+        let drained = ring.drain(8);
+        // События нулевого поколения отброшены и учтены как потери.
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].raw, vec![3]);
+        assert_eq!(ring.dropped(), 2);
+    }
+
+    #[test]
+    fn ring_respects_max_and_keeps_same_epoch_leftovers() {
+        // Остаток текущего поколения сверх лимита прохода остаётся в очереди,
+        // а не теряется и не подмешивается к отброшенному старому.
+        let ring = PacketRing::with_capacity(8);
+        ring.set_epoch(3);
+        for i in 0..5u8 {
+            assert!(ring.try_push(ObservedPacket::new(i as u64, 1, vec![i])));
+        }
+        let first = ring.drain(2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(ring.dropped(), 0);
+        let rest = ring.drain(8);
+        assert_eq!(rest.len(), 3);
+    }
+
+    #[test]
+    fn ring_ops_preserve_both_directions_independently() {
+        // Раздельные счётчики по направлениям (шаг 6.3, оба направления).
+        let ring_in = PacketRing::with_capacity(8);
+        let ring_out = PacketRing::with_capacity(8);
+        for i in 0..5u8 {
+            assert!(ring_in.try_push(ObservedPacket::new(i as u64, 1, vec![i])));
+            assert!(ring_out.try_push(ObservedPacket::new(i as u64, 1, vec![i])));
+        }
+        // Потребитель забирает по 2 — как в `publish_observed`.
+        assert_eq!(ring_in.drain(2).len(), 2);
+        assert_eq!(ring_out.drain(2).len(), 2);
+        assert_eq!(ring_in.len(), 3);
+        assert_eq!(ring_out.len(), 3);
     }
 }

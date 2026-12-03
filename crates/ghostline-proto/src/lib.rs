@@ -179,7 +179,9 @@ pub struct FrameHeader {
 impl FrameHeader {
     pub fn new(kind: FrameKind, flags: u16, seq: u32, payload_len: usize) -> Result<Self, ProtoError> {
         if payload_len > MAX_PAYLOAD_LEN {
-            return Err(ProtoError::FrameTooLarge(HEADER_LEN + payload_len));
+            // `HEADER_LEN + payload_len` не должно переполнять `usize` на 32-битной
+            // цели (шаг 6.4 плана 12).
+            return Err(ProtoError::FrameTooLarge(HEADER_LEN.saturating_add(payload_len)));
         }
         Ok(Self {
             magic: MAGIC,
@@ -658,7 +660,9 @@ impl Message {
                 let stream = StreamKind::from_u8(p[0])?;
                 let pkt_flags = p[1];
                 let raw_len = read_u32(p, 4) as usize;
-                if p.len() != 8 + raw_len {
+                // Сравнение через вычитание — без переполнения `16 + raw_len`
+                // на 32-битной цели (шаг 6.4 плана 12).
+                if raw_len != p.len() - 8 {
                     return Err(ProtoError::InvalidPayload("SendPacket raw_len mismatch"));
                 }
                 Self::SendPacket {
@@ -694,7 +698,10 @@ fn decode_observed_packet(p: &[u8]) -> Result<(u64, StreamKind, u8, Vec<u8>), Pr
     let stream = StreamKind::from_u8(p[8])?;
     let pkt_flags = p[9];
     let raw_len = read_u32(p, 12) as usize;
-    if p.len() != 16 + raw_len {
+    // Сравниваем через вычитание уже проверенной длины, а не `16 + raw_len`:
+    // на 32-битной цели сложение с произвольным `u32` могло переполниться
+    // (шаг 6.4 плана 12). `raw_len` входит в `usize` без потерь.
+    if raw_len != p.len() - 16 {
         return Err(ProtoError::InvalidPayload("observed packet raw_len mismatch"));
     }
     Ok((tick_ms, stream, pkt_flags, p[16..].to_vec()))
@@ -857,5 +864,66 @@ mod tests {
         assert_eq!(backend_mode_code(" engine_packet "), Some(BACKEND_MODE_ENGINE_PACKET));
         assert_eq!(backend_mode_code("engine_call"), None);
         assert_eq!(backend_mode_code("typo"), None);
+    }
+
+    /// Строит кадр PacketIn с объявленной `raw_len` в поле и произвольным числом
+    /// фактических байт, минуя проверки энкодера (шаг 6.4 плана 12).
+    fn packet_in_with_declared_len(declared: u32, actual_payload: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1_u64.to_le_bytes()); // tick_ms
+        payload.push(StreamKind::Game as u8);
+        payload.push(PKT_DECRYPTED);
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.extend_from_slice(&declared.to_le_bytes());
+        payload.extend_from_slice(actual_payload);
+        let header = FrameHeader::new(FrameKind::PacketIn, 0, 1, payload.len()).unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&header.to_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    #[test]
+    fn observed_packet_accepts_exact_declared_len() {
+        // Допустимая граница: объявленная длина равна фактическому остатку.
+        let frame = packet_in_with_declared_len(3, &[0x03, 0x00, 0x38]);
+        let (_, msg) = Message::decode_frame(&frame).unwrap();
+        match msg {
+            Message::PacketIn { raw, .. } => assert_eq!(raw, vec![0x03, 0x00, 0x38]),
+            other => panic!("ожидался PacketIn, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observed_packet_rejects_len_off_by_one_without_panic() {
+        // Ошибка на один байт не должна приводить к панике (шаг 6.4).
+        let frame = packet_in_with_declared_len(4, &[0x03, 0x00, 0x38]);
+        let err = Message::decode_frame(&frame).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidPayload);
+    }
+
+    #[test]
+    fn observed_packet_rejects_max_declared_len_without_overflow() {
+        // Максимальное представимое значение поля длины: `u32::MAX` не должно
+        // вызывать переполнение при `16 + raw_len` на 32-битной цели.
+        let frame = packet_in_with_declared_len(u32::MAX, &[0x03, 0x00, 0x38]);
+        let err = Message::decode_frame(&frame).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidPayload);
+    }
+
+    #[test]
+    fn send_packet_rejects_oversize_declared_len_without_overflow() {
+        let mut payload = Vec::new();
+        payload.push(StreamKind::Game as u8);
+        payload.push(PKT_DECRYPTED);
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        payload.extend_from_slice(&[0xAA, 0xBB]);
+        let header = FrameHeader::new(FrameKind::SendPacket, 0, 1, payload.len()).unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&header.to_bytes());
+        frame.extend_from_slice(&payload);
+        let err = Message::decode_frame(&frame).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidPayload);
     }
 }

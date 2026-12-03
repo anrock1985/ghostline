@@ -1,13 +1,13 @@
 # 02. Детализированный план: корректный инжект и проверка транспортного уровня
 
-Этот документ уточняет `00-plan.md` и `01-transport-plan.md` и выделяет **транспортный уровень** в отдельный, проверяемый до любых игровых хуков этап. Его задача — ответить на два вопроса:
+Этот документ уточняет [`00-plan.md`](00-plan.md) и [`01-transport-plan.md`](01-transport-plan.md) и выделяет **транспортный уровень** в отдельный, проверяемый до любых игровых хуков этап. Его задача — ответить на два вопроса:
 
 1. Что именно нужно доработать, чтобы инжект `ghostline-adapter` в `l2.exe` был детерминированным, диагностируемым и безопасным.
 2. Как проверить, что канал `\\.\pipe\ghostline-<pid>` действительно доставляет кадры `0x2501` в обе стороны с сохранением порядка, без потерь и без влияния на игровой клиент.
 
 Игровой бэкенд (Варианты A/B/C), парсер пакетов и модель мира в этот этап **не входят**. Транспорт должен стать зелёным без единого хука в `Engine.dll` — через режим `loopback`.
 
-Практическая часть — как именно DLL подключается к движку, где ставить хуки и как отправлять команды — вынесена в `03-injection-and-control-flow.md`.
+Практическая часть — как именно DLL подключается к движку, где ставить хуки и как отправлять команды — вынесена в [`03-injection-and-control-flow.md`](03-injection-and-control-flow.md).
 
 ---
 
@@ -31,7 +31,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 
 - перехват `Engine.dll` / `ws2_32.dll`;
 - знание опкодов Interlude;
-- профили и оффсеты конкретной сборки клиента (фиксируются отдельно в `docs/stage1/ls-x10-hooks.md`);
+- профили и оффсеты конкретной сборки клиента (фиксируются отдельно в [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md));
 - модель мира и сценарии `eidolon`.
 
 Причина такого разделения: сейчас транспорт нельзя проверить, потому что единственный производитель событий — сам Pipe-поток (`WindowEvent`), а игровой поток вообще не участвует. Любая ошибка в хуках будет неотличима от ошибки транспорта.
@@ -57,7 +57,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | I9 | Нет остановки/выгрузки: Pipe-поток живёт до завершения процесса, `DllMain`-detach не обрабатывается | `lib.rs:116-248` | ✘ Нет `detach`, нет снятия хуков в будущем |
 | I10 | Режим бэкенда предполагается читать из `GHOSTLINE_BACKEND` внутри DLL | `00-plan.md:47,69-73` | ✘ Переменные окружения шелл-процесса не попадают в уже запущенный `l2.exe`; режим так не переключить |
 | I11 | `status` проверяет Pipe через `std::fs::metadata` | `crates/ghostline-ctl/src/main.rs:113-114` | ! Для `\\.\pipe\...` это ненадёжно; нужен `WaitNamedPipeW` |
-| I12 | `attach`/`status` не поддерживают `--process`, только `--pid` | `ctl/main.rs:104-113,135-143` | ! Противоречит `REQUIREMENT-IG-10` |
+| I12 | `attach`/`status` не поддерживают `--process`, только `--pid` | `ctl/main.rs:104-113,135-143` | ! Противоречит [`REQUIREMENT-IG-10`](../requirements.md#requirement-ig-10) |
 | I13 | Нет мьютекса от одновременного инжекта двумя `ctl` | `loader_x86.c` целиком | ✘ Гонка двух инжекторов |
 
 ### 2.2. Pipe-транспорт
@@ -70,7 +70,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | P4 | Один поток и читает, и пишет; медленный `WriteFile` блокирует приём | `adapter/lib.rs:165-246` | ✘ |
 | P5 | Нет ограниченной очереди событий и backpressure | `adapter/lib.rs` целиком | ✘ |
 | P6 | `PacketIn`/`PacketOut` не публикуются, `SessionState` не публикуется | `adapter/lib.rs:250-302` | ✘ |
-| P7 | `event_seq` используется только для `WindowEvent`; для пакетных событий не реализован | `adapter/lib.rs:190-203`, `INVARIANTS.md:9` | ! `INV-GL-03` не покрывает пакетный поток |
+| P7 | `event_seq` используется только для `WindowEvent`; для пакетных событий не реализован | `adapter/lib.rs:190-203`, `INVARIANTS.md:9` | ! [`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) не покрывает пакетный поток |
 | P8 | Нет обработки `ERROR_MORE_DATA` для чтения больше буфера | `adapter/lib.rs:207-227` | ! |
 | P9 | Нет политики `FLAG_TRUNCATED` для пакета > `65520` | `adapter/lib.rs`, `proto/lib.rs:13-14` | ✘ |
 | P10 | Pipe создаётся без явного ACL, без `PIPE_REJECT_REMOTE_CLIENTS` и `FILE_FLAG_FIRST_PIPE_INSTANCE` | `adapter/lib.rs:131-142` | ! Регрессия относительно проверенного этапа 0 (`archive/stage0/rust/adapter.rs:186-232`) |
@@ -183,11 +183,11 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
    - берёт `event_seq = ++counter`;
    - кодирует `msg.encode_frame(0, event_seq)`;
    - кладёт в ограниченную очередь (например, 8192 кадра или 8 МиБ);
-   - при переполнении **инкрементирует `event_seq` и отбрасывает кадр**, увеличивая `dropped_events`; дыра в `event_seq` на стороне probe и есть детектор потерь (`REQUIREMENT-IG-09`).
+   - при переполнении **инкрементирует `event_seq` и отбрасывает кадр**, увеличивая `dropped_events`; дыра в `event_seq` на стороне probe и есть детектор потерь ([`REQUIREMENT-IG-09`](../requirements.md#requirement-ig-09)).
 5. **Приоритеты.** `HelloAck`, `Pong`, `SnapshotAck`, `SetMarkerAck`, `SendPacketAck`, `Error` идут в priority-очередь и не стоят за тысячами `PacketIn`. Иначе RTT служебных запросов начнёт расти под нагрузкой.
 6. **Обработка границ кадра.** При `ERROR_MORE_DATA` — дочитать остаток и либо собрать кадр, либо вернуть `ERR-GL-002`. При событии длиннее `MAX_PAYLOAD_LEN` — отбросить с инкрементом счётчика и записать в лог `event_dropped reason=oversize`.
 7. **Корреляция ошибок.** При ошибке декодирования заполнять `related_seq` из уже прочитанного заголовка, если он валиден; иначе `0` и лог с первыми 16 байтами.
-8. **Счётчики и логи.** В лог писать `pid`, `generation`, `session_id`, `event_seq`, `dropped_events`, `write_retries`, `rtt` control-кадров. Секреты и содержимое логин-пакетов не логировать (`REQUIREMENT-DIAG-02`).
+8. **Счётчики и логи.** В лог писать `pid`, `generation`, `session_id`, `event_seq`, `dropped_events`, `write_retries`, `rtt` control-кадров. Секреты и содержимое логин-пакетов не логировать ([`REQUIREMENT-DIAG-02`](../requirements.md#requirement-diag-02)).
 
 Критерии готовности (на тестовом хосте и на `l2.exe`):
 
@@ -269,7 +269,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
    - ожидание: `SendPacketAck` по `seq`, затем `PacketOut` с теми же байтами, затем (для реального бэкенда) `PacketIn` по предикату;
    - метрики: `attach_to_ready_ms`, `hello_ms`, control RTT p50/p95/p99, event delivery p50/p95/p99, `gaps`, `dropped`, `out_of_order`;
    - отчёт NDJSON + человекочитаемая сводка; сырые пакеты — hex, с маскированием логин-трафика.
-3. **`ghostline-ctl`**: `attach --backend`, `--wait-ready-ms`, `find --process`, `detach`, `status` через `WaitNamedPipeW` + проверку PID сервера. Коды `ERR-GL-006`/`007` добавить в реестр `docs/protocol-v1.md` (сейчас требования на них ссылаются, а спецификация их не содержит).
+3. **`ghostline-ctl`**: `attach --backend`, `--wait-ready-ms`, `find --process`, `detach`, `status` через `WaitNamedPipeW` + проверку PID сервера. Коды `ERR-GL-006`/`007` добавить в реестр [`docs/protocol-v1.md`](../protocol-v1.md) (сейчас требования на них ссылаются, а спецификация их не содержит).
 4. **`scripts/build-windows.sh`**: собрать `ghostline-probe.exe` и `ghostline-testhost-x86.exe`, добавить `BUILD-INFO.txt` и `SHA256SUMS`.
 
 Критерии готовности:
@@ -285,10 +285,10 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 
 Изменения:
 
-1. `docs/stage1/ls-x10-hooks.md`: SHA-256 `l2.exe` (уже известен: `790D9068...10EE`), SHA-256 `Engine.dll`, разрядность, версия ОС, найденные точки `sendPacket`/приёма расшифрованных пакетов, способ проверки (x64dbg/IDA/Cheat Engine), результат проверки отсутствия античита. Как именно снимать эти данные — `05-x32dbg-step-by-step.md`.
-2. `backend/engine_packet.rs`: inline-хук (MinHook-подобный трамплин или собственная реализация) на границе расшифрованных пакетов; из хука — только копирование байтов в `EventBus` и `PostMessage`; никаких вызовов Pipe. Порядок инжекта, поиска точек, установки хуков и отправки команд детализирован в `03-injection-and-control-flow.md`.
+1. [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md): SHA-256 `l2.exe` (уже известен: `790D9068...10EE`), SHA-256 `Engine.dll`, разрядность, версия ОС, найденные точки `sendPacket`/приёма расшифрованных пакетов, способ проверки (x64dbg/IDA/Cheat Engine), результат проверки отсутствия античита. Как именно снимать эти данные — [`05-x32dbg-step-by-step.md`](05-x32dbg-step-by-step.md).
+2. `backend/engine_packet.rs`: inline-хук (MinHook-подобный трамплин или собственная реализация) на границе расшифрованных пакетов; из хука — только копирование байтов в `EventBus` и `PostMessage`; никаких вызовов Pipe. Порядок инжекта, поиска точек, установки хуков и отправки команд детализирован в [`03-injection-and-control-flow.md`](03-injection-and-control-flow.md).
 3. Отправка — через штатный `sendPacket` движка, строго в игровом потоке из `execute`.
-4. Проверка: `watch` на живом клиенте, затем `say`, `target`, `move` по сценарию `01-transport-plan.md`.
+4. Проверка: `watch` на живом клиенте, затем `say`, `target`, `move` по сценарию [`01-transport-plan.md`](01-transport-plan.md).
 
 Критерии готовности: три контрольные команды дают `Ack → PacketOut` и подтверждающий `PacketIn`; клиент жив; повторный прогон после релога работает; `generation`/`event_seq` сохраняют семантику.
 
@@ -315,8 +315,8 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | `native/loader_x86.c` | изменить | мьютекс, проверка `hwnd`/`tid`, ready event, `GhostlineSetBackend/Profile`, коды выхода |
 | `scripts/build-windows.sh` | изменить | probe, testhost, `BUILD-INFO.txt`, `SHA256SUMS` |
 | `Cargo.toml` | изменить | новые члены workspace |
-| `docs/protocol-v1.md` | изменить | `ERR-GL-006/007`, уточнение семантики `SendPacketAck`, `event_seq` для пакетных событий |
-| `INVARIANTS.md` | изменить | `INV-GL-03` распространить на `PacketIn`/`PacketOut`/`SessionState`; добавить инвариант «единственный writer» и «команды исполняются только в игровом потоке» |
+| [`docs/protocol-v1.md`](../protocol-v1.md) | изменить | `ERR-GL-006/007`, уточнение семантики `SendPacketAck`, `event_seq` для пакетных событий |
+| `INVARIANTS.md` | изменить | [`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) распространить на `PacketIn`/`PacketOut`/`SessionState`; добавить инвариант «единственный writer» и «команды исполняются только в игровом потоке» |
 
 ---
 
@@ -366,7 +366,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | Посторонний процесс создал Pipe раньше | Перехват канала | `FILE_FLAG_FIRST_PIPE_INSTANCE`, ACL, проверка PID сервера |
 | Антивирус/EDR реагирует на `CreateRemoteThread` | Блокировка загрузки | Исключение для стенда, прозрачный неподписанный код, документация; на `l2cat.net` боты разрешены, но AV — отдельный риск |
 | Обновление клиента | Смена адресов/хешей | Safety guard, принудительный `none`, паспорт сборки |
-| Утечка секретов в логи пакетов | Компрометация аккаунта | Маскирование логин-трафика, запрет дампа ключей (`REQUIREMENT-DIAG-02`) |
+| Утечка секретов в логи пакетов | Компрометация аккаунта | Маскирование логин-трафика, запрет дампа ключей ([`REQUIREMENT-DIAG-02`](../requirements.md#requirement-diag-02)) |
 | `FreeLibrary` во время работы потоков | Мгновенный краш | Не выгружать модуль; `shutdown` без `FreeLibrary` |
 
 ---

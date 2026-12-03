@@ -3,8 +3,7 @@
 use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
 use std::env;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -211,6 +210,30 @@ fn handle_status(opts: &Options) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Ожидает завершения локального помощника не дольше `budget`.
+///
+/// Возвращает `true`, если процесс завершился в срок, `false` — если бюджет
+/// исчерпан. Владение дочерним процессом остаётся у вызывающего в обоих
+/// случаях (шаг 8.1 плана 12): он обязан либо дождаться, либо остановить и
+/// дождаться, а не бросать работающий процесс.
+fn wait_child_until(child: &mut Child, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Ошибка опроса трактуется как «не дождались»: вызывающий корректно
+            // остановит и дождётся процесса.
+            Err(_) => return false,
+        }
+    }
+}
+
 fn handle_attach(opts: &Options) -> ExitCode {
     let Some(pid) = opts.pid else {
         emit_error(opts.json, "ERR-GL-005", "attach requires --pid <PID>");
@@ -248,7 +271,7 @@ fn handle_attach(opts: &Options) -> ExitCode {
     // первой записи адаптера.
     let log_dir = exe_dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
-    let child = match Command::new(&loader)
+    let mut child = match Command::new(&loader)
         .arg(pid.to_string())
         .arg(&dll)
         .arg(opts.backend.unwrap_or(0).to_string())
@@ -269,13 +292,26 @@ fn handle_attach(opts: &Options) -> ExitCode {
         }
     };
 
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    let output = match receiver.recv_timeout(timeout.saturating_sub(started.elapsed())) {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) => {
+    // Владение локальным помощником удерживаем до подтверждённого завершения
+    // (шаг 8.1 плана 12): не оставляем работающий процесс после возврата.
+    let finished = wait_child_until(&mut child, timeout.saturating_sub(started.elapsed()));
+    if !finished {
+        // Локального помощника останавливаем и дожидаемся; но инжект в целевой
+        // процесс мог уже начаться и продолжиться отдельно. Исход неизвестен,
+        // автоматический повтор для этого процесса запрещён.
+        let _ = child.kill();
+        let _ = child.wait();
+        emit_error(
+            opts.json,
+            "ERR-GL-024",
+            "loader did not finish in time; исход неизвестен, повтор не выполнять",
+        );
+        return ExitCode::from(1);
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(err) => {
             emit_error(
                 opts.json,
                 "ERR-GL-024",
@@ -283,19 +319,25 @@ fn handle_attach(opts: &Options) -> ExitCode {
             );
             return ExitCode::from(1);
         }
-        Err(_) => {
-            emit_error(opts.json, "ERR-GL-024", "loader did not finish in time");
-            return ExitCode::from(1);
-        }
     };
     let code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);
     if code != 0 {
-        let err_code = match code {
-            3 => "ERR-GL-021",
-            4 => "ERR-GL-022",
-            5 => "ERR-GL-020",
-            _ => "ERR-GL-024",
+        // Доказанный код ошибки из stdout загрузчика (`ERR-GL-*`) имеет
+        // приоритет над общей трактовкой по коду выхода: например, отказ
+        // повторной инициализации `ERR-GL-021` (шаг 8.3 плана 12).
+        let explicit = stdout
+            .lines()
+            .find(|line| line.contains("ERR-GL-"))
+            .and_then(|line| line.split_whitespace().find(|tok| tok.starts_with("ERR-GL-")));
+        let err_code = match explicit {
+            Some(found) => found,
+            None => match code {
+                3 => "ERR-GL-021",
+                4 => "ERR-GL-022",
+                5 => "ERR-GL-020",
+                _ => "ERR-GL-024",
+            },
         };
         let msg = stdout.lines().last().unwrap_or("loader failed").trim();
         emit_error(opts.json, err_code, msg);
@@ -307,6 +349,11 @@ fn handle_attach(opts: &Options) -> ExitCode {
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("hwnd="))
         .unwrap_or("0x0");
+    // Доказанный фактический режим действующего сервера (шаг 8.3 плана 12).
+    let proven = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("proven_backend_mode="))
+        .map(str::trim);
     let pipe = pipe_name_for_pid(pid);
 
     loop {
@@ -322,14 +369,19 @@ fn handle_attach(opts: &Options) -> ExitCode {
     }
 
     if opts.json {
+        let proven_json = match proven {
+            Some(value) => format!("\"{}\"", escape_json(value)),
+            None => "null".to_owned(),
+        };
         println!(
-            "{{\"status\":\"ok\",\"pid\":{},\"arch\":\"x86\",\"hwnd\":\"{}\",\"pipe\":\"{}\",\"protocol\":{},\"abi\":{},\"already_attached\":{}}}",
+            "{{\"status\":\"ok\",\"pid\":{},\"arch\":\"x86\",\"hwnd\":\"{}\",\"pipe\":\"{}\",\"protocol\":{},\"abi\":{},\"already_attached\":{},\"backend_mode\":{}}}",
             pid,
             escape_json(hwnd),
             escape_json(&pipe),
             PROTOCOL_VERSION,
             ABI_VERSION,
-            already
+            already,
+            proven_json
         );
     } else {
         println!("status=ok");
@@ -340,6 +392,10 @@ fn handle_attach(opts: &Options) -> ExitCode {
         println!("protocol={PROTOCOL_VERSION}");
         println!("abi={ABI_VERSION}");
         println!("already_attached={}", u8::from(already));
+        println!(
+            "backend_mode={}",
+            proven.unwrap_or("не подтверждён")
+        );
     }
     ExitCode::SUCCESS
 }

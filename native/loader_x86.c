@@ -222,12 +222,16 @@ int wmain(int argc, wchar_t **argv)
     }
     FARPROC local_set_backend = GetProcAddress(local_module, "GhostlineSetBackend");
     FARPROC local_set_log_dir = GetProcAddress(local_module, "GhostlineSetLogDir");
+    FARPROC local_running_mode = GetProcAddress(local_module, "GhostlineRunningMode");
     const DWORD init_rva = (DWORD)((BYTE *)local_init - (BYTE *)local_module);
     const DWORD set_backend_rva = local_set_backend != NULL
         ? (DWORD)((BYTE *)local_set_backend - (BYTE *)local_module)
         : 0;
     const DWORD set_log_dir_rva = local_set_log_dir != NULL
         ? (DWORD)((BYTE *)local_set_log_dir - (BYTE *)local_module)
+        : 0;
+    const DWORD running_mode_rva = local_running_mode != NULL
+        ? (DWORD)((BYTE *)local_running_mode - (BYTE *)local_module)
         : 0;
     FreeLibrary(local_module);
 
@@ -288,9 +292,35 @@ int wmain(int argc, wchar_t **argv)
     GetExitCodeThread(init_thread, &init_exit);
     CloseHandle(init_thread);
     if (init_wait != WAIT_OBJECT_0 || init_exit != 0) {
-        printf("GhostlineInit failed wait=%lu exit=%lu\n", init_wait, init_exit);
+        if (init_exit == 4) {
+            printf("ERR-GL-021 init refused: conflicting backend mode (exit=%lu)\n", init_exit);
+        } else if (init_exit == 6) {
+            printf("ERR-GL-021 init refused: incompatible adapter version (exit=%lu)\n", init_exit);
+        } else {
+            printf("GhostlineInit failed wait=%lu exit=%lu\n", init_wait, init_exit);
+        }
         CloseHandle(process);
         return 1;
+    }
+
+    // Доказанный фактический режим действующего сервера: печатаем результат
+    // адаптера, а не аргумент запуска (шаг 8.3 плана 12). Значение 0xffffffff
+    // означает «режим не подтверждён».
+    if (running_mode_rva != 0) {
+        const DWORD remote_running_mode = remote_base + running_mode_rva;
+        HANDLE mode_thread = CreateRemoteThread(process, NULL, 0,
+            (LPTHREAD_START_ROUTINE)(uintptr_t)remote_running_mode, NULL, 0, NULL);
+        if (mode_thread != NULL) {
+            WaitForSingleObject(mode_thread, 15000);
+            DWORD proven_mode = 0xFFFFFFFF;
+            GetExitCodeThread(mode_thread, &proven_mode);
+            CloseHandle(mode_thread);
+            if (proven_mode == 0xFFFFFFFF) {
+                printf("proven_backend_mode=не подтверждён\n");
+            } else {
+                printf("proven_backend_mode=%lu\n", proven_mode);
+            }
+        }
     }
 
     printf("Attach successful pid=%lu hwnd=%p base=0x%08lx\n", pid, (void *)window.hwnd, remote_base);

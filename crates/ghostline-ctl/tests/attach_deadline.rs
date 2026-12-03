@@ -5,8 +5,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[test]
-fn cli_bounds_loader_wait_and_requires_a_ready_pipe() {
+/// Проверяет, жив ли процесс с заданным PID (для Unix-заглушки).
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn scratch_dir() -> std::path::PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -14,6 +22,12 @@ fn cli_bounds_loader_wait_and_requires_a_ready_pipe() {
     let directory =
         std::env::temp_dir().join(format!("ghostline-test-{}-{nonce}", std::process::id()));
     fs::create_dir(&directory).unwrap();
+    directory
+}
+
+#[test]
+fn cli_bounds_loader_wait_and_requires_a_ready_pipe() {
+    let directory = scratch_dir();
     let cli = directory.join("ghostline-ctl");
     fs::copy(env!("CARGO_BIN_EXE_ghostline-ctl"), &cli).unwrap();
     fs::write(directory.join("ghostline_adapter_x86.dll"), []).unwrap();
@@ -48,4 +62,86 @@ fn cli_bounds_loader_wait_and_requires_a_ready_pipe() {
             .contains("pipe did not become ready")
     );
     fs::remove_dir_all(directory).unwrap();
+}
+
+/// Шаг 8.1 плана 12: медленный помощник, короткий таймаут — CLI обязан не
+/// оставить работающий процесс, сообщить «исход неизвестен» и не усугубить
+/// проблему немедленным повтором.
+#[test]
+fn cli_stops_runaway_helper_and_reports_unknown_outcome() {
+    let directory = scratch_dir();
+    let cli = directory.join("ghostline-ctl");
+    fs::copy(env!("CARGO_BIN_EXE_ghostline-ctl"), &cli).unwrap();
+    fs::write(directory.join("ghostline_adapter_x86.dll"), []).unwrap();
+
+    // Помощник печатает свой PID, затем долго спит и только после сна создаёт
+    // маркер. Маркер-PID уходит по относительному пути: тест запускает CLI с
+    // рабочим каталогом `directory`.
+    let pid_file = directory.join("helper.pid");
+    let marker = directory.join("helper.marker");
+    let loader = directory.join("ghostline-loader-x86.exe");
+    let script = format!(
+        "#!/bin/sh\necho $$ > '{pid}'\nsleep 5\necho done > '{marker}'\nsleep 30\n",
+        pid = pid_file.display(),
+        marker = marker.display()
+    );
+    fs::write(&loader, script).unwrap();
+    fs::set_permissions(&loader, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let invoke = || {
+        Command::new(&cli)
+            .current_dir(&directory)
+            .args(["attach", "--pid", "123", "--timeout-ms", "400", "--json"])
+            .output()
+            .unwrap()
+    };
+
+    let output = invoke();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ERR-GL-024"), "stdout={stdout}");
+    assert!(
+        stdout.contains("исход неизвестен"),
+        "должна быть пометка о неизвестном исходе: {stdout}"
+    );
+
+    // Помощник запустился и записал PID; CLI обязан был его остановить и
+    // дождаться — процесса больше нет.
+    let helper_pid: u32 = fs::read_to_string(&pid_file)
+        .expect("помощник должен был запуститься")
+        .trim()
+        .parse()
+        .unwrap();
+    // Дадим ядру мгновение прибрать процесс.
+    thread_sleep();
+    assert!(
+        !process_alive(helper_pid),
+        "работающий помощник остался после возврата CLI (pid={helper_pid})"
+    );
+
+    // Немедленный повтор: CLI снова не должен оставить процесс и должен дать тот
+    // же исход, не усугубив состояние (шаг 8.1 плана 12).
+    let repeat = invoke();
+    assert_eq!(repeat.status.code(), Some(1));
+    assert!(
+        String::from_utf8(repeat.stdout)
+            .unwrap()
+            .contains("ERR-GL-024"),
+        "повтор должен дать тот же код"
+    );
+
+    // Помощник был остановлен: маркер, который он создал бы после сна, так и не
+    // появился — иначе «остановка» была бы номинальной.
+    thread_sleep();
+    assert!(
+        !marker.exists(),
+        "остановленный помощник успел создать маркер {}",
+        marker.display()
+    );
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn thread_sleep() {
+    std::thread::sleep(Duration::from_millis(200));
 }

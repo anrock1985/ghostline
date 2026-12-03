@@ -69,6 +69,19 @@ pub struct Options {
     pub ping_ms: u64,
     /// Печатать итоговую сводку как JSON.
     pub json: bool,
+    /// Идентификатор прогона, связанный с именами журнала и дампа.
+    ///
+    /// Задаётся пусковым сценарием (`--run-id <id>`), попадает в дамп, сводку и
+    /// JSON, чтобы артефакты одного запуска связывались между собой (шаг 4.3
+    /// плана 12). `None` — идентификатор не передан (ручной запуск).
+    pub run_id: Option<String>,
+    /// Включать сырые байты (`hex=`) в дамп и префиксы в сводку.
+    ///
+    /// По умолчанию в стандартных результатах остаются только метаданные —
+    /// время, направление, счётчик и длина, — а полезная нагрузка маскируется
+    /// (`REQUIREMENT-DIAG-02`, шаг 4.1 плана 12). Сырые байты нужны лишь для
+    /// доказательства границы plaintext и потому включаются явным флагом.
+    pub raw: bool,
 }
 
 impl Options {
@@ -96,12 +109,23 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut max_packets: Option<u64> = None;
     let mut ping_ms: u64 = 1000;
     let mut json = false;
+    let mut raw = false;
+    let mut run_id: Option<String> = None;
 
     let rest: Vec<&String> = iter.collect();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--raw" => raw = true,
+            "--run-id" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--run-id requires a value")?;
+                if val.is_empty() || val.starts_with("--") {
+                    return Err("--run-id requires a value".to_owned());
+                }
+                run_id = Some((*val).clone());
+            }
             "--pid" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--pid requires a value")?;
@@ -161,6 +185,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         max_packets,
         ping_ms,
         json,
+        raw,
+        run_id,
     })
 }
 
@@ -241,9 +267,24 @@ pub struct WatchStats {
     pub elapsed_ms: u64,
     /// Время от последнего прочитанного кадра до завершения наблюдения.
     pub close_ms: u64,
+    /// Длительность **закрытия транспорта** (освобождение дескриптора канала),
+    /// измеряется вызывающим после [`run_watch`]. Отдельно от `close_ms`, чтобы
+    /// не путать «молчание канала в конце окна» и «время собственно закрытия»
+    /// (шаг 7.3 плана 12). `None` — не измерялось (тесты ядра).
+    pub transport_close_ms: Option<u64>,
+    /// Фактическое время наблюдения по **внешним** монотонным часам вокруг
+    /// [`run_watch`], независимо от внутреннего `elapsed_ms`. Нужно, чтобы
+    /// заметить превышение контрольного окна даже при зависшем системном
+    /// завершении (шаг 7.4 плана 12). `None` — не измерялось (тесты ядра).
+    pub external_elapsed_ms: Option<u64>,
     /// Неустранимая ошибка прогона: сбой записи дампа или транспорта. Непустое
     /// значение означает `status="error"` и ненулевой код процесса.
     pub fatal_error: Option<String>,
+    /// Идентификатор прогона (`--run-id`); `None` — не передан.
+    pub run_id: Option<String>,
+    /// Сколько пакетных событий пришло **до** подтверждённого рукопожатия и было
+    /// отброшено, не попав в дамп текущей сессии (шаг 6.2 плана 12).
+    pub events_before_ack: u64,
 }
 
 impl WatchStats {
@@ -277,6 +318,11 @@ impl WatchStats {
                     session_id: *session_id,
                     hwnd: *hwnd,
                 });
+                // Сверяем версию протокола, ABI и PID владельца с ожидаемыми; при
+                // расхождении закрываем соединение явной ошибкой (шаг 6.1).
+                if let Err(reason) = Self::check_hello_ack(self.hello_ack.as_ref().unwrap(), opts) {
+                    self.fatal_error = Some(reason);
+                }
             }
             Message::Pong {
                 client_tick_ms,
@@ -304,9 +350,15 @@ impl WatchStats {
                 pkt_flags,
                 raw,
             } => {
-                self.packet_in += 1;
-                self.in_bytes += raw.len() as u64;
-                self.record_packet("IN", *tick_ms, *stream, *pkt_flags, raw, dump)?;
+                if self.hello_ack.is_none() {
+                    // До подтверждённого рукопожатия события нового поколения не
+                    // принимаются (шаг 6.2 плана 12).
+                    self.events_before_ack += 1;
+                } else {
+                    self.packet_in += 1;
+                    self.in_bytes += raw.len() as u64;
+                    self.record_packet("IN", *tick_ms, *stream, *pkt_flags, raw, dump, opts.raw)?;
+                }
             }
             Message::PacketOut {
                 tick_ms,
@@ -314,9 +366,13 @@ impl WatchStats {
                 pkt_flags,
                 raw,
             } => {
-                self.packet_out += 1;
-                self.out_bytes += raw.len() as u64;
-                self.record_packet("OUT", *tick_ms, *stream, *pkt_flags, raw, dump)?;
+                if self.hello_ack.is_none() {
+                    self.events_before_ack += 1;
+                } else {
+                    self.packet_out += 1;
+                    self.out_bytes += raw.len() as u64;
+                    self.record_packet("OUT", *tick_ms, *stream, *pkt_flags, raw, dump, opts.raw)?;
+                }
             }
             // Прочие сообщения в режиме наблюдения не важны.
             _ => {}
@@ -328,6 +384,36 @@ impl WatchStats {
         })
     }
 
+    /// Проверяет поля `HelloAck` на совместимость с ожиданиями probe.
+    ///
+    /// При расхождении возвращает текст причины: соединение должно быть закрыто
+    /// явной ошибкой до учёта событий (`INV-GL-28`, шаг 6.1 плана 12).
+    pub fn check_hello_ack(info: &HelloInfo, opts: &Options) -> Result<(), String> {
+        if info.protocol != PROTOCOL_VERSION {
+            return Err(format!(
+                "несовместимая версия протокола: ожидалась {PROTOCOL_VERSION}, получена {}",
+                info.protocol
+            ));
+        }
+        if info.abi != ABI_VERSION {
+            return Err(format!(
+                "несовместимый ABI: ожидался {ABI_VERSION}, получен {}",
+                info.abi
+            ));
+        }
+        // PID владельца пайпа. У адаптера это PID процесса l2 (совпадает с
+        // `opts.pid`); проверяем оба, чтобы поймать и чужой канал, и чужой ответ.
+        if info.host_pid != opts.pid && info.host_pid != std::process::id() {
+            return Err(format!(
+                "чужой host_pid в HelloAck: ожидался {} (или свой {}), получен {}",
+                opts.pid,
+                std::process::id(),
+                info.host_pid
+            ));
+        }
+        Ok(())
+    }
+
     fn record_packet(
         &mut self,
         direction: &'static str,
@@ -336,27 +422,45 @@ impl WatchStats {
         pkt_flags: u8,
         raw: &[u8],
         dump: Option<&mut dyn Write>,
+        include_raw: bool,
     ) -> io::Result<()> {
+        // Сырые байты — только по явному флагу (`REQUIREMENT-DIAG-02`, шаг 4.1).
+        // В стандартном режиме пишем лишь метаданные: время, направление, флаг,
+        // длину. Так полезная нагрузка не попадает ни в дамп, ни в сводку.
         if let Some(writer) = dump {
-            writeln!(
-                writer,
-                "t={tick_ms} {direction} stream={} flags=0x{pkt_flags:02x} len={} hex={}",
-                stream_name(stream),
-                raw.len(),
-                hex(raw)
-            )?;
+            if include_raw {
+                writeln!(
+                    writer,
+                    "t={tick_ms} {direction} stream={} flags=0x{pkt_flags:02x} len={} hex={}",
+                    stream_name(stream),
+                    raw.len(),
+                    hex(raw)
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "t={tick_ms} {direction} stream={} flags=0x{pkt_flags:02x} len={}",
+                    stream_name(stream),
+                    raw.len(),
+                )?;
+            }
         }
 
         if self.samples.len() >= SAMPLE_CAPACITY {
             self.samples.pop_front();
         }
+        let prefix = if include_raw {
+            raw[..raw.len().min(SUMMARY_PREFIX_BYTES)].to_vec()
+        } else {
+            Vec::new()
+        };
         self.samples.push_back(Sample {
             direction,
             tick_ms,
             stream,
             pkt_flags,
             len: raw.len(),
-            prefix: raw[..raw.len().min(SUMMARY_PREFIX_BYTES)].to_vec(),
+            prefix,
         });
         Ok(())
     }
@@ -384,6 +488,10 @@ impl WatchStats {
         out.push_str(&format!("probe: watch pid={}\n", opts.pid));
         out.push_str(&self.caps_line());
         out.push('\n');
+        out.push_str(&format!(
+            "run_id: {}\n",
+            self.run_id.as_deref().unwrap_or("(не задан)")
+        ));
         out.push_str(&format!(
             "traffic: packet_in={} ({} байт) packet_out={} ({} байт)\n",
             self.packet_in, self.in_bytes, self.packet_out, self.out_bytes
@@ -417,21 +525,46 @@ impl WatchStats {
             self.connect_ms,
             self.close_ms,
         ));
+        if let Some(ms) = self.transport_close_ms {
+            out.push_str(&format!(
+                "transport_close_ms: {ms} (от последнего кадра до освобождения канала)\n"
+            ));
+        }
+        if let Some(ms) = self.external_elapsed_ms {
+            let verdict = match self.requested_ms {
+                Some(requested) if ms > requested.saturating_add(1000) => {
+                    " (ПРЕВЫШЕНИЕ контрольного окна по внешним часам)"
+                }
+                _ => "",
+            };
+            out.push_str(&format!("external_elapsed_ms: {ms}{verdict}\n"));
+        }
         if let Some(err) = &self.fatal_error {
             out.push_str(&format!("fatal_error: {err}\n"));
+        }
+        if self.events_before_ack > 0 {
+            out.push_str(&format!(
+                "events_before_ack: {} (отброшены до рукопожатия)\n",
+                self.events_before_ack
+            ));
         }
 
         if !self.samples.is_empty() {
             out.push_str(&format!("last {} packets:\n", self.samples.len()));
             for sample in &self.samples {
+                let prefix = if sample.prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!(" prefix={}", hex(&sample.prefix))
+                };
                 out.push_str(&format!(
-                    "  {:>3} t={} stream={} flags=0x{:02x} len={} prefix={}\n",
+                    "  {:>3} t={} stream={} flags=0x{:02x} len={}{}\n",
                     sample.direction,
                     sample.tick_ms,
                     stream_name(sample.stream),
                     sample.pkt_flags,
                     sample.len,
-                    hex(&sample.prefix),
+                    prefix,
                 ));
             }
         }
@@ -480,13 +613,18 @@ impl WatchStats {
             Some(text) => format!(",\"message\":\"{}\"", escape_json(text)),
             None => String::new(),
         };
+        let run_id = match &self.run_id {
+            Some(id) => format!("\"{}\"", escape_json(id)),
+            None => "null".to_owned(),
+        };
         format!(
             "{{\"status\":\"{status}\",\"command\":\"watch\",\"pid\":{},\"hello_ack\":{},\
 \"protocol\":{protocol},\"abi\":{abi},\"capabilities\":{capabilities},\"host_pid\":{host_pid},\
 \"generation\":{generation},\"session_id\":{session_id},\"packet_in\":{},\"packet_out\":{},\
 \"in_bytes\":{},\"out_bytes\":{},\"window_events\":{},\"session_states\":{},\"pings\":{},\
 \"pongs\":{},\"rtt_ms\":{rtt},\"errors\":{},\"decode_errors\":{},\"requested_ms\":{requested},\
-\"elapsed_ms\":{},\"connect_ms\":{},\"close_ms\":{},\"stop_reason\":\"{}\"{message}}}",
+\"elapsed_ms\":{},\"connect_ms\":{},\"close_ms\":{},\"stop_reason\":\"{}\",\"run_id\":{run_id},\
+\"events_before_ack\":{},\"transport_close_ms\":{},\"external_elapsed_ms\":{}{message}}}",
             opts.pid,
             self.hello_ack.is_some(),
             self.packet_in,
@@ -503,6 +641,13 @@ impl WatchStats {
             self.connect_ms,
             self.close_ms,
             self.stop_reason.as_str(),
+            self.events_before_ack,
+            self.transport_close_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
+            self.external_elapsed_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "null".to_owned()),
         )
     }
 }
@@ -569,6 +714,7 @@ pub fn run_watch<T: Transport>(
 ) -> io::Result<WatchStats> {
     let mut stats = WatchStats {
         requested_ms: opts.duration_ms,
+        run_id: opts.run_id.clone(),
         ..WatchStats::default()
     };
     let start = Instant::now();
@@ -635,6 +781,11 @@ pub fn run_watch<T: Transport>(
                                 stats.fatal_error = Some(format!("запись дампа: {err}"));
                                 break;
                             }
+                        }
+                        // Несовместимый HelloAck (шаг 6.1): закрываем соединение
+                        // явной ошибкой, не принимая события.
+                        if stats.fatal_error.is_some() {
+                            break;
                         }
                     }
                     Err(err) => {
@@ -801,6 +952,46 @@ mod tests {
         }
     }
 
+    fn opts_example_owned() -> Vec<String> {
+        ["watch", "--pid", "4242"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// Транспорт, который запоминает переданные дедлайны и имитирует ожидание
+    /// с учётом остатка времени: «спит» не дольше дедлайна, затем отдаёт
+    /// [`ERROR_NO_DATA`] (шаг 7.2 плана 12).
+    ///
+    /// Так проверяется, что один медленный `recv` не «съедает» окно: заглушка,
+    /// игнорирующая дедлайн, раньше маскировала серьёзное превышение
+    /// (тест с окном 50 мс и пределом 400 мс).
+    #[derive(Default)]
+    struct DeadlineRecordingTransport {
+        recv_deadlines: Vec<Option<Instant>>,
+        send_deadlines: Vec<Option<Instant>>,
+    }
+
+    impl Transport for DeadlineRecordingTransport {
+        fn send(&mut self, _frame: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+            self.send_deadlines.push(deadline);
+            Ok(())
+        }
+
+        fn recv(&mut self, out: &mut Vec<u8>, deadline: Option<Instant>) -> io::Result<usize> {
+            self.recv_deadlines.push(deadline);
+            // Имитируем ожидание: спим до дедлайна (не дальше), потом «нет данных».
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if dl > now {
+                    std::thread::sleep(dl - now);
+                }
+            }
+            out.clear();
+            Err(io::Error::from_raw_os_error(ERROR_NO_DATA))
+        }
+    }
+
     /// `Write`, который успешно принимает записи, но падает на `flush()`.
     struct FailingFlushWriter;
 
@@ -815,12 +1006,21 @@ mod tests {
     }
 
     fn opts_example() -> Options {
-        parse_args(
-            &["watch", "--pid", "4242"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>(),
-        )
+        parse_args(&opts_example_owned()).unwrap()
+    }
+
+    /// Кадр `HelloAck` с совместимыми версиями и ожидаемым `host_pid` (`4242`).
+    fn valid_ack_frame() -> Vec<u8> {
+        Message::HelloAck {
+            protocol: PROTOCOL_VERSION,
+            abi: ABI_VERSION,
+            capabilities: 0x0f,
+            host_pid: 4242,
+            generation: 1,
+            session_id: 0xABCD,
+            hwnd: 1,
+        }
+        .encode_frame(0, 0)
         .unwrap()
     }
 
@@ -874,18 +1074,7 @@ mod tests {
     #[test]
     fn watch_sends_hello_then_collects_packets_until_limit() {
         let mut transport = MockTransport::default();
-        let hello_ack = Message::HelloAck {
-            protocol: PROTOCOL_VERSION,
-            abi: ABI_VERSION,
-            capabilities: ghostline_proto::CAP_PACKET_IN | ghostline_proto::CAP_WINDOW_EVENTS,
-            host_pid: 99,
-            generation: 1,
-            session_id: 0xABCD,
-            hwnd: 0x100,
-        };
-        transport
-            .incoming
-            .push_back(hello_ack.encode_frame(0, 0).unwrap());
+        transport.incoming.push_back(valid_ack_frame());
         transport.incoming.push_back(
             Message::PacketIn {
                 tick_ms: 5,
@@ -910,13 +1099,14 @@ mod tests {
         let mut opts = opts_example();
         opts.max_packets = Some(2);
         opts.ping_ms = 0;
+        opts.raw = true;
 
         let mut dump = Vec::new();
         let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
 
         assert_eq!(stats.packet_in, 2);
         assert!(stats.hello_ack.is_some());
-        assert_eq!(stats.hello_ack.as_ref().unwrap().capabilities, 5);
+        assert_eq!(stats.hello_ack.as_ref().unwrap().capabilities, 0x0f);
         // Первый кадр — Hello с корректным magic.
         assert_eq!(&transport.sent[0][0..2], &[0x01, 0x25]);
         let dump_text = String::from_utf8(dump).unwrap();
@@ -982,6 +1172,7 @@ mod tests {
     #[test]
     fn watch_reports_dump_flush_error_as_fatal() {
         let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
         transport.incoming.push_back(
             Message::PacketIn {
                 tick_ms: 5,
@@ -1024,6 +1215,44 @@ mod tests {
     }
 
     #[test]
+    fn watch_passes_absolute_deadline_to_send_and_recv() {
+        // Транспорт запоминает дедлайны; проверяем, что общий абсолютный предел
+        // доходит и до отправки, и до чтения, и что фактическое время уложилось
+        // в запрошенное окно с малым допуском планировщика (шаг 7.2 плана 12).
+        let mut transport = DeadlineRecordingTransport::default();
+        let mut opts = opts_example();
+        opts.duration_ms = Some(60);
+        opts.ping_ms = 20;
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+
+        assert!(
+            !transport.recv_deadlines.is_empty(),
+            "recv не получил ни одного дедлайна"
+        );
+        assert!(
+            !transport.send_deadlines.is_empty(),
+            "send не получил ни одного дедлайна"
+        );
+        assert!(
+            transport.recv_deadlines.iter().all(|d| d.is_some()),
+            "recv вызван без дедлайна"
+        );
+        assert!(
+            transport.send_deadlines.iter().all(|d| d.is_some()),
+            "send вызван без дедлайна"
+        );
+        // Серьёзное превышение (как прежние 50/400) должно ловиться тестом.
+        assert!(
+            stats.elapsed_ms < 250,
+            "окно нарушено: elapsed_ms={} при запросе {:?}",
+            stats.elapsed_ms,
+            opts.duration_ms
+        );
+        assert_eq!(stats.stop_reason, StopReason::DurationElapsed);
+    }
+
+    #[test]
     fn json_null_fields_when_no_hello_ack() {
         let opts = opts_example();
         let stats = WatchStats::default();
@@ -1041,5 +1270,246 @@ mod tests {
         assert!(s.contains("packet_in"));
         assert!(s.contains("send_packet"));
         assert_eq!(caps_to_string(0), "0x00000000(none)");
+    }
+
+    #[test]
+    fn default_watch_masks_payload_marker_in_all_outputs() {
+        // Секрет-маркер: при стандартном режиме он не должен попасть ни в дамп,
+        // ни в сводку, ни в JSON — ни как строка, ни как байты, ни в hex
+        // (`REQUIREMENT-DIAG-02`, шаг 4.2). Сохраняются направление, длина и
+        // количество событий.
+        let marker = b"GHOSTLINE-SECRET-MARKER";
+        let mut packet = vec![0x14, 0x00];
+        packet.extend_from_slice(marker);
+
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 5,
+                stream: StreamKind::Game,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED,
+                raw: packet.clone(),
+            }
+            .encode_frame(0, 1)
+            .unwrap(),
+        );
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+        opts.raw = false;
+
+        let mut dump = Vec::new();
+        let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
+
+        let dump_text = String::from_utf8(dump).unwrap();
+        let summary = stats.format_summary(&opts);
+        let json = stats.to_json(&opts);
+
+        for output in [&dump_text, &summary, &json] {
+            assert!(
+                !output.contains("GHOSTLINE-SECRET-MARKER"),
+                "маркер найден как строка: {output}"
+            );
+            assert!(
+                !output.contains("hex="),
+                "сырые байты попали в вывод: {output}"
+            );
+            assert!(
+                !output.contains("47534f53544c494e45"),
+                "маркер найден как hex: {output}"
+            );
+        }
+
+        // Метаданные сохранены: направление, длина пакета (2 + marker.len()).
+        assert!(dump_text.contains("IN stream=game"));
+        assert!(dump_text.contains(&format!("len={}", packet.len())));
+        assert_eq!(stats.packet_in, 1);
+        assert_eq!(stats.in_bytes, packet.len() as u64);
+    }
+
+    #[test]
+    fn raw_flag_restores_full_bytes_in_dump_and_summary() {
+        // Явный флаг `--raw` возвращает hex-байты — цель проверки plaintext-приёма.
+        let packet = vec![0x03, 0x00, 0x38];
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 7,
+                stream: StreamKind::Game,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED,
+                raw: packet.clone(),
+            }
+            .encode_frame(0, 1)
+            .unwrap(),
+        );
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+        opts.raw = true;
+
+        let mut dump = Vec::new();
+        let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
+        let dump_text = String::from_utf8(dump).unwrap();
+        assert!(dump_text.contains("len=3 hex=030038"));
+        assert!(stats.format_summary(&opts).contains("prefix=030038"));
+    }
+
+    #[test]
+    fn run_id_reaches_dump_summary_and_json() {
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        // Без дедлайна и без предела пустой транспорт крутится вечно — задаём
+        // короткий предел пакетов, чтобы наблюдение завершилось.
+        opts.max_packets = Some(1);
+        opts.run_id = Some("20261203-034844-abcdef01".to_owned());
+
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 1,
+                stream: StreamKind::Game,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED,
+                raw: vec![0x03, 0x00, 0x38],
+            }
+            .encode_frame(0, 1)
+            .unwrap(),
+        );
+        let mut dump = Vec::new();
+        let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
+
+        assert!(stats.format_summary(&opts).contains("run_id: 20261203-034844-abcdef01"));
+        assert!(stats.to_json(&opts).contains("\"run_id\":\"20261203-034844-abcdef01\""));
+        assert_eq!(stats.run_id.as_deref(), Some("20261203-034844-abcdef01"));
+    }
+
+    #[test]
+    fn run_id_is_null_when_not_provided() {
+        let opts = opts_example();
+        let stats = WatchStats::default();
+        assert!(stats.to_json(&opts).contains("\"run_id\":null"));
+    }
+
+    #[test]
+    fn incompatible_hello_ack_is_fatal() {
+        // Чужой host_pid: соединение закрывается явной ошибкой (шаг 6.1).
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(
+            Message::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                abi: ABI_VERSION,
+                capabilities: 0x0f,
+                host_pid: 424242,
+                generation: 1,
+                session_id: 0xABCD,
+                hwnd: 1,
+            }
+            .encode_frame(0, 0)
+            .unwrap(),
+        );
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert!(stats.fatal_error.is_some(), "чужой host_pid должен быть фатальным");
+        assert!(stats.to_json(&opts).contains("\"status\":\"error\""));
+
+        // Несовместимый ABI — тоже отказ.
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(
+            Message::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                abi: ABI_VERSION + 1,
+                capabilities: 0x0f,
+                host_pid: 4242,
+                generation: 1,
+                session_id: 0xABCD,
+                hwnd: 1,
+            }
+            .encode_frame(0, 0)
+            .unwrap(),
+        );
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert!(stats.fatal_error.is_some());
+    }
+
+    #[test]
+    fn events_before_ack_are_dropped_not_counted() {
+        // Пакет приходит до HelloAck: он не должен пополнить дамп сессии
+        // (шаг 6.2), но и не исчезает молча — учитывается отдельно.
+        let mut transport = MockTransport::default();
+        let early = Message::PacketIn {
+            tick_ms: 1,
+            stream: StreamKind::Game,
+            pkt_flags: ghostline_proto::PKT_DECRYPTED,
+            raw: vec![0x03, 0x00, 0x38],
+        };
+        transport.incoming.push_back(early.encode_frame(0, 1).unwrap());
+        transport.incoming.push_back(
+            Message::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                abi: ABI_VERSION,
+                capabilities: 0x0f,
+                host_pid: 4242,
+                generation: 1,
+                session_id: 0xABCD,
+                hwnd: 1,
+            }
+            .encode_frame(0, 2)
+            .unwrap(),
+        );
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+        opts.duration_ms = Some(30);
+
+        let mut dump = Vec::new();
+        let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
+        assert_eq!(stats.events_before_ack, 1);
+        assert_eq!(stats.packet_in, 0);
+        let dump_text = String::from_utf8(dump).unwrap();
+        assert!(!dump_text.contains("IN stream"));
+        assert!(stats.format_summary(&opts).contains("events_before_ack: 1"));
+        assert!(stats.to_json(&opts).contains("\"events_before_ack\":1"));
+    }
+
+    #[test]
+    fn close_ms_measures_channel_silence_not_transport_close() {
+        // `close_ms` — это время от последнего кадра до конца наблюдения, а не
+        // время закрытия дескриптора. Последнее живёт в отдельном
+        // `transport_close_ms`, который заполняет вызывающий (шаг 7.3).
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        transport.peer_closed = true;
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert_eq!(stats.stop_reason, StopReason::PeerClosed);
+        // Покадровое закрытие: молчание измеряется, отдельное поле не задано
+        // (его ставит точка входа probe).
+        assert!(stats.close_ms <= stats.elapsed_ms);
+        assert_eq!(stats.transport_close_ms, None);
+    }
+
+    #[test]
+    fn full_flags_include_raw_and_run_id() {
+        let args = [
+            "watch",
+            "--pid",
+            "77",
+            "--raw",
+            "--run-id",
+            "abc-123",
+            "--json",
+        ]
+        .map(String::from)
+        .to_vec();
+        let opts = parse_args(&args).unwrap();
+        assert!(opts.raw);
+        assert_eq!(opts.run_id.as_deref(), Some("abc-123"));
     }
 }

@@ -29,12 +29,20 @@ $ErrorActionPreference = 'Continue'
 # Итог пакетной приёмки (чистая функция).
 # ===========================================================================
 
-function Test-NumericField {
+# Проверяет, что поле присутствует и содержит целое число (не bool, не строку,
+# не дробь, не null). Различает отсутствие, null, строку и дробь: в Windows
+# PowerShell 5.1 приведение типов иначе незаметно превращает их в 0.
+function Test-IntegerField {
     param($Object, [string]$Name)
     $prop = $Object.PSObject.Properties[$Name]
     if (-not $prop -or $null -eq $prop.Value) { return $false }
     $value = $prop.Value
-    return ($value -is [int] -or $value -is [long] -or $value -is [int64] -or $value -is [double])
+    if ($value -is [bool]) { return $false }
+    return (
+        $value -is [int] -or $value -is [long] -or $value -is [int64] -or
+        $value -is [int16] -or $value -is [uint16] -or $value -is [uint32] -or
+        $value -is [uint64] -or $value -is [byte] -or $value -is [sbyte]
+    )
 }
 
 function Test-FieldPresent {
@@ -45,17 +53,55 @@ function Test-FieldPresent {
     return $true
 }
 
-# Переводит результат probe, запрошенный PID, ожидаемые версии и режим в решение
-# приёмки. Возвращает объект: Ok (bool), ExitCode (int), Lines (список строк).
+# Поле присутствует, содержит целое число и не отрицательно.
+function Test-NonNegativeIntegerField {
+    param($Object, [string]$Name)
+    if (-not (Test-IntegerField -Object $Object -Name $Name)) { return $false }
+    return ([int64]$Object.PSObject.Properties[$Name].Value -ge 0)
+}
+
+# Поле присутствует и содержит настоящее JSON-булево, а не строку "true"/"false".
+function Test-BooleanField {
+    param($Object, [string]$Name)
+    $prop = $Object.PSObject.Properties[$Name]
+    if (-not $prop -or $null -eq $prop.Value) { return $false }
+    return ($prop.Value -is [bool])
+}
+
+# Состояние дампа probe для приёмки: файл отсутствует, есть только заголовок или
+# есть строки данных. Число строк различается по направлениям, чтобы сверить его
+# с отчётом probe. Функция только читает файл — процессы не запускаются.
+function Get-DumpState {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ State = 'absent'; RowsIn = 0; RowsOut = 0 }
+    }
+    if ((Get-Item -LiteralPath $Path).Length -eq 0) {
+        return [pscustomobject]@{ State = 'absent'; RowsIn = 0; RowsOut = 0 }
+    }
+    $rowsIn = 0
+    $rowsOut = 0
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        if ($line -match '\bIN\b') { $rowsIn++ }
+        elseif ($line -match '\bOUT\b') { $rowsOut++ }
+    }
+    $state = if (($rowsIn + $rowsOut) -gt 0) { 'data' } else { 'header_only' }
+    [pscustomobject]@{ State = $state; RowsIn = $rowsIn; RowsOut = $rowsOut }
+}
+
+# Переводит результат probe, запрошенный PID, ожидаемые версии, режим, состояние
+# дампа, запрошенную длительность и код дочернего процесса в решение приёмки.
+# Возвращает объект: Ok (bool), ExitCode (int), Lines (список строк).
 #
-# Таблица решений (сверху вниз, docs/stage1/11-watch-acceptance-fix-plan.md):
-#   1. ошибка процесса/формата/дампа/несовместимый HelloAck  -> ошибка;
-#   2. канал закрылся раньше окна или ошибки протокола        -> прогон неполный;
-#   3. требуемый бит IN/OUT снят                              -> направление не поддержано;
-#   4. возможность объявлена, но за окно 0 пакетов            -> «получено 0»;
-#   5. окно по времени, PID и версии подтверждены, оба
-#      направления поддержаны и дали пакеты с байтами, дамп
-#      записан, ошибок нет                                   -> приёмка пройдена.
+# Таблица решений (сверху вниз, docs/stage1/12-review-and-run-7136-fix-plan.md):
+#   1. ненулевой код probe, ошибка формата, status=error или несовместимый
+#      HelloAck                                            -> ошибка, 5;
+#   2. канал закрылся раньше окна, ошибки протокола/декода  -> прогон неполный, 5;
+#   3. требуемый бит IN/OUT снят                            -> направление не поддержано, 5;
+#   4. возможность объявлена, но за окно 0 пакетов/байт     -> «получено 0», 5;
+#   5. окно по времени, PID/версии подтверждены, оба
+#      направления объявлены и дали пакеты с байтами, дамп
+#      записан, ошибок нет                                 -> приёмка пройдена, 0.
 function Get-AcceptanceVerdict {
     param(
         [Parameter(Mandatory)] $Probe,
@@ -63,7 +109,9 @@ function Get-AcceptanceVerdict {
         [Parameter(Mandatory)] [int] $ExpectedProtocol,
         [Parameter(Mandatory)] [int] $ExpectedAbi,
         [Parameter(Mandatory)] [string] $Mode,
-        [Parameter(Mandatory)] [bool] $DumpWritten
+        [Parameter(Mandatory)] $DumpState,
+        [Parameter(Mandatory)] [int] $RequestedMs,
+        [int] $ChildExitCode = 0
     )
 
     $lines = New-Object System.Collections.Generic.List[string]
@@ -75,26 +123,33 @@ function Get-AcceptanceVerdict {
         $lines.Add(('{0}: {1}' -f $label, $text))
     }
 
+    # --- Код дочернего процесса -------------------------------------------
+    # Любой ненулевой код probe означает ошибку прогона, даже если отчёт
+    # выглядит успешным (docs/stage1/12-review-and-run-7136-fix-plan.md, шаг 3.1).
+    if ($ChildExitCode -ne 0) {
+        $add.Invoke('Процесс', ('probe завершился с кодом {0}' -f $ChildExitCode))
+        $add.Invoke('Итог', 'ошибка прогона; приёмка не выполнена')
+        return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
+    }
+
     # --- Разбор отчёта: обязательные поля и их типы -----------------------
+    # Числовые поля, которые должны быть целыми и неотрицательными.
     $numericRequired = @(
         'pid', 'packet_in', 'packet_out', 'in_bytes', 'out_bytes', 'window_events',
         'session_states', 'pings', 'pongs', 'errors', 'decode_errors', 'capabilities',
-        'elapsed_ms', 'connect_ms', 'close_ms'
+        'requested_ms', 'elapsed_ms', 'connect_ms', 'close_ms'
     )
     $missing = @()
     foreach ($name in $numericRequired) {
-        if (-not (Test-NumericField -Object $Probe -Name $name)) { $missing += $name }
+        if (-not (Test-NonNegativeIntegerField -Object $Probe -Name $name)) { $missing += $name }
     }
     if (-not (Test-FieldPresent -Object $Probe -Name 'status')) { $missing += 'status' }
     if (-not (Test-FieldPresent -Object $Probe -Name 'stop_reason')) { $missing += 'stop_reason' }
-    $helloProp = $Probe.PSObject.Properties['hello_ack']
-    if (-not $helloProp -or $null -eq $helloProp.Value) { $missing += 'hello_ack' }
-    # requested_ms допустимо null только без ограничения времени; в пакетном
-    # прогоне длительность всегда задана.
-    if (-not (Test-NumericField -Object $Probe -Name 'requested_ms')) { $missing += 'requested_ms' }
+    if (-not (Test-FieldPresent -Object $Probe -Name 'command')) { $missing += 'command' }
+    if (-not (Test-BooleanField -Object $Probe -Name 'hello_ack')) { $missing += 'hello_ack' }
 
     if ($missing.Count -gt 0) {
-        $add.Invoke('Формат', ('в отчёте нет обязательных полей: ' + ($missing -join ', ')))
+        $add.Invoke('Формат', ('в отчёте нет обязательных полей или типы неверны: ' + ($missing -join ', ')))
         $add.Invoke('Итог', 'ошибка формата отчёта; приёмка не выполнена')
         return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
     }
@@ -106,23 +161,42 @@ function Get-AcceptanceVerdict {
         return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
     }
 
-    # --- Соединение: HelloAck, PID и версии -------------------------------
+    if ($Probe.command -ne 'watch') {
+        $add.Invoke('Формат', ('command={0}, ожидалось watch' -f $Probe.command))
+        $add.Invoke('Итог', 'ошибка формата отчёта; приёмка не выполнена')
+        return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
+    }
+
+    # --- Соединение: HelloAck, PID, версии, поколение и сеанс -------------
     $connectionOk = $true
     if (-not $Probe.hello_ack) {
         $add.Invoke('Соединение', 'HelloAck не получен (адаптер не ответил)')
         $connectionOk = $false
     }
-    elseif (-not (Test-NumericField -Object $Probe -Name 'host_pid')) {
-        $add.Invoke('Соединение', 'в HelloAck нет host_pid')
+    elseif (-not (Test-IntegerField -Object $Probe -Name 'host_pid')) {
+        $add.Invoke('Соединение', 'в HelloAck нет целого host_pid')
         $connectionOk = $false
     }
     elseif ([int64]$Probe.host_pid -ne $RequestedPid) {
         $add.Invoke('Соединение', ('чужой PID: ожидался {0}, получен {1}' -f $RequestedPid, $Probe.host_pid))
         $connectionOk = $false
     }
+    elseif (-not (Test-IntegerField -Object $Probe -Name 'protocol') -or
+            -not (Test-IntegerField -Object $Probe -Name 'abi')) {
+        $add.Invoke('Соединение', 'в HelloAck нет целых protocol/abi')
+        $connectionOk = $false
+    }
     elseif ([int64]$Probe.protocol -ne $ExpectedProtocol -or [int64]$Probe.abi -ne $ExpectedAbi) {
         $add.Invoke('Соединение', ('несовместимые версии: protocol={0}/abi={1}, ожидалось {2}/{3}' -f `
             $Probe.protocol, $Probe.abi, $ExpectedProtocol, $ExpectedAbi))
+        $connectionOk = $false
+    }
+    elseif (-not (Test-NonNegativeIntegerField -Object $Probe -Name 'generation')) {
+        $add.Invoke('Соединение', 'в HelloAck нет целого generation')
+        $connectionOk = $false
+    }
+    elseif (-not (Test-IntegerField -Object $Probe -Name 'session_id') -or [int64]$Probe.session_id -le 0) {
+        $add.Invoke('Соединение', 'session_id отсутствует или нулевой')
         $connectionOk = $false
     }
     else {
@@ -135,26 +209,67 @@ function Get-AcceptanceVerdict {
         return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
     }
 
-    # --- Диагностический режим: пакетная проверка не выполняется -----------
-    if ($Mode -ne 'engine_packet') {
-        $add.Invoke('Входящие', 'пакетная проверка не выполнялась (backend=' + $Mode + ')')
-        $add.Invoke('Исходящие', 'пакетная проверка не выполнялась (backend=' + $Mode + ')')
-        $add.Invoke('Дамп', $(if ($DumpWritten) { 'записан' } else { 'не записан' }))
-        $add.Invoke('Итог', 'диагностический режим: соединение подтверждено, пакеты не проверялись')
-        return [pscustomobject]@{ Ok = $true; ExitCode = 0; Lines = $lines }
+    # --- Длительность окна -------------------------------------------------
+    # Запрошенное время должно совпасть с отчётом, а фактическое — уложиться в
+    # допуск стенда [requested; requested + 1000] мс. stop_reason сам по себе
+    # длительность не подтверждает (план 12, шаг 3.3).
+    if ([int64]$Probe.requested_ms -ne $RequestedMs) {
+        $add.Invoke('Окно', ('requested_ms={0}, ожидалось {1}' -f $Probe.requested_ms, $RequestedMs))
+        $fail = $true
+        $failReason = 'расхождение запрошенной длительности'
+    }
+    elseif ([int64]$Probe.elapsed_ms -lt $RequestedMs -or [int64]$Probe.elapsed_ms -gt ($RequestedMs + 1000)) {
+        $add.Invoke('Окно', ('elapsed_ms={0} вне допуска [{1}; {2}]' -f `
+            $Probe.elapsed_ms, $RequestedMs, ($RequestedMs + 1000)))
+        $fail = $true
+        $failReason = 'фактическая длительность вышла за допуск'
+    }
+    # Внешние монотонные часы (шаг 7.4 плана 12): если поле присутствует —
+    # целое и неотрицательное, оно тоже должно уложиться в допуск. Зависшее
+    # системное завершение покажет превышение здесь, даже если внутренний
+    # `elapsed_ms` соврал. Отсутствие поля (старый отчёт) не штрафуется.
+    elseif (Test-NonNegativeIntegerField -Object $Probe -Name 'external_elapsed_ms') {
+        $external = [int64]$Probe.external_elapsed_ms
+        if ($external -lt $RequestedMs -or $external -gt ($RequestedMs + 1000)) {
+            $add.Invoke('Окно', ('external_elapsed_ms={0} вне допуска [{1}; {2}]' -f `
+                $external, $RequestedMs, ($RequestedMs + 1000)))
+            $fail = $true
+            $failReason = 'внешние часы показали выход за допуск'
+        }
     }
 
     # --- Полнота прогона ---------------------------------------------------
     if ($Probe.errors -gt 0 -or $Probe.decode_errors -gt 0) {
         $add.Invoke('Протокол', ('ошибки: errors={0} decode_errors={1}' -f $Probe.errors, $Probe.decode_errors))
         $fail = $true
-        $failReason = 'канал неполный: ошибки протокола или декодирования'
+        if (-not $failReason) { $failReason = 'канал неполный: ошибки протокола или декодирования' }
     }
     elseif ($Probe.stop_reason -ne 'duration_elapsed') {
         $add.Invoke('Окно', ('наблюдение завершилось не по времени: stop_reason={0}' -f $Probe.stop_reason))
         $fail = $true
-        $failReason = 'канал закрылся раньше конца окна'
+        if (-not $failReason) { $failReason = 'канал закрылся раньше конца окна' }
     }
+
+    # --- Диагностический режим: пакетная проверка не выполняется -----------
+    if ($Mode -ne 'engine_packet') {
+        $dumpOk = ($DumpState.State -ne 'absent')
+        $add.Invoke('Входящие', 'пакетная проверка не выполнялась (backend=' + $Mode + ')')
+        $add.Invoke('Исходящие', 'пакетная проверка не выполнялась (backend=' + $Mode + ')')
+        $add.Invoke('Дамп', $(if ($dumpOk) { 'записан' } else { 'не записан' }))
+        if (-not $dumpOk) {
+            $fail = $true
+            if (-not $failReason) { $failReason = 'дамп не записан' }
+        }
+        if ($fail) {
+            $add.Invoke('Итог', ('диагностический режим неполон: ' + $failReason))
+            return [pscustomobject]@{ Ok = $false; ExitCode = 5; Lines = $lines }
+        }
+        $add.Invoke('Итог', 'диагностический режим: соединение подтверждено, пакеты не проверялись')
+        return [pscustomobject]@{ Ok = $true; ExitCode = 0; Lines = $lines }
+    }
+
+    # --- Дамп: только заголовок недостаточен при объявленных направлениях --
+    $dumpHasData = ($DumpState.State -eq 'data')
 
     # --- Направления -------------------------------------------------------
     $inBit = ([int64]$Probe.capabilities -band 0x04) -ne 0
@@ -188,10 +303,18 @@ function Get-AcceptanceVerdict {
         if (-not $failReason) { $failReason = 'по исходящему направлению получено 0 пакетов' }
     }
 
-    $add.Invoke('Дамп', $(if ($DumpWritten) { 'записан' } else { 'не записан' }))
-    if (-not $DumpWritten) {
+    $add.Invoke('Дамп', $(if ($dumpHasData) { 'записан' } else { 'не записан' }))
+    if (-not $dumpHasData) {
         $fail = $true
         if (-not $failReason) { $failReason = 'дамп не записан' }
+    }
+    elseif ($DumpState.RowsIn -ne [int64]$Probe.packet_in -or $DumpState.RowsOut -ne [int64]$Probe.packet_out) {
+        # Сверка числа строк данных по направлениям с отчётом probe
+        # (план 12, шаг 3.4).
+        $add.Invoke('Дамп', ('число строк не совпало: файл IN/OUT={0}/{1}, отчёт={2}/{3}' -f `
+            $DumpState.RowsIn, $DumpState.RowsOut, $Probe.packet_in, $Probe.packet_out))
+        $fail = $true
+        if (-not $failReason) { $failReason = 'число строк дампа не совпало с отчётом' }
     }
 
     if ($fail) {
@@ -206,72 +329,138 @@ function Get-AcceptanceVerdict {
 # Самопроверка чистой функции на фиксированных данных (без клиента и Windows).
 # Запуск: .\run-stage1.ps1 -SelfTest
 function Invoke-SelfTest {
-    $model = @'
+    # Фикстура прогона 20261203-034844 (PID 7136) из
+    # docs/stage1/12-review-and-run-7136-fix-plan.md, раздел 1.
+    $fixture7136 = @'
 {
-  "status": "ok", "command": "watch", "pid": 16576,
-  "hello_ack": true, "host_pid": 16576, "protocol": 1, "abi": 1,
-  "generation": 1, "session_id": 88307766, "capabilities": 15,
+  "status": "ok", "command": "watch", "pid": 7136,
+  "hello_ack": true, "protocol": 1, "abi": 1, "capabilities": 7,
+  "host_pid": 7136, "generation": 1, "session_id": 121292830,
   "packet_in": 0, "packet_out": 0, "in_bytes": 0, "out_bytes": 0,
-  "window_events": 3, "session_states": 0, "pings": 2, "pongs": 1,
-  "rtt_ms": 13200, "errors": 0, "decode_errors": 0,
-  "requested_ms": 60000, "elapsed_ms": 128000, "connect_ms": 0, "close_ms": 0,
+  "window_events": 1, "session_states": 0, "pings": 59, "pongs": 59,
+  "rtt_ms": 1, "errors": 0, "decode_errors": 0,
+  "requested_ms": 60000, "elapsed_ms": 60007, "connect_ms": 0, "close_ms": 497,
   "stop_reason": "duration_elapsed"
 }
 '@
 
+    # База положительного контроля — копия фикстуры 7136, в которой заданы
+    # capability=15, по одному событию в каждую сторону и файл с данными.
+    $positive = $fixture7136 `
+        -replace '"capabilities": 7', '"capabilities": 15' `
+        -replace '"packet_in": 0, "packet_out": 0, "in_bytes": 0, "out_bytes": 0', `
+                 '"packet_in": 1, "packet_out": 1, "in_bytes": 3, "out_bytes": 4'
+
+    # Состояния дампа для проверок: только заголовок и две строки данных.
+    $dumpHeader = [pscustomobject]@{ State = 'header_only'; RowsIn = 0; RowsOut = 0 }
+    $dumpData = [pscustomobject]@{ State = 'data'; RowsIn = 1; RowsOut = 1 }
+    $dumpAbsent = [pscustomobject]@{ State = 'absent'; RowsIn = 0; RowsOut = 0 }
+
     $cases = @()
 
-    # 1. Известный прогон 16576: пустая выборка -> приёмка не пройдена.
-    $cases += [pscustomobject]@{ Name = '16576 пустой прогон'; Expect = $false; Probe = $model; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    # --- Фикстура 7136: IN пуст, OUT не поддержан, только заголовок -------
+    $cases += [pscustomobject]@{ Name = '7136 пустой прогон, только заголовок';
+        Expect = $false; Probe = $fixture7136; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
-    # 2. Положительный контроль: оба направления, пакеты с байтами -> пройдено.
-    $positive = @'
-{
-  "status": "ok", "pid": 16576, "hello_ack": true, "host_pid": 16576,
-  "protocol": 1, "abi": 1, "generation": 1, "session_id": 88307766, "capabilities": 15,
-  "packet_in": 1, "packet_out": 1, "in_bytes": 3, "out_bytes": 4,
-  "window_events": 0, "session_states": 0, "pings": 57, "pongs": 57, "rtt_ms": 3,
-  "errors": 0, "decode_errors": 0, "requested_ms": 60000, "elapsed_ms": 60000,
-  "connect_ms": 0, "close_ms": 60000, "stop_reason": "duration_elapsed"
-}
-'@
-    $cases += [pscustomobject]@{ Name = 'положительный контроль'; Expect = $true; Probe = $positive; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    # --- Положительный контроль: оба направления, данные в дампе ----------
+    $cases += [pscustomobject]@{ Name = 'положительный контроль';
+        Expect = $true; Probe = $positive; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpData; RequestedMs = 60000; Child = 0 }
 
-    # 3. Маска 0x07 (OUT снят), но входящий кадр есть -> общий провал.
-    $mask07 = @'
-{
-  "status": "ok", "pid": 16576, "hello_ack": true, "host_pid": 16576,
-  "protocol": 1, "abi": 1, "generation": 1, "session_id": 1, "capabilities": 7,
-  "packet_in": 1, "packet_out": 0, "in_bytes": 3, "out_bytes": 0,
-  "window_events": 0, "session_states": 0, "pings": 5, "pongs": 5, "rtt_ms": 3,
-  "errors": 0, "decode_errors": 0, "requested_ms": 60000, "elapsed_ms": 60000,
-  "connect_ms": 0, "close_ms": 60000, "stop_reason": "duration_elapsed"
-}
-'@
-    $cases += [pscustomobject]@{ Name = 'OUT снят'; Expect = $false; Probe = $mask07; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    # --- Ненулевой код дочернего процесса при успешном stdout -------------
+    $cases += [pscustomobject]@{ Name = 'код дочернего процесса 9';
+        Expect = $false; Probe = $positive; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpData; RequestedMs = 60000; Child = 9 }
 
-    # 4. Нет HelloAck.
-    $noAck = $model -replace '"hello_ack": true', '"hello_ack": false' -replace '"host_pid": 16576', '"host_pid": null'
-    $cases += [pscustomobject]@{ Name = 'нет HelloAck'; Expect = $false; Probe = $noAck; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    # --- Расхождение фактической длительности -----------------------------
+    $short = $fixture7136 -replace '"elapsed_ms": 60007', '"elapsed_ms": 1'
+    $cases += [pscustomobject]@{ Name = 'elapsed_ms=1';
+        Expect = $false; Probe = $short; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+    $long = $fixture7136 -replace '"elapsed_ms": 60007', '"elapsed_ms": 128000'
+    $cases += [pscustomobject]@{ Name = 'elapsed_ms=128000';
+        Expect = $false; Probe = $long; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
-    # 5. Чужой PID.
-    $cases += [pscustomobject]@{ Name = 'чужой PID'; Expect = $false; Probe = $positive; Pid = 1111; Mode = 'engine_packet'; Dump = $true }
+    # --- Расхождение запрошенной длительности -----------------------------
+    $reqMismatch = $fixture7136 -replace '"requested_ms": 60000', '"requested_ms": 1'
+    $cases += [pscustomobject]@{ Name = 'requested_ms=1 при фактических 60007';
+        Expect = $false; Probe = $reqMismatch; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
-    # 6. Обрыв после первого пакета.
-    $broken = $model -replace '"stop_reason": "duration_elapsed"', '"stop_reason": "peer_closed"'
-    $cases += [pscustomobject]@{ Name = 'обрыв канала'; Expect = $false; Probe = $broken; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    # --- Отдельные обязательные поля соединения ---------------------------
+    $noGen = [ordered]@{}
+    ($fixture7136 | ConvertFrom-Json).PSObject.Properties |
+        Where-Object { $_.Name -ne 'generation' } |
+        ForEach-Object { $noGen[$_.Name] = $_.Value }
+    $cases += [pscustomobject]@{ Name = 'нет generation';
+        Expect = $false; Probe = ($noGen | ConvertTo-Json -Compress); Pid = 7136;
+        Mode = 'engine_packet'; Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
-    # 7. Старый отчёт без новых полей.
-    $old = '{"status":"ok","command":"watch","pid":16576,"hello_ack":true,"capabilities":15,"packet_in":0,"packet_out":0,"window_events":0,"session_states":0,"pings":1,"pongs":1,"errors":0,"decode_errors":0}'
-    $cases += [pscustomobject]@{ Name = 'старый JSON'; Expect = $false; Probe = $old; Pid = 16576; Mode = 'engine_packet'; Dump = $true }
+    $zeroSession = $fixture7136 -replace '"session_id": 121292830', '"session_id": 0'
+    $cases += [pscustomobject]@{ Name = 'нулевой session_id';
+        Expect = $false; Probe = $zeroSession; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
-    # 8. Диагностический режим: пакеты не проверяются.
-    $cases += [pscustomobject]@{ Name = 'режим none'; Expect = $true; Probe = $model; Pid = 16576; Mode = 'none'; Dump = $true }
+    $cases += [pscustomobject]@{ Name = 'чужой host_pid';
+        Expect = $false; Probe = $fixture7136; Pid = 1111; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+
+    $stringBool = $fixture7136 -replace '"hello_ack": true', '"hello_ack": "false"'
+    $cases += [pscustomobject]@{ Name = 'hello_ack как строка';
+        Expect = $false; Probe = $stringBool; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+
+    $missingPid = [ordered]@{}
+    ($fixture7136 | ConvertFrom-Json).PSObject.Properties |
+        Where-Object { $_.Name -ne 'host_pid' } |
+        ForEach-Object { $missingPid[$_.Name] = $_.Value }
+    $cases += [pscustomobject]@{ Name = 'нет host_pid';
+        Expect = $false; Probe = ($missingPid | ConvertTo-Json -Compress); Pid = 7136;
+        Mode = 'engine_packet'; Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+
+    # --- Дамп: успешные счётчики, но только заголовок ---------------------
+    $cases += [pscustomobject]@{ Name = 'счётчики есть, дамп пуст';
+        Expect = $false; Probe = $positive; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+
+    # --- Дамп: ошибка финального сброса -> статус error и код 1 -----------
+    $flushError = $positive -replace '"status": "ok"', '"status": "error"' -replace `
+        '}',
+        ',"message":"сброс дампа: flush отказал"}'
+    $cases += [pscustomobject]@{ Name = 'ошибка сброса дампа';
+        Expect = $false; Probe = $flushError; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpData; RequestedMs = 60000; Child = 1 }
+
+    # --- Диагностический режим none ---------------------------------------
+    $cases += [pscustomobject]@{ Name = 'none, полное окно, заголовок';
+        Expect = $true; Probe = $fixture7136; Pid = 7136; Mode = 'none';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+    $peerClosed = $fixture7136 -replace '"stop_reason": "duration_elapsed"', '"stop_reason": "peer_closed"'
+    $cases += [pscustomobject]@{ Name = 'none, обрыв канала';
+        Expect = $false; Probe = $peerClosed; Pid = 7136; Mode = 'none';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+    $decodeErr = $fixture7136 -replace '"decode_errors": 0', '"decode_errors": 2'
+    $cases += [pscustomobject]@{ Name = 'none, ошибка декодирования';
+        Expect = $false; Probe = $decodeErr; Pid = 7136; Mode = 'none';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
+    $cases += [pscustomobject]@{ Name = 'none, нет файла дампа';
+        Expect = $false; Probe = $fixture7136; Pid = 7136; Mode = 'none';
+        Dump = $dumpAbsent; RequestedMs = 60000; Child = 0 }
+
+    # --- Старый отчёт без новых полей -------------------------------------
+    $old = '{"status":"ok","command":"watch","pid":7136,"hello_ack":true,"capabilities":15,"packet_in":0,"packet_out":0,"window_events":0,"session_states":0,"pings":1,"pongs":1,"errors":0,"decode_errors":0}'
+    $cases += [pscustomobject]@{ Name = 'старый JSON';
+        Expect = $false; Probe = $old; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpHeader; RequestedMs = 60000; Child = 0 }
 
     $failed = 0
     foreach ($case in $cases) {
-        $probe = if ($case.Probe -is [string]) { $case.Probe | ConvertFrom-Json } else { $case.Probe | ConvertFrom-Json }
-        $verdict = Get-AcceptanceVerdict -Probe $probe -RequestedPid $case.Pid -ExpectedProtocol 1 -ExpectedAbi 1 -Mode $case.Mode -DumpWritten $case.Dump
+        $probe = $case.Probe | ConvertFrom-Json
+        $verdict = Get-AcceptanceVerdict -Probe $probe -RequestedPid $case.Pid `
+            -ExpectedProtocol 1 -ExpectedAbi 1 -Mode $case.Mode -DumpState $case.Dump `
+            -RequestedMs $case.RequestedMs -ChildExitCode $case.Child
         $ok = ($verdict.Ok -eq $case.Expect)
         if (-not $ok) { $failed++ }
         $mark = if ($ok) { 'PASS' } else { 'FAIL' }
@@ -285,6 +474,25 @@ function Invoke-SelfTest {
         Write-Host ('Самопроверка провалена: {0} из {1}' -f $failed, $cases.Count)
         exit 1
     }
+
+    # Отрицательный контроль самой самопроверки (риск 5 шага 8 плана 12): если
+    # бы приёмка всегда возвращала успех, проверки выше прошли бы «все». Явно
+    # убеждаемся, что приёмка ловит заведомое расхождение: положительный случай
+    # с чужим PID обязан дать отказ.
+    $positive = $cases | Where-Object { $_.Expect } | Select-Object -First 1
+    if ($null -eq $positive) {
+        Write-Host 'Отрицательный контроль невозможен: нет положительного случая'
+        exit 1
+    }
+    $positiveProbe = $positive.Probe | ConvertFrom-Json
+    $mismatch = Get-AcceptanceVerdict -Probe $positiveProbe -RequestedPid ([int]$positive.Pid + 1) `
+        -ExpectedProtocol 1 -ExpectedAbi 1 -Mode $positive.Mode -DumpState $positive.Dump `
+        -RequestedMs $positive.RequestedMs -ChildExitCode $positive.Child
+    if ($mismatch.Ok) {
+        Write-Host 'Отрицательный контроль не поймал чужой PID — самопроверка недействительна'
+        exit 1
+    }
+
     Write-Host ('Самопроверка пройдена: {0} случаев' -f $cases.Count)
     exit 0
 }
@@ -435,6 +643,11 @@ if ($readyLine -notmatch 'pipe_ready=1') {
 }
 
 # Шаг 4. Наблюдение потока во время действий в игре.
+# Ограничение длительности проверяем до запуска процессов.
+if ($DurationMs -le 0) {
+    Write-Log ('[!] Недопустимая длительность -DurationMs={0}: нужно положительное число.' -f $DurationMs)
+    exit 2
+}
 Write-Host ''
 Write-Host 'Сейчас войдите в мир (если ещё не вошли) и подготовьтесь к действиям:'
 Write-Host 'шаг по полу, удар по NPC, открытие инвентаря, отправка сообщения в чат.'
@@ -443,7 +656,8 @@ Write-Host ('сколько указано параметром -DurationMs (с�
 [void](Read-Host 'Нажмите Enter, чтобы начать наблюдение')
 
 $probe = Invoke-BundleCapture 'ghostline-probe.exe' @(
-    'watch', '--pid', "$clientPid", '--duration-ms', "$DurationMs", '--json', '--dump', $probeDump
+    'watch', '--pid', "$clientPid", '--duration-ms', "$DurationMs", '--json', '--dump', $probeDump,
+    '--run-id', $runId
 )
 
 # Разбор JSON выполняем строго: повреждённый или пропущенный обязательный отчёт
@@ -454,7 +668,7 @@ if ($reportText) {
     try { $probeObject = $reportText | ConvertFrom-Json } catch { $probeObject = $null }
 }
 
-$dumpWritten = (Test-Path -LiteralPath $probeDump) -and ((Get-Item -LiteralPath $probeDump).Length -gt 0)
+$dumpState = Get-DumpState -Path $probeDump
 
 if ($probe.Code -ne 0 -and $null -eq $probeObject) {
     Write-Log '[!] Наблюдение завершилось с ошибкой до формирования отчёта. Смотрите сообщение выше.'
@@ -465,8 +679,11 @@ if ($null -eq $probeObject) {
     exit 5
 }
 
+# Ненулевой код дочернего процесса и status=error с коротким JSON сохраняем как
+# исходную ошибку: приёмка обязана вернуть 5 даже при пустом наборе полей.
 $verdict = Get-AcceptanceVerdict -Probe $probeObject -RequestedPid $clientPid `
-    -ExpectedProtocol $expectedProtocol -ExpectedAbi $expectedAbi -Mode $Backend -DumpWritten $dumpWritten
+    -ExpectedProtocol $expectedProtocol -ExpectedAbi $expectedAbi -Mode $Backend `
+    -DumpState $dumpState -RequestedMs $DurationMs -ChildExitCode $probe.Code
 foreach ($line in $verdict.Lines) { Write-Log $line }
 
 # Шаг 5. Итог и артефакты.

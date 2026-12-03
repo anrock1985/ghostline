@@ -834,7 +834,7 @@ TickDispatch body=0119C1E0
 
 ## 5. Шаг 4. Что снять на остановке
 
-Когда точка сработала — собрать данные для паспорта `ls-x10-hooks.md` (T2а, T4, T5).
+Когда точка сработала — собрать данные для паспорта [`ls-x10-hooks.md`](ls-x10-hooks.md) (T2а, T4, T5).
 
 ### 5.1. Если точка логирующая (без остановки)
 
@@ -918,7 +918,7 @@ SendBunch:   тело база + 0x45DDE0, сработала / нет
 Следующее действие:
 ```
 
-Заполненные поля переносятся в `docs/stage1/ls-x10-hooks.md` (T2а/T2б/T4/T5).
+Заполненные поля переносятся в [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md) (T2а/T2б/T4/T5).
 
 ---
 
@@ -958,8 +958,8 @@ SendBunch:   тело база + 0x45DDE0, сработала / нет
 
 ## 10. Ссылки
 
-- `07-static-results.md` §6 — экспорты `Engine.dll` и RVA сетевых функций; §8 — журналы прогонов.
-- `08-x64-verification-runbook.md` §2 — как найти базу скрытой `Engine.dll` (IAT, Memory Map).
-- `05-x32dbg-step-by-step.md` — основы интерфейса, стек, Call Stack, выражения.
-- `ls-x10-hooks.md` — паспорт, куда вносятся снятые RVA, прототипы и `network_ctx`.
-- `06-automation.md` §11 — диагностика точки на `send`.
+- [`07-static-results.md`](07-static-results.md) §6 — экспорты `Engine.dll` и RVA сетевых функций; §8 — журналы прогонов.
+- [`08-x64-verification-runbook.md`](08-x64-verification-runbook.md) §2 — как найти базу скрытой `Engine.dll` (IAT, Memory Map).
+- [`05-x32dbg-step-by-step.md`](05-x32dbg-step-by-step.md) — основы интерфейса, стек, Call Stack, выражения.
+- [`ls-x10-hooks.md`](ls-x10-hooks.md) — паспорт, куда вносятся снятые RVA, прототипы и `network_ctx`.
+- [`06-automation.md`](06-automation.md) §11 — диагностика точки на `send`.

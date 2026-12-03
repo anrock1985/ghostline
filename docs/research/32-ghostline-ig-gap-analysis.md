@@ -1,6 +1,8 @@
-# Gap Analysis: чего не хватает `ghostline` для полноценного IG-управления
+# 32. Gap Analysis: чего не хватает `ghostline` для полноценного IG-управления
 
-Этот документ сопоставляет текущее состояние `ghostline` (по итогам этапа 0) с современными стандартами In-Game (IG) архитектур, разобранными в `28-existing-bots-architecture.md`, `29-dll-injection-and-hooking.md`, `30-ipc-mechanisms-and-patterns.md` и `31-lineage2-bot-implementations.md`.
+<a id="gap-analysis-чего-не-хватает-ghostline-для-полноценного-ig-управления" name="gap-analysis-чего-не-хватает-ghostline-для-полноценного-ig-управления"></a>
+
+Этот документ сопоставляет текущее состояние `ghostline` (по итогам этапа 0) с современными стандартами In-Game (IG) архитектур, разобранными в [`28-existing-bots-architecture.md`](28-existing-bots-architecture.md), [`29-dll-injection-and-hooking.md`](29-dll-injection-and-hooking.md), [`30-ipc-mechanisms-and-patterns.md`](30-ipc-mechanisms-and-patterns.md) и [`31-lineage2-bot-implementations.md`](31-lineage2-bot-implementations.md).
 
 ---
 
@@ -11,7 +13,7 @@
 - **Двухкомпонентная схема «тонкая DLL + внешний контроллер»:** `ghostline-adapter` (x86 DLL) внутри процесса и внешний CLI `ghostline-ctl`.
 - **Надёжный IPC-транспорт:** Named Pipe `\\.\pipe\ghostline-<pid>` с изоляцией по PID (как в `OBS win-capture`, `xarkes`, `L2Bot2.0`).
 - **Готовый бинарный протокол (`ghostline-proto`, `0x2501`):** уже определены не только служебные кадры (`Hello`, `Ping`, `Snapshot`, `WindowEvent`), но и игровые кадры `PacketIn`, `PacketOut`, `SendPacket`, `SendPacketAck`, а также флаги возможностей `CAP_PACKET_IN`, `CAP_PACKET_OUT`, `CAP_SEND_PACKET`.
-- **Устойчивость к переподключениям:** механизм `generation` и сброса `event_seq` (`INV-GL-03`) изначально решает проблему перезапуска внешнего контроллера без перезапуска клиента.
+- **Устойчивость к переподключениям:** механизм `generation` и сброса `event_seq` ([`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03)) изначально решает проблему перезапуска внешнего контроллера без перезапуска клиента.
 - **Контрактные инварианты (`INVARIANTS.md`):** чётко зафиксированы границы совместимости протокола и CLI (`INV-GL-01..06`).
 
 ---
@@ -55,7 +57,7 @@
 - **Текущее состояние:** нет механизма проверки совместимости целевого бинарника клиента и нет инструмента диагностики игрового трафика поверх Named Pipe.
 - **Что нужно по стандарту IG:**
   - **Паспорт/профиль сборки клиента:** проверка контрольной суммы (SHA-256) целевого `l2.exe` / `Engine.dll` перед активацией бэкенда, чтобы при обновлении клиента адаптер безопасно откатывался в режим `none`, а не ронял игру.
-  - **Диагностический клиент (`ghostline-probe`):** отдельный инструмент (не ломающий стабильный CLI-контракт `ghostline-ctl` по `INV-GL-05`) для пассивного просмотра потока `PacketIn`/`PacketOut`, замера RTT, записи дампов и прогона контрольных команд.
+  - **Диагностический клиент (`ghostline-probe`):** отдельный инструмент (не ломающий стабильный CLI-контракт `ghostline-ctl` по [`INV-GL-05`](../../crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05)) для пассивного просмотра потока `PacketIn`/`PacketOut`, замера RTT, записи дампов и прогона контрольных команд.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Практическое руководство: от `LoadLibraryW` в `l2.exe` до момента, когда внешний процесс отправляет пакет, клиент выполняет действие, а сервер подтверждает результат.
 
-Документ дополняет `02-transport-verification-plan.md`: там описан транспорт и его приёмка, здесь — **как именно DLL подключается к игровому движку и начинает получать и отправлять команды**.
+Документ дополняет [`02-transport-verification-plan.md`](02-transport-verification-plan.md): там описан транспорт и его приёмка, здесь — **как именно DLL подключается к игровому движку и начинает получать и отправлять команды**.
 
 ---
 
@@ -111,7 +111,7 @@ OpenProcess
 
 ### 2.4. Почему `LoadLibraryW`, а не ручной маппинг
 
-Для этапа 1 ручной PE-маппинг не нужен: он усложняет TLS, импорты и exception-таблицы, а выигрыша на стенде `l2cat.net` не даёт. `LoadLibraryW` использует штатный загрузчик Windows и уже подтверждён на этом клиенте. Ручной маппинг имеет смысл только при активном античите, который блокирует загрузку модулей, но это отдельный риск (`docs/research/33-lineage2-antibot-protections.md`).
+Для этапа 1 ручной PE-маппинг не нужен: он усложняет TLS, импорты и exception-таблицы, а выигрыша на стенде `l2cat.net` не даёт. `LoadLibraryW` использует штатный загрузчик Windows и уже подтверждён на этом клиенте. Ручной маппинг имеет смысл только при активном античите, который блокирует загрузку модулей, но это отдельный риск ([`docs/research/33-lineage2-antibot-protections.md`](../research/33-lineage2-antibot-protections.md)).
 
 ---
 
@@ -246,7 +246,7 @@ PostMessageW(hwnd, install_msg, 0, 0)
 
 ## 5. Шаг 4. Найти точки входа в движке
 
-Это единственная часть, которая требует реверс-инжиниринга и привязана к конкретной сборке клиента. Всё, что ниже, фиксируется в `docs/stage1/ls-x10-hooks.md`.
+Это единственная часть, которая требует реверс-инжиниринга и привязана к конкретной сборке клиента. Всё, что ниже, фиксируется в [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md).
 
 ### 5.1. Что нужно найти
 
@@ -358,7 +358,7 @@ unsafe extern "thiscall" fn hook_recv(ctx: *mut c_void, data: *const u8, len: us
 - Хук не блокируется и не пишет в Pipe.
 - Копирование ограничено `MAX_FRAME_LEN`; иначе пакет отбрасывается со счётчиком.
 - `event_seq` инкрементируется в момент публикации; переполнение очереди = дыра в последовательности, а не молчаливая потеря.
-- Логин-трафик не дампится в открытый лог (`REQUIREMENT-DIAG-02`).
+- Логин-трафик не дампится в открытый лог ([`REQUIREMENT-DIAG-02`](../requirements.md#requirement-diag-02)).
 - Хук не вызывает `sendPacket` (реентерабельность и рекурсия).
 
 ### 6.5. `stream`
@@ -490,7 +490,7 @@ type: 0 = ALL, 1 = SHOUT, 2 = TELL, 3 = PARTY, 4 = CLAN ...
 
 ### 8.6. Ограничение частоты
 
-Даже на сервере с разрешёнными ботами действуют flood-фильтры и поведенческий анализ (`docs/research/33-lineage2-antibot-protections.md`). На время проверки: не чаще одной команды в 200–500 мс, без автоповторов, без серии `Action` по одной цели.
+Даже на сервере с разрешёнными ботами действуют flood-фильтры и поведенческий анализ ([`docs/research/33-lineage2-antibot-protections.md`](../research/33-lineage2-antibot-protections.md)). На время проверки: не чаще одной команды в 200–500 мс, без автоповторов, без серии `Action` по одной цели.
 
 ---
 
@@ -571,7 +571,7 @@ ghostline-probe reconnect-test --pid <PID>
 | Шаг | Признак успеха |
 |---|---|
 | `attach` | `status=ok`, `ready=1`, в логе адаптера `pipe_ready` |
-| `hello` | `HelloAck`, `capabilities` содержит `CAP_PACKET_IN|CAP_PACKET_OUT|CAP_SEND_PACKET` |
+| `hello` | `HelloAck`, `capabilities` содержит `CAP_PACKET_IN\|CAP_PACKET_OUT\|CAP_SEND_PACKET` |
 | `watch` | реальные `PacketIn` идут, `event_seq` без дыр |
 | `social` | анимация/эмоция в окне, `PacketOut` в probe |
 | `say` | текст в чате, `PacketIn` `Say2` от сервера |
@@ -688,7 +688,7 @@ unsafe fn install_hooks(engine: &EngineProfile) -> Result<(), BackendError> {
 }
 ```
 
-MinHook — сторонняя библиотека (BSD-2-Clause). При использовании указать её в документации (`REQUIREMENT-DOC-01`). Альтернатива — собственная реализация трамплина, но она требует корректного дизассемблера длин инструкций x86 и несёт высокий риск.
+MinHook — сторонняя библиотека (BSD-2-Clause). При использовании указать её в документации ([`REQUIREMENT-DOC-01`](../requirements.md#requirement-doc-01)). Альтернатива — собственная реализация трамплина, но она требует корректного дизассемблера длин инструкций x86 и несёт высокий риск.
 
 > **Реализация этапа 1 (каркас, не подтверждено живым прогоном).** Вместо MinHook
 > используется уже протестированный трамплин проекта
@@ -739,14 +739,29 @@ MinHook — сторонняя библиотека (BSD-2-Clause). При ис�
 
 ## 14. Предлагаемые инварианты (добавить в `INVARIANTS.md` при реализации)
 
-| ID | Инвариант |
-|---|---|
-| `INV-GL-07` | Ни одна функция игрового движка не вызывается вне потока-владельца окна клиента. Все команды проходят через `CommandQueue` и drain в `WndProc`. |
-| `INV-GL-08` | `PacketIn.raw`/`PacketOut.raw`/`SendPacket.raw` — полный расшифрованный пакет, включая `u16 length` и опкод; длина проверяется до отправки. |
-| `INV-GL-09` | Хуки движка устанавливаются только при совпадении SHA-256 профиля; иначе бэкенд принудительно `none`, а `capabilities` не содержит игровых флагов. |
-| `INV-GL-10` | `SendPacketAck(0)` означает только приём в очередь; доказательством отправки является `PacketOut`, доказательством эффекта — подтверждающий `PacketIn`. |
-| `INV-GL-11` | Хук приёма/отправки не блокируется, не пишет в Pipe и не вызывает игровые функции повторно. |
-| `INV-GL-12` | `GhostlineShutdown` снимает хуки и останавливает потоки, но не вызывает `FreeLibrary` из кода DLL. |
+### INV-GL-07
+
+Ни одна функция игрового движка не вызывается вне потока-владельца окна клиента. Все команды проходят через `CommandQueue` и drain в `WndProc`.
+
+### INV-GL-08
+
+`PacketIn.raw`/`PacketOut.raw`/`SendPacket.raw` — полный расшифрованный пакет, включая `u16 length` и опкод; длина проверяется до отправки.
+
+### INV-GL-09
+
+Хуки движка устанавливаются только при совпадении SHA-256 профиля; иначе бэкенд принудительно `none`, а `capabilities` не содержит игровых флагов.
+
+### INV-GL-10
+
+`SendPacketAck(0)` означает только приём в очередь; доказательством отправки является `PacketOut`, доказательством эффекта — подтверждающий `PacketIn`.
+
+### INV-GL-11
+
+Хук приёма/отправки не блокируется, не пишет в Pipe и не вызывает игровые функции повторно.
+
+### INV-GL-12
+
+`GhostlineShutdown` снимает хуки и останавливает потоки, но не вызывает `FreeLibrary` из кода DLL.
 
 ---
 
@@ -772,9 +787,9 @@ MinHook — сторонняя библиотека (BSD-2-Clause). При ис�
 
 ## 16. Источники и заимствования
 
-- `docs/research/29-dll-injection-and-hooking.md` — способы загрузки DLL и перехвата (inline, IAT, VMT, subclassing).
-- `docs/research/30-ipc-mechanisms-and-patterns.md` — разделение IPC-потока и игрового потока, backpressure.
-- `docs/research/31-lineage2-bot-implementations.md` — `xarkes` (`sendPacket` + перехват приёма), `Rafflesia` (MinHook: `encrypt`/`decrypt`/`sendPacket`, тонкая DLL), `L2Bot2.0`.
-- `docs/research/33-lineage2-antibot-protections.md` — риски античитов и серверных фильтров.
+- [`docs/research/29-dll-injection-and-hooking.md`](../research/29-dll-injection-and-hooking.md) — способы загрузки DLL и перехвата (inline, IAT, VMT, subclassing).
+- [`docs/research/30-ipc-mechanisms-and-patterns.md`](../research/30-ipc-mechanisms-and-patterns.md) — разделение IPC-потока и игрового потока, backpressure.
+- [`docs/research/31-lineage2-bot-implementations.md`](../research/31-lineage2-bot-implementations.md) — `xarkes` (`sendPacket` + перехват приёма), `Rafflesia` (MinHook: `encrypt`/`decrypt`/`sendPacket`, тонкая DLL), `L2Bot2.0`.
+- [`docs/research/33-lineage2-antibot-protections.md`](../research/33-lineage2-antibot-protections.md) — риски античитов и серверных фильтров.
 - MinHook (TsudaKageyu, BSD-2-Clause) — библиотека inline-хуков.
 - L2J Interlude protocol tables — ориентировочные опкоды и раскладки пакетов.

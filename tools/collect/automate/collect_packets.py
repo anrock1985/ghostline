@@ -30,8 +30,28 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from x64dbg_automate import X64DbgClient
-from x64dbg_automate.events import EventType
+try:
+    from x64dbg_automate import X64DbgClient
+    from x64dbg_automate.events import EventType
+except ImportError:  # pragma: no cover - пакет нужен только для живого прогона
+    # Импорт не должен мешать хостовым тестам чистой классификации исхода
+    # (шаг 9 плана 12). Живой сбор без пакета всё равно невозможен.
+    X64DbgClient = None
+    EventType = None
+
+
+def exit_code_for(outcome: str, captured: int, requested: int, cleanup_failed: bool) -> int:
+    """Код возврата по исходу сбора.
+
+    Ноль выдаётся только при полном сборе с успешной очисткой. Истечение
+    времени, прерывание, ошибка и сбой очистки дают ненулевой код, чтобы
+    частичный результат не выдавался за готовый (шаг 9 плана 12).
+    """
+    if outcome == "complete" and captured >= requested and not cleanup_failed:
+        return 0
+    if outcome == "interrupted":
+        return 130
+    return 1
 
 
 def parse_length(value: str) -> int:
@@ -92,8 +112,12 @@ def main() -> int:
     attached = False
     collecting = False
     captured = 0
+    requested = args.count
+    outcome = "error"
     summary_lines = []
 
+    # Каждый исход различается, чтобы частичный результат не выдавался за полный
+    # (шаг 9 плана 12). Код 0 предназначен только для полного результата.
     try:
         client.start_session_attach(args.pid)
         attached = True
@@ -115,7 +139,7 @@ def main() -> int:
 
         collecting = True
         deadline = time.monotonic() + args.timeout
-        while captured < args.count and time.monotonic() < deadline:
+        while captured < requested and time.monotonic() < deadline:
             event = client.wait_for_debug_event(EventType.EVENT_BREAKPOINT, timeout=5)
             if event is None:
                 continue
@@ -154,10 +178,18 @@ def main() -> int:
 
             captured += 1
             client.go()
+
+        outcome = "complete" if captured >= requested else "timeout"
     except KeyboardInterrupt:
+        outcome = "interrupted"
         print("[!] interrupted by user", file=sys.stderr)
-        return 130
+    except Exception as error:  # noqa: BLE001 - исход должен быть записан
+        outcome = "error"
+        print(f"[!] сбор прерван ошибкой: {error}", file=sys.stderr)
     finally:
+        # Ошибка очистки/записи суммарной сводки не должна затирать первичный
+        # исход: сохраняем частичную сводку и сообщаем о сбое очистки отдельно.
+        cleanup_failed = False
         try:
             if collecting:
                 summary_path.write_text(
@@ -165,20 +197,43 @@ def main() -> int:
                     encoding="utf-8",
                 )
                 write_log(client, out_dir)
+        except Exception as error:  # noqa: BLE001
+            cleanup_failed = True
+            print(f"[!] не удалось сохранить частичную сводку: {error}", file=sys.stderr)
         finally:
             try:
                 if attached and not client.detach():
+                    cleanup_failed = True
                     print("[!] debugger did not detach", file=sys.stderr)
             except Exception as error:  # noqa: BLE001 - detaching is best effort
+                cleanup_failed = True
                 print(f"[!] detach failed: {error}", file=sys.stderr)
 
             try:
                 client.detach_session()
             except Exception as error:  # noqa: BLE001
+                cleanup_failed = True
                 print(f"[!] session detach failed: {error}", file=sys.stderr)
 
-    print(f"[+] captured {captured} packet(s), summary: {summary_path}")
-    return 0
+        result_path = out_dir / "result.txt"
+        try:
+            result_path.write_text(
+                f"outcome={outcome}\ncaptured={captured}\nrequested={requested}\n"
+                f"timeout_s={args.timeout}\ncleanup_failed={int(cleanup_failed)}\n",
+                encoding="utf-8",
+            )
+        except OSError as error:  # noqa: BLE001
+            print(f"[!] не удалось записать result.txt: {error}", file=sys.stderr)
+
+        print(
+            f"[+] Итог: outcome={outcome} captured={captured}/{requested}, сводка: {summary_path}",
+            flush=True,
+        )
+
+    # Успех — только полный сбор с успешной очисткой. Всё остальное (timeout,
+    # error, interrupted, сбой detach/сводки) даёт ненулевой код, чтобы .cmd не
+    # выдал частичный результат за готовый (шаг 9 плана 12).
+    return exit_code_for(outcome, captured, requested, cleanup_failed)
 
 
 if __name__ == "__main__":

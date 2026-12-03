@@ -7,7 +7,7 @@ param(
     [ValidateRange(100, 600000)][int]$TimeoutMs = 5000,
     [ValidateRange(1, 600000)][int]$HoldMs = 10000,
     [switch]$SkipInjection,
-    [switch]$SkipKill,
+    [switch]$DestructiveKill,
     [switch]$AutoWindowEvents,
     [string]$RunsDir = ''
 )
@@ -72,6 +72,9 @@ $script:clientHash = ''
 $script:clientVersion = 'unknown'
 $script:clientArch = 'unknown'
 $script:adapterLog = $null
+$script:adapterLogStatus = 'not_selected'
+$script:adapterLogDir = ''
+$script:adapterLogBaseline = 0
 $script:contractProtocol = 0
 $script:contractAbi = 0
 $script:igPath = Join-Path $PSScriptRoot ($Lang + '\stage0-ig_x86.exe')
@@ -473,23 +476,29 @@ function Save-WindowScreenshot([IntPtr]$Handle, [string]$Path) {
 
 function Copy-AdapterLog([string]$Reason) {
     if ($null -eq $script:adapterLog) {
+        Write-DebugLine "adapter_log reason=$Reason status=missing"
         return
     }
-    $source = Join-Path $env:TEMP ("lineage2-stage0-adapter-$TargetPid.log")
-    if (-not (Test-Path -LiteralPath $source)) {
-        $pattern = Join-Path $env:SystemDrive ("Users\*\AppData\Local\Temp\lineage2-stage0-adapter-$TargetPid.log")
-        $candidate = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($candidate.Count -gt 0) {
-            $source = $candidate[0].FullName
-        }
-    }
-    if (-not (Test-Path -LiteralPath $source)) {
-        Write-DebugLine "adapter_log reason=$Reason status=missing path=$source"
+    # Берём только файл текущего пользователя и текущей длины. Журналы других
+    # профилей не ищутся по маске (шаг 11 плана 12).
+    if (-not (Test-Path -LiteralPath $script:adapterLog)) {
+        Write-DebugLine "adapter_log reason=$Reason status=missing path=$script:adapterLog"
         return
     }
+    $source = $script:adapterLog
     $destination = Join-Path $root ("adapter-$TargetPid-$Reason.log")
-    Copy-Item -LiteralPath $source -Destination $destination -Force
-    Write-DebugLine "adapter_log reason=$Reason source=$source destination=$destination"
+    # Отсечка отмечает, где журнал был до этого прогона: строки прошлого
+    # использования того же PID не приписываются текущему прогону.
+    $baseline = [int]$script:adapterLogBaseline
+    $bytes = [IO.File]::ReadAllBytes($source)
+    if ($baseline -gt 0 -and $baseline -lt $bytes.Length) {
+        $tail = $bytes[$baseline..($bytes.Length - 1)]
+    } else {
+        $tail = $bytes
+    }
+    $encoding = New-Object Text.UTF8Encoding $false
+    [IO.File]::WriteAllText($destination, $encoding.GetString($tail), $encoding)
+    Write-DebugLine "adapter_log reason=$Reason status=selected source=$source destination=$destination baseline=$baseline tail_bytes=$($tail.Length)"
 }
 
 function Invoke-IG(
@@ -549,7 +558,7 @@ function Invoke-Step([string]$Name, [scriptblock]$Body) {
     }
 }
 
-Write-DebugLine "run=$runId kind=ls-injection target_pid=$TargetPid lang=$Lang samples=$Samples marker=$Marker timeout_ms=$TimeoutMs hold_ms=$HoldMs auto_window_events=$AutoWindowEvents skip_injection=$SkipInjection skip_kill=$SkipKill os=$([Environment]::OSVersion.Version) shell=$($PSVersionTable.PSVersion)"
+Write-DebugLine "run=$runId kind=ls-injection target_pid=$TargetPid lang=$Lang samples=$Samples marker=$Marker timeout_ms=$TimeoutMs hold_ms=$HoldMs auto_window_events=$AutoWindowEvents skip_injection=$SkipInjection destructive_kill=$DestructiveKill os=$([Environment]::OSVersion.Version) shell=$($PSVersionTable.PSVersion)"
 foreach ($file in @($script:igPath, $script:adapterPath, $script:injectorPath)) {
     if (-not (Test-Path -LiteralPath $file)) {
         throw "ERR-STAGE0-064 missing artifact: $file"
@@ -570,7 +579,24 @@ Invoke-Step 'client-identity' {
     }
     $script:clientArch = [Stage0InjectNative]::DescribeArchitecture([uint32]$TargetPid)
     $script:clientWindow = Get-ClientWindow
-    $script:adapterLog = Join-Path $env:TEMP ("lineage2-stage0-adapter-$TargetPid.log")
+    # Каталог журнала адаптера — из окружения текущего пользователя. Файл
+    # выбирается однократно и запоминается. Журналы других профилей не читаются
+    # по маске (шаг 11 плана 12).
+    $logDir = $env:TEMP
+    if ([string]::IsNullOrWhiteSpace($logDir)) {
+        $logDir = [IO.Path]::GetTempPath()
+    }
+    $script:adapterLogDir = $logDir
+    $script:adapterLog = Join-Path $logDir ("lineage2-stage0-adapter-$TargetPid.log")
+    # Отсечка по длине фиксируется после инъекции, перед первым снятием копии:
+    # строки, доставшиеся от прежнего использования того же PID, не попадут в
+    # отчёт текущего прогона (шаг 11 плана 12).
+    if (Test-Path -LiteralPath $script:adapterLog) {
+        $script:adapterLogBaseline = (Get-Item -LiteralPath $script:adapterLog).Length
+    } else {
+        $script:adapterLogBaseline = 0
+    }
+    $script:adapterLogStatus = 'selected'
 
     Write-DebugLine "client_pid=$TargetPid path=$script:clientPath sha256=$script:clientHash"
     Write-DebugLine "client_version=$script:clientVersion"
@@ -743,7 +769,10 @@ Invoke-Step 'repeat-clean' {
     Copy-AdapterLog 'repeat'
 }
 
-if (-not $SkipKill) {
+if ($DestructiveKill) {
+    # Разрушительный шаг живёт только в этом явном режиме и завершает клиент,
+    # созданный тестом. Обычный запуск и неверный PID не трогают пользовательские
+    # процессы (шаг 11 плана 12).
     Invoke-Step 'client-termination' {
         Assert-True ($null -ne $script:clientWindow) 'client window resolved'
         $ig = Invoke-IG 'termination-ig' "$TargetPid 0 hold $Marker $TimeoutMs 60000" 30000 'phase=hold_sent' {

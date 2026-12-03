@@ -20,6 +20,11 @@
 .PARAMETER Browse
     Всегда открывать диалог, даже если клиент уже запущен.
 
+.PARAMETER PidFile
+    Если задан и путь выбран у работающего клиента, сюда записывается его PID.
+    Это позволяет вызывающему .cmd связать хеш, модули и подписи с одним и тем
+    же экземпляром (шаг 9.2 плана 12).
+
 .OUTPUTS
     Код возврата 0 - путь выбран, 2 - пользователь отменил выбор.
 #>
@@ -32,7 +37,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$OutFile,
 
-    [switch]$Browse
+    [switch]$Browse,
+
+    [string]$PidFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,7 +88,10 @@ function Save-PathValue {
     [System.IO.File]::WriteAllLines($configPath, [string[]]$lines, $utf8WithoutBom)
 }
 
-function Get-RunningClientPath {
+function Get-RunningClient {
+    # Возвращает [pscustomobject]@{ Path; Id } работающего клиента либо $null.
+    # При нескольких копиях совпадение ищется по сохранённому пути, чтобы
+    # связать выбор PID и пути с одним экземпляром (шаг 9.2 плана 12).
     param([string]$SavedPath)
 
     $processes = @()
@@ -96,21 +106,20 @@ function Get-RunningClientPath {
         }
 
         if ($path) {
-            $processes += [pscustomobject]@{ Path = $path }
+            $processes += [pscustomobject]@{ Id = $process.Id; Path = $path }
         }
     }
 
     if ($processes.Count -eq 1) {
-        return $processes[0].Path
+        return $processes[0]
     }
 
-    # Несколько копий: не угадываем, а ищем совпадение с сохранённым путём.
     if ($processes.Count -gt 1 -and $SavedPath) {
         $matched = $processes | Where-Object {
             [string]::Equals($_.Path, $SavedPath, [StringComparison]::OrdinalIgnoreCase)
         } | Select-Object -First 1
         if ($matched) {
-            return $matched.Path
+            return $matched
         }
     }
 
@@ -145,10 +154,15 @@ function Select-FileWithDialog {
 
 $savedPaths = Read-SavedPaths
 $candidate = $null
+$candidatePid = 0
 
 if ($Kind -eq 'client') {
     if (-not $Browse) {
-        $candidate = Get-RunningClientPath -SavedPath $savedPaths['client']
+        $running = Get-RunningClient -SavedPath $savedPaths['client']
+        if ($running) {
+            $candidate = $running.Path
+            $candidatePid = $running.Id
+        }
     }
 
     if (-not $Browse -and -not $candidate -and $savedPaths['client'] -and (Test-Path -LiteralPath $savedPaths['client'])) {
@@ -190,6 +204,12 @@ Save-PathValue -Saved $savedPaths -Key $Kind -Value $candidate
 
 $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($OutFile, $candidate, $utf8WithoutBom)
+
+# PID пишем только когда путь действительно взят у работающего процесса.
+# Для пути из диалога или сохранённого в конфиге PID неизвестен (0).
+if ($PidFile) {
+    [System.IO.File]::WriteAllText($PidFile, [string]$candidatePid, $utf8WithoutBom)
+}
 
 Write-Host "Выбрано: $candidate"
 exit 0

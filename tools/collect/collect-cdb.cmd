@@ -18,6 +18,14 @@ if errorlevel 1 (
     exit /b
 )
 
+rem --- Приватный каталог временных файлов этого вызова ----------------------
+rem Параллельные вызовы не должны делить файл выбора PID (шаг 9 плана 12).
+call :make_scratch
+if not defined SCRATCH (
+    echo [!] Не удалось создать временный каталог.
+    goto :finish
+)
+
 echo.
 echo === ghostline: cdb collector ===
 echo.
@@ -38,6 +46,7 @@ call "%~dp0cdb\run-collect.cmd" "%PID%"
 set "RESULT=%errorlevel%"
 
 :finish
+if defined SCRATCH rmdir /s /q "%SCRATCH%" >nul 2>&1
 echo.
 pause
 exit /b %RESULT%
@@ -46,9 +55,21 @@ rem ===========================================================================
 rem  Подпрограммы
 rem ===========================================================================
 
+:make_scratch
+set "SCRATCH="
+set /a "__scratch_try=0"
+:make_scratch_loop
+set /a "__scratch_try+=1"
+set "SCRATCH=%TEMP%\ghostline-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%SCRATCH%" >nul 2>&1
+if not errorlevel 1 exit /b 0
+if %__scratch_try% lss 20 goto :make_scratch_loop
+set "SCRATCH="
+exit /b 1
+
 :pick_pid
 set "PID="
-set "PID_FILE=%TEMP%\ghostline-pid.txt"
+set "PID_FILE=%SCRATCH%\pid.txt"
 if exist "%PID_FILE%" del "%PID_FILE%" >nul 2>&1
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lib\select-process.ps1" -Name %PROCESS_NAME% -OutFile "%PID_FILE%"

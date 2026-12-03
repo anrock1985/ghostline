@@ -10,7 +10,7 @@
 
 - `https://github.com/xarkes/L2Bot/blob/master/L2BotLib/dllmain.cpp`
 - `https://xark.es/b/making-a-lineage-2-bot`
-- наши документы: `01-transport-plan.md`, `02-transport-verification-plan.md`, `03-injection-and-control-flow.md`.
+- наши документы: [`01-transport-plan.md`](01-transport-plan.md), [`02-transport-verification-plan.md`](02-transport-verification-plan.md), [`03-injection-and-control-flow.md`](03-injection-and-control-flow.md).
 
 > **Если вы никогда не работали с отладчиком** — читайте не этот документ, а `05-x32dbg-step-by-step.md`. Там те же сценарии разобраны по нажатиям: что открыть, на что нажать, что увидеть, что записать. Здесь остаётся смысл и сводка того, какие данные нужны.
 
@@ -492,7 +492,7 @@ Call stack:
 
 | Артефакт | Куда попадёт |
 |---|---|
-| M1 | `ClientProfile` в `backend/mod.rs`, `ls-x10-hooks.md` |
+| M1 | `ClientProfile` в `backend/mod.rs`, [`ls-x10-hooks.md`](ls-x10-hooks.md) |
 | M2 | преобразование RVA → VA при установке хука |
 | M3, M5 | `engine_send` / `engine_recv` в `backend_engine_packet.rs` |
 | M4 | `network_ctx` в профиле; способ получения |
@@ -509,7 +509,7 @@ Call stack:
 | F9 | оценка применимости inline-хуков |
 | F10 | проверка изоляции профиля и указателей |
 
-По этим данным будет выпущен `docs/stage1/ls-x10-hooks.md` с заполненными паспортами и обновлённый план бэкенда с точными сигнатурами.
+По этим данным будет выпущен [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md) с заполненными паспортами и обновлённый план бэкенда с точными сигнатурами.
 
 ---
 
@@ -560,7 +560,7 @@ Call stack:
 
 ## Приложение A. Шпаргалка x32dbg
 
-Полная версия с горячими клавишами и выражениями — `05-x32dbg-step-by-step.md`, разделы 2.1 и 14.
+Полная версия с горячими клавишами и выражениями — [`05-x32dbg-step-by-step.md`](05-x32dbg-step-by-step.md), разделы 2.1 и 14.
 
 | Действие | Как |
 |---|---|
@@ -592,7 +592,7 @@ Call stack:
 
 ## Приложение C. Что делать после сбора
 
-1. Заполнить `docs/stage1/ls-x10-hooks.md` по шаблонам T1–T5.
+1. Заполнить [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md) по шаблонам T1–T5.
 2. Обновить `ClientProfile` и `BackendMode` в плане.
 3. Реализовать `engine_packet` с точными RVA и прототипами.
 4. Прогнать `loopback` на тестовом хосте, затем `watch` и три команды на `l2.exe`.
