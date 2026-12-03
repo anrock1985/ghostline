@@ -20,7 +20,8 @@ param(
     [int]$DurationMs = 30000,
     [string]$Backend = 'engine_packet',
     [string]$ProcessName = 'l2.exe',
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [string]$SendReconFile = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -526,6 +527,21 @@ function Write-Log {
     $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text
     Write-Host $line
     Add-Content -LiteralPath $log -Value $line
+}
+
+# Send recon mode: создать флаг-файл в каталоге логов, если задан параметр --send-recon-file
+$sendReconFlag = Join-Path $logDir 'send_recon.flag'
+if ($SendReconFile -and (Test-Path -LiteralPath $SendReconFile)) {
+    $value = Get-Content -LiteralPath $SendReconFile -Raw
+    Write-Log "[i] --send-recon-file задан ($value) — создаю флаг $sendReconFlag"
+    New-Item -ItemType File -Force -Path $sendReconFlag | Out-Null
+    Remove-Item -LiteralPath $SendReconFile -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Log "[i] --send-recon-file не задан — send path body probes DISABLED"
+    # Удалить флаг если остался от прошлого запуска
+    if (Test-Path -LiteralPath $sendReconFlag) {
+        Remove-Item -LiteralPath $sendReconFlag -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Запускает программу из каталога комплекта, печатает смешанный вывод и дублирует

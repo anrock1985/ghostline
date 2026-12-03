@@ -716,15 +716,47 @@ fn probe_to_sig_name(label: &str) -> Option<&'static str> {
 /// Адрес тела разрешается динамически: сначала результат сканера, затем fallback на профиль.
 fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<(&'static str, InlineHook)> {
     let mut hooks = Vec::new();
+    
+    // RECON MODE: проверить флаг-файл в каталоге логов (send_recon.flag)
+    // Файл создаётся run-stage1.ps1 если задана переменная окружения GHOSTLINE_SEND_RECON
+    let send_recon_enabled = {
+        let log_path = crate::diag::log_path();
+        if !log_path.is_empty() {
+            if let Some(parent) = std::path::Path::new(log_path).parent() {
+                let flag_path = parent.join("send_recon.flag");
+                std::fs::metadata(&flag_path).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    
+    if send_recon_enabled {
+        diag::log_line("engine_hook: RECON MODE ENABLED — send path probes ACTIVE (body probes only, flag file detected)");
+    } else {
+        diag::log_line("engine_hook: RECON MODE DISABLED — send path body probes disabled (no flag file)");
+    }
+    
     for (index, probe) in BODY_PROBES.iter().enumerate() {
         // Временно пропускаем send-путь: sendbunch, send_cand1/2/3 вешают игру.
         // Оставляем только recv-сторону: flushnet, readinput, tickflush, tickdispatch.
-        if matches!(probe.label, "sendbunch" | "send_cand1" | "send_cand2" | "send_cand3") {
+        // ИСКЛЮЧЕНИЕ: если включен RECON MODE (флаг-файл send_recon.flag) — включаем send-путь для разведки.
+        let is_send_probe = matches!(probe.label, "sendbunch" | "send_cand1" | "send_cand2" | "send_cand3");
+        if is_send_probe && !send_recon_enabled {
             diag::log_line(&format!(
-                "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled)",
+                "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled, create send_recon.flag in log dir to enable)",
                 probe.label, probe.rva
             ));
             continue;
+        }
+        
+        if is_send_probe && send_recon_enabled {
+            diag::log_line(&format!(
+                "engine_hook: body probe {} rva=0x{:x} ENABLED (RECON MODE, flag file detected)",
+                probe.label, probe.rva
+            ));
         }
 
         // Динамическое разрешение адреса: сканер -> fallback на профиль
