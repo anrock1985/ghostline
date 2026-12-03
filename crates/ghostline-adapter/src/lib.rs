@@ -107,6 +107,8 @@ mod win {
         bridge: Option<hook::runtime::EngineBridge>,
         /// Tick последней публикации диагностического снимка хуков в лог.
         last_debug_log_ms: u64,
+        /// Печатались ли сведения об установке хука (один раз за процесс).
+        install_notes_logged: bool,
         /// Tick установления текущего соединения — для длительности сессии.
         connected_ms: u64,
     }
@@ -182,6 +184,7 @@ mod win {
                 mode,
                 bridge,
                 last_debug_log_ms: 0,
+                install_notes_logged: false,
                 connected_ms: 0,
             };
 
@@ -350,6 +353,13 @@ mod win {
         let Some(bridge) = state.bridge.as_ref() else {
             return;
         };
+        // Сведения об установке (база, трамплины, прологи) печатаются один раз.
+        if !state.install_notes_logged {
+            state.install_notes_logged = true;
+            for line in bridge.install_notes().lines() {
+                log_line(&format!("hooks: {line}"));
+            }
+        }
         let now = unsafe { GetTickCount64() };
         if now.saturating_sub(state.last_debug_log_ms) < 1000 {
             return;
@@ -375,6 +385,7 @@ mod win {
         for packet in bridge.ring_in().drain(MAX_PER_PASS) {
             if !backend::fits_observed_frame(packet.raw.len()) {
                 // Пакет длиннее кадра наблюдения — отбрасываем с явным счётчиком.
+                bridge.record_lost(hook::debug::Direction::In);
                 state.event_seq = state.event_seq.wrapping_add(1);
                 continue;
             }
@@ -383,10 +394,12 @@ mod win {
             if !write_frame(pipe, &msg, state.event_seq) {
                 return false;
             }
+            bridge.record_published(hook::debug::Direction::In);
         }
 
         for packet in bridge.ring_out().drain(MAX_PER_PASS) {
             if !backend::fits_observed_frame(packet.raw.len()) {
+                bridge.record_lost(hook::debug::Direction::Out);
                 state.event_seq = state.event_seq.wrapping_add(1);
                 continue;
             }
@@ -395,6 +408,7 @@ mod win {
             if !write_frame(pipe, &msg, state.event_seq) {
                 return false;
             }
+            bridge.record_published(hook::debug::Direction::Out);
         }
 
         true

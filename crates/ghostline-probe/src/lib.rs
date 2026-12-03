@@ -9,6 +9,17 @@
 //! В режиме `watch` probe **ничего не меняет в игре** (`INV-GL-24`): отправляет
 //! только `Hello` для рукопожатия и периодический `Ping` для замера живости и
 //! RTT, а всё остальное лишь читает и складывает в файл.
+//!
+//! # Один абсолютный дедлайн
+//!
+//! Наблюдение ограничено **одним** абсолютным временем окончания (дедлайн,
+//! [`run_watch`]). И отправка кадра, и ожидание чтения получают этот дедлайн,
+//! поэтому цикл не может «застрять» в блокирующей операции и перешагнуть
+//! заданную длительность. Именно этот дефект — запрос 60 000 мс, а фактическое
+//! время около 128 000 мс — зафиксирован прогоном 16576
+//! (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 4). Следующее
+//! пробуждение — ближайшее из дедлайна, срока очередного `Ping` и готовности
+//! операции.
 
 use ghostline_proto::{
     ABI_VERSION, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, StreamKind,
@@ -22,6 +33,15 @@ use std::time::{Duration, Instant};
 
 /// `ERROR_NO_DATA` от `ReadFile` в неблокирующем режиме пайпа: данных сейчас нет.
 pub const ERROR_NO_DATA: i32 = 232;
+
+/// `ERROR_BROKEN_PIPE` — канал закрыт другой стороной.
+pub const ERROR_BROKEN_PIPE: i32 = 109;
+
+/// `ERROR_PIPE_NOT_CONNECTED` — канал не подключён (тоже конец канала).
+pub const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+/// `ERROR_IO_PENDING` — overlapped-операция ещё не завершена.
+pub const ERROR_IO_PENDING: i32 = 997;
 
 /// Сколько последних пакетов держать для сводки.
 pub const SAMPLE_CAPACITY: usize = 8;
@@ -167,7 +187,34 @@ pub struct Sample {
     pub prefix: Vec<u8>,
 }
 
-/// Накопленная статистика наблюдения.
+/// Причина штатного завершения наблюдения.
+///
+/// Ошибку процесса, формата отчёта, записи дампа или транспорта нельзя выдавать
+/// за штатное завершение: такие случаи выражаются [`WatchStats::fatal_error`] и
+/// ненулевым кодом процесса (`docs/stage1/11-watch-acceptance-fix-plan.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StopReason {
+    /// Истёк срок наблюдения (`--duration-ms`).
+    #[default]
+    DurationElapsed,
+    /// Достигнут предел пакетов (`--max-packets`).
+    PacketLimit,
+    /// Канал закрыт другой стороной.
+    PeerClosed,
+}
+
+impl StopReason {
+    /// Текстовое имя причины для отчёта.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DurationElapsed => "duration_elapsed",
+            Self::PacketLimit => "packet_limit",
+            Self::PeerClosed => "peer_closed",
+        }
+    }
+}
+
+/// Накопленная статистика наблюдения и контекст прогона.
 #[derive(Debug, Default)]
 pub struct WatchStats {
     pub hello_ack: Option<HelloInfo>,
@@ -184,6 +231,19 @@ pub struct WatchStats {
     pub last_rtt_ms: Option<u64>,
     pub last_error: Option<String>,
     pub samples: VecDeque<Sample>,
+    /// Причина штатного завершения; значима только при пустом `fatal_error`.
+    pub stop_reason: StopReason,
+    /// Запрошенная длительность (`--duration-ms`), иначе `None`.
+    pub requested_ms: Option<u64>,
+    /// Установление канала до начала наблюдения.
+    pub connect_ms: u64,
+    /// Фактическое время наблюдения от отправки `Hello` до выхода из цикла.
+    pub elapsed_ms: u64,
+    /// Время от последнего прочитанного кадра до завершения наблюдения.
+    pub close_ms: u64,
+    /// Неустранимая ошибка прогона: сбой записи дампа или транспорта. Непустое
+    /// значение означает `status="error"` и ненулевой код процесса.
+    pub fatal_error: Option<String>,
 }
 
 impl WatchStats {
@@ -347,6 +407,19 @@ impl WatchStats {
                 .map(|msg| format!(" last=\"{msg}\""))
                 .unwrap_or_default()
         ));
+        out.push_str(&format!(
+            "run: stop_reason={} requested_ms={} elapsed_ms={} connect_ms={} close_ms={}\n",
+            self.stop_reason.as_str(),
+            self.requested_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "?".to_owned()),
+            self.elapsed_ms,
+            self.connect_ms,
+            self.close_ms,
+        ));
+        if let Some(err) = &self.fatal_error {
+            out.push_str(&format!("fatal_error: {err}\n"));
+        }
 
         if !self.samples.is_empty() {
             out.push_str(&format!("last {} packets:\n", self.samples.len()));
@@ -366,19 +439,56 @@ impl WatchStats {
     }
 
     /// Однострочная сводка в формате JSON.
+    ///
+    /// Поля `host_pid`, `protocol`, `abi`, `generation`, `session_id` берутся
+    /// **только** из `HelloAck`; при отсутствии ответа они равны `null`, а не
+    /// числам из аргументов запуска. При неустранимой ошибке `status="error"`
+    /// и заполнено поле `message`, но успевшие счётчики сохраняются.
     pub fn to_json(&self, opts: &Options) -> String {
-        let (caps, hello_present) = match &self.hello_ack {
-            Some(info) => (info.capabilities, true),
-            None => (0, false),
+        let status = if self.fatal_error.is_some() {
+            "error"
+        } else {
+            "ok"
+        };
+        let (protocol, abi, capabilities, host_pid, generation, session_id) = match &self.hello_ack {
+            Some(info) => (
+                info.protocol.to_string(),
+                info.abi.to_string(),
+                info.capabilities.to_string(),
+                info.host_pid.to_string(),
+                info.generation.to_string(),
+                info.session_id.to_string(),
+            ),
+            None => (
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+                "null".to_owned(),
+            ),
+        };
+        let rtt = self
+            .last_rtt_ms
+            .map(|rtt| rtt.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let requested = self
+            .requested_ms
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let message = match &self.fatal_error {
+            Some(text) => format!(",\"message\":\"{}\"", escape_json(text)),
+            None => String::new(),
         };
         format!(
-            "{{\"status\":\"ok\",\"command\":\"watch\",\"pid\":{},\"hello_ack\":{},\
-\"capabilities\":{},\"packet_in\":{},\"packet_out\":{},\"in_bytes\":{},\"out_bytes\":{},\
-\"window_events\":{},\"session_states\":{},\"pings\":{},\"pongs\":{},\"rtt_ms\":{},\
-\"errors\":{},\"decode_errors\":{}}}",
+            "{{\"status\":\"{status}\",\"command\":\"watch\",\"pid\":{},\"hello_ack\":{},\
+\"protocol\":{protocol},\"abi\":{abi},\"capabilities\":{capabilities},\"host_pid\":{host_pid},\
+\"generation\":{generation},\"session_id\":{session_id},\"packet_in\":{},\"packet_out\":{},\
+\"in_bytes\":{},\"out_bytes\":{},\"window_events\":{},\"session_states\":{},\"pings\":{},\
+\"pongs\":{},\"rtt_ms\":{rtt},\"errors\":{},\"decode_errors\":{},\"requested_ms\":{requested},\
+\"elapsed_ms\":{},\"connect_ms\":{},\"close_ms\":{},\"stop_reason\":\"{}\"{message}}}",
             opts.pid,
-            hello_present,
-            caps,
+            self.hello_ack.is_some(),
             self.packet_in,
             self.packet_out,
             self.in_bytes,
@@ -387,41 +497,85 @@ impl WatchStats {
             self.session_states,
             self.pings_sent,
             self.pongs,
-            self.last_rtt_ms
-                .map(|rtt| rtt.to_string())
-                .unwrap_or_else(|| "null".to_owned()),
             self.errors,
             self.decode_errors,
+            self.elapsed_ms,
+            self.connect_ms,
+            self.close_ms,
+            self.stop_reason.as_str(),
         )
     }
+}
+
+/// Escapes a string for inclusion in a JSON document (probe report).
+fn escape_json(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Транспорт кадров: одна запись — одно сообщение, одно чтение — одно сообщение.
 ///
 /// Абстракция нужна, чтобы ядро наблюдения тестировалось на хосте без пайпа
 /// (см. тесты модуля и `INV-GL-24`).
+///
+/// Каждая операция получает **абсолютный** `deadline` (общий дедлайн прогона):
+/// реализация обязана прекратить блокирующее ожидание к этому моменту и вернуть
+/// [`io::ErrorKind::TimedOut`] или [`io::ErrorKind::WouldBlock`]. Так один
+/// медленный `send` не может «съесть» окно наблюдения
+/// (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 4).
 pub trait Transport {
-    /// Отправляет кадр как одно сообщение.
-    fn send(&mut self, frame: &[u8]) -> io::Result<()>;
-    /// Читает одно сообщение в `out` (очищая его). Возвращает число прочитанных
-    /// байт; `0` означает закрытие канала. Отсутствие данных сейчас выражается
-    /// ошибкой с `raw_os_error() == Some(`[`ERROR_NO_DATA`]`)`.
-    fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<usize>;
+    /// Отправляет кадр как одно сообщение, не позже `deadline`.
+    fn send(&mut self, frame: &[u8], deadline: Option<Instant>) -> io::Result<()>;
+    /// Читает одно сообщение в `out` (очищая его) до `deadline`. Возвращает
+    /// число прочитанных байт; `0` означает закрытие канала. Отсутствие данных
+    /// сейчас выражается ошибкой `WouldBlock`/`TimedOut` либо `ERROR_NO_DATA`.
+    fn recv(&mut self, out: &mut Vec<u8>, deadline: Option<Instant>) -> io::Result<usize>;
+}
+
+/// Следующее пробуждение цикла: ближайшее из дедлайна и срока `Ping`.
+fn next_wakeup(deadline: Option<Instant>, next_ping: Option<Instant>) -> Option<Instant> {
+    match (deadline, next_ping) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Гоняет наблюдение по транспорту и возвращает накопленную статистику.
 ///
 /// Отправляет `Hello`, затем читает кадры до истечения `--duration-ms`, до
 /// `--max-packets` или до закрытия канала. Периодически шлёт `Ping`.
+///
+/// Дедлайн — **одно** абсолютное время, вычисленное до отправки `Hello`; оно
+/// передаётся и в отправку, и в чтение, поэтому фактическое время наблюдения
+/// не превышает запрошенное (`docs/stage1/11-watch-acceptance-fix-plan.md`,
+/// шаг 4). Транспортная ошибка не считается штатным завершением: она попадает
+/// в [`WatchStats::fatal_error`], а прогон завершается со статусом `error`.
 pub fn run_watch<T: Transport>(
     transport: &mut T,
     opts: &Options,
     mut dump: Option<&mut dyn Write>,
 ) -> io::Result<WatchStats> {
-    let mut stats = WatchStats::default();
-    let start = now_ms();
+    let mut stats = WatchStats {
+        requested_ms: opts.duration_ms,
+        ..WatchStats::default()
+    };
+    let start = Instant::now();
+    let deadline = opts.duration_ms.map(|ms| start + Duration::from_millis(ms));
+
     let mut seq: u32 = 1;
-    let mut next_ping = start.saturating_add(opts.ping_ms);
+    let mut next_ping = (opts.ping_ms > 0).then(|| start + Duration::from_millis(opts.ping_ms));
 
     let hello = Message::Hello {
         client_protocol: PROTOCOL_VERSION,
@@ -429,52 +583,112 @@ pub fn run_watch<T: Transport>(
         client_flags: 0,
         client_pid: std::process::id(),
     };
-    transport.send(&encode(&hello, seq)?)?;
+    if let Err(err) = transport.send(&encode(&hello, seq)?, deadline) {
+        stats.fatal_error = Some(format!("отправка Hello: {err}"));
+        stats.elapsed_ms = start.elapsed().as_millis() as u64;
+        return Ok(stats);
+    }
 
     let mut buf = Vec::with_capacity(MAX_FRAME_LEN);
+    let mut last_frame: Option<Instant> = None;
     loop {
-        if let Some(limit) = opts.duration_ms
-            && now_ms().saturating_sub(start) >= limit
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
         {
+            stats.stop_reason = StopReason::DurationElapsed;
             break;
         }
 
-        if opts.ping_ms > 0 && now_ms() >= next_ping {
+        if let Some(ping_at) = next_ping
+            && Instant::now() >= ping_at
+        {
             seq = seq.wrapping_add(1);
             let tick = now_ms();
             let ping = Message::Ping {
                 client_tick_ms: tick,
             };
-            transport.send(&encode(&ping, seq)?)?;
+            if let Err(err) = transport.send(&encode(&ping, seq)?, deadline) {
+                stats.fatal_error = Some(format!("отправка Ping: {err}"));
+                break;
+            }
             stats.pings_sent += 1;
-            next_ping = now_ms().saturating_add(opts.ping_ms);
+            next_ping = Some(Instant::now() + Duration::from_millis(opts.ping_ms));
         }
 
-        match transport.recv(&mut buf) {
-            Ok(0) => break,
-            Ok(_) => match Message::decode_frame(&buf) {
-                Ok((_header, msg)) => {
-                    let stop = match dump.as_mut() {
-                        Some(writer) => stats.on_message(&msg, opts, Some(&mut **writer))?,
-                        None => stats.on_message(&msg, opts, None)?,
-                    };
-                    if stop {
-                        break;
+        let wake = next_wakeup(deadline, next_ping);
+        match transport.recv(&mut buf, wake) {
+            Ok(0) => {
+                stats.stop_reason = StopReason::PeerClosed;
+                break;
+            }
+            Ok(_) => {
+                let mut stop = false;
+                match Message::decode_frame(&buf) {
+                    Ok((_header, msg)) => {
+                        let outcome = match dump.as_mut() {
+                            Some(writer) => stats.on_message(&msg, opts, Some(&mut **writer)),
+                            None => stats.on_message(&msg, opts, None),
+                        };
+                        match outcome {
+                            Ok(limit_reached) => stop = limit_reached,
+                            Err(err) => {
+                                stats.fatal_error = Some(format!("запись дампа: {err}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        stats.decode_errors += 1;
+                        stats.last_error = Some(err.to_string());
                     }
                 }
-                Err(err) => {
-                    stats.decode_errors += 1;
-                    stats.last_error = Some(err.to_string());
+                last_frame = Some(Instant::now());
+                if stop {
+                    stats.stop_reason = StopReason::PacketLimit;
+                    break;
                 }
-            },
+            }
             Err(err) if err.raw_os_error() == Some(ERROR_NO_DATA) => {
-                thread_sleep(Duration::from_millis(5));
+                let _ = err;
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread_sleep(Duration::from_millis(5));
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                let _ = err;
             }
-            Err(err) => return Err(err),
+            Err(err) if err.raw_os_error() == Some(ERROR_BROKEN_PIPE) => {
+                stats.stop_reason = StopReason::PeerClosed;
+                break;
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED) => {
+                stats.stop_reason = StopReason::PeerClosed;
+                break;
+            }
+            Err(err) => {
+                stats.fatal_error = Some(format!("чтение канала: {err}"));
+                break;
+            }
         }
+    }
+
+    stats.elapsed_ms = start.elapsed().as_millis() as u64;
+    // `close_ms` — сколько времени прошло от последнего принятого кадра до
+    // завершения наблюдения: по нему видно «молчание» канала в конце окна.
+    stats.close_ms = match last_frame {
+        Some(at) => at.elapsed().as_millis() as u64,
+        None => stats.elapsed_ms,
+    };
+
+    // Итоговый сброс дампа — тоже часть прогона: ошибка записи на диск делает
+    // результат недостоверным и должна быть возвращена вызывающему
+    // (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 1.5), даже если все
+    // пакеты уже посчитаны.
+    if let Some(writer) = dump.as_mut()
+        && let Err(err) = writer.flush()
+        && stats.fatal_error.is_none()
+    {
+        stats.fatal_error = Some(format!("сброс дампа: {err}"));
     }
 
     Ok(stats)
@@ -489,10 +703,6 @@ fn encode(msg: &Message, seq: u32) -> io::Result<Vec<u8>> {
 pub fn open_dump(path: &Path) -> io::Result<BufWriter<File>> {
     let file = File::create(path)?;
     Ok(BufWriter::new(file))
-}
-
-fn thread_sleep(d: Duration) {
-    std::thread::sleep(d);
 }
 
 /// Имя потока пакетов для строки лога.
@@ -553,27 +763,54 @@ mod tests {
     use std::collections::VecDeque;
 
     /// Транспорт-заглушка: отдаёт заранее заданные кадры и копит отправленные.
+    ///
+    /// По умолчанию пустая очередь даёт `ERROR_NO_DATA` (повтор). `peer_closed`
+    /// переключает на EOF (`ERROR_BROKEN_PIPE`), `fatal_read` — на неустранимую
+    /// ошибку, `send_delay` моделирует задержанную запись.
     #[derive(Default)]
     struct MockTransport {
         incoming: VecDeque<Vec<u8>>,
         sent: Vec<Vec<u8>>,
+        peer_closed: bool,
+        fatal_read: Option<i32>,
+        send_delay: Option<Duration>,
     }
 
     impl Transport for MockTransport {
-        fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        fn send(&mut self, frame: &[u8], _deadline: Option<Instant>) -> io::Result<()> {
+            if let Some(delay) = self.send_delay {
+                std::thread::sleep(delay);
+            }
             self.sent.push(frame.to_vec());
             Ok(())
         }
 
-        fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        fn recv(&mut self, out: &mut Vec<u8>, _deadline: Option<Instant>) -> io::Result<usize> {
+            if let Some(code) = self.fatal_read {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             match self.incoming.pop_front() {
                 Some(frame) => {
                     out.clear();
                     out.extend_from_slice(&frame);
                     Ok(frame.len())
                 }
+                None if self.peer_closed => Ok(0),
                 None => Err(io::Error::from_raw_os_error(ERROR_NO_DATA)),
             }
+        }
+    }
+
+    /// `Write`, который успешно принимает записи, но падает на `flush()`.
+    struct FailingFlushWriter;
+
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush отказал"))
         }
     }
 
@@ -686,11 +923,116 @@ mod tests {
         assert!(dump_text.contains("IN stream=game"));
         assert!(dump_text.contains("len=3 hex=030038"));
 
+        assert_eq!(stats.stop_reason, StopReason::PacketLimit);
+        assert!(stats.fatal_error.is_none());
+
         let summary = stats.format_summary(&opts);
         assert!(summary.contains("packet_in=2"));
         assert!(summary.contains("packet_in"));
         let json = stats.to_json(&opts);
         assert!(json.contains("\"packet_in\":2"));
+        assert!(json.contains("\"status\":\"ok\""));
+    }
+
+    #[test]
+    fn watch_stops_on_eof_with_peer_closed() {
+        let mut transport = MockTransport {
+            peer_closed: true,
+            ..MockTransport::default()
+        };
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert_eq!(stats.stop_reason, StopReason::PeerClosed);
+        assert!(stats.fatal_error.is_none());
+    }
+
+    #[test]
+    fn watch_stops_on_duration_with_duration_elapsed() {
+        let mut transport = MockTransport::default();
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.duration_ms = Some(30);
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert_eq!(stats.stop_reason, StopReason::DurationElapsed);
+        // Фактическое время не должно превышать запрошенный дедлайн заметно
+        // (допуск на планировщик).
+        assert!(stats.elapsed_ms < 250, "elapsed_ms={}", stats.elapsed_ms);
+        assert_eq!(stats.requested_ms, Some(30));
+    }
+
+    #[test]
+    fn watch_reports_transport_error_as_fatal_not_success() {
+        let mut transport = MockTransport {
+            fatal_read: Some(5),
+            ..MockTransport::default()
+        };
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert!(stats.fatal_error.is_some());
+        let json = stats.to_json(&opts);
+        assert!(json.contains("\"status\":\"error\""));
+        assert!(json.contains("\"message\""));
+    }
+
+    #[test]
+    fn watch_reports_dump_flush_error_as_fatal() {
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 5,
+                stream: StreamKind::Game,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED,
+                raw: vec![0x03, 0x00, 0x38],
+            }
+            .encode_frame(0, 1)
+            .unwrap(),
+        );
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+
+        let mut writer = FailingFlushWriter;
+        let stats = run_watch(&mut transport, &opts, Some(&mut writer)).unwrap();
+        assert!(stats.fatal_error.is_some());
+        assert_eq!(stats.packet_in, 1);
+        assert!(stats.to_json(&opts).contains("\"status\":\"error\""));
+    }
+
+    #[test]
+    fn watch_deadline_is_not_exceeded_by_slow_send() {
+        // Задержанная запись Ping не должна растягивать окно: дедлайн остаётся
+        // общим для отправки и чтения (регресс прогона 16576, шаг 4).
+        let mut transport = MockTransport {
+            send_delay: Some(Duration::from_millis(40)),
+            ..MockTransport::default()
+        };
+        let mut opts = opts_example();
+        opts.duration_ms = Some(50);
+        opts.ping_ms = 1;
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert!(
+            stats.elapsed_ms < 400,
+            "дедлайн нарушен: elapsed_ms={}",
+            stats.elapsed_ms
+        );
+    }
+
+    #[test]
+    fn json_null_fields_when_no_hello_ack() {
+        let opts = opts_example();
+        let stats = WatchStats::default();
+        let json = stats.to_json(&opts);
+        assert!(json.contains("\"host_pid\":null"));
+        assert!(json.contains("\"protocol\":null"));
+        assert!(json.contains("\"session_id\":null"));
+        assert!(json.contains("\"stop_reason\":\"duration_elapsed\""));
+        assert!(json.contains("\"requested_ms\":null"));
     }
 
     #[test]

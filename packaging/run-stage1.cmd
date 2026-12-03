@@ -15,11 +15,17 @@ set "RUN_SCRIPT=%~dp0run-stage1.ps1"
 set "RESULT=1"
 
 rem --- Самоподъём прав -------------------------------------------------------
+rem  Без прав администратора перезапускаем себя через UAC, ДОЖИДАЕМСЯ дочернего
+rem  процесса и возвращаем его код в исходный терминал. Исходные аргументы
+rem  (`%*`, включая -DurationMs) передаются как есть одной строкой, поэтому
+rem  границы аргументов и пути с пробелами сохраняются.
 fltmc >nul 2>&1
 if errorlevel 1 (
     echo Требуются права администратора. Открываю запрос UAC...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:RUN_LAUNCHER -Verb RunAs"
-    exit /b
+    set "RUN_CHILD_ARGS=%*"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$a = @(); if ($env:RUN_CHILD_ARGS) { $a = @($env:RUN_CHILD_ARGS) }; $p = Start-Process -FilePath $env:RUN_LAUNCHER -ArgumentList $a -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+    set "RESULT=%ERRORLEVEL%"
+    goto :finish
 )
 
 if not exist "%RUN_SCRIPT%" (
@@ -35,6 +41,7 @@ echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%RUN_SCRIPT%" %*
 set "RESULT=%ERRORLEVEL%"
 
+:finish
 echo.
 if "%RESULT%"=="0" (
     echo [+] Прогон завершён. Артефакты — в папке logs этой папки комплекта.

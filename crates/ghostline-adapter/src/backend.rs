@@ -6,7 +6,7 @@
 //! на хосте; установка хуков живёт в `hook::runtime` под `cfg(windows)`.
 
 use ghostline_proto::{
-    BACKEND_MODE_ENGINE_PACKET, BACKEND_MODE_NONE, CAP_PACKET_IN, CAP_PACKET_OUT, CAP_VISIBLE_MARKER,
+    BACKEND_MODE_ENGINE_PACKET, BACKEND_MODE_NONE, CAP_PACKET_IN, CAP_VISIBLE_MARKER,
     CAP_WINDOW_EVENTS, MAX_FRAME_LEN, backend_mode_code,
 };
 
@@ -65,10 +65,17 @@ impl BackendMode {
     }
 
     /// Флаги способностей для `HelloAck` в этом режиме.
+    ///
+    /// Учёт вызова детура отправки ещё **не** даёт потребителю событий
+    /// `PacketOut` (раскладка `FOutBunch` не снята), поэтому `CAP_PACKET_OUT` в
+    /// текущей ревизии не объявляется: маска при активном бэкенде — `0x07`
+    /// (окно, маркер, `PacketIn`), без бэкенда — `0x03`. Фактическое число
+    /// полученных кадров остаётся отдельной метрикой
+    /// (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 3).
     pub fn capabilities(self) -> u32 {
         let base = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER;
         if self.hooks_engine() {
-            base | CAP_PACKET_IN | CAP_PACKET_OUT
+            base | CAP_PACKET_IN
         } else {
             base
         }
@@ -110,8 +117,10 @@ mod tests {
     fn capabilities_reflect_engine_hook() {
         assert_eq!(BackendMode::None.capabilities(), CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER);
         let caps = BackendMode::EnginePacket.capabilities();
+        assert_eq!(caps, CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN);
+        // OUT пока не объявляется: события `PacketOut` потребителю не доставляются.
+        assert_eq!(caps & ghostline_proto::CAP_PACKET_OUT, 0);
         assert_eq!(caps & CAP_PACKET_IN, CAP_PACKET_IN);
-        assert_eq!(caps & CAP_PACKET_OUT, CAP_PACKET_OUT);
         assert_eq!(caps & CAP_WINDOW_EVENTS, CAP_WINDOW_EVENTS);
     }
 

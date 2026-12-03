@@ -54,11 +54,13 @@
 4. **Наблюдать поток.**
 
    ```text
-   ghostline-probe.exe watch --pid <N> --duration-ms 60000 --dump watch-N.log
+   ghostline-probe.exe watch --pid <N> --duration-ms 60000 --json --dump watch-N.log
    ```
 
    Сводка печатается по окончании. Удобно совмещать с п. 3: сначала запустить
-   наблюдение, затем ходить по миру.
+   наблюдение, затем ходить по миру. Флаг `--json` даёт машинно-читаемый отчёт:
+   пусковой файл `run-stage1.cmd` разбирает его и сам выносит итог приёмки
+   (см. раздел 4.1).
 
 5. **Забрать два артефакта** для разбора:
    - `logs\ghostline-adapter-<PID-l2>.log` — лог адаптера (детальная диагностика
@@ -95,6 +97,7 @@ engine_hook: install done in <ms>
 ```text
 hooks: calls: recv=<R> (<r>/s) send=<S> (<s>/s)
 hooks: stream: assembled_packets=<A> resyncs=<X> sample_store_busy=<B> dt=<t>s
+hooks: published: IN=<pi> lost=<li> OUT=<po> lost=<lo>
 hooks: last recv: this=0x... data=0x... len=<L>
 hooks: last send: this=0x... bunch=0x... merge=<M> tid=<T>
 hooks: last <n> samples:
@@ -117,7 +120,35 @@ client disconnected read_err=<E> session_ms=<ms>
 транспорт probe (см. `INV-GL-27`) или неверный PID. `patch verify ...=false`
 означает, что патч не встал или был перезаписан — хук нерабочий.
 
-## 4. Сигналы и что они означают
+## 4. Итог приёмки и сигналы
+
+### 4.1. Как сценарий выносит вердикт
+
+Отчёт probe (`--json`) и лог адаптера смотрят на разные вещи. Отчёт даёт итог
+прогона: `status`, `stop_reason`, `host_pid`, `protocol`/`abi`, `elapsed_ms`,
+`connect_ms`, `close_ms`, счётчики `packet_in`/`packet_out`. Пусковой файл
+`run-stage1.ps1` сверяет `host_pid`, `protocol` и `abi` с фактическим клиентом и
+версией комплекта и применяет таблицу (чистая функция `Get-AcceptanceVerdict`,
+`INV-GL-30`):
+
+| Условие | Вердикт |
+|---|---|
+| `status != "ok"`, пропущены обязательные поля, `HelloAck` не получен | Ошибка: приёмка не выполнена |
+| `host_pid` не равен искомому PID, `protocol`/`abi` не совпали | Соединение не подтверждено |
+| `errors > 0` или `decode_errors > 0`, либо `stop_reason != duration_elapsed` | Прогон неполный |
+| Бит `CAP_PACKET_IN`/`CAP_PACKET_OUT` снят | Направление не поддерживается этой сборкой |
+| Возможность объявлена, но `packet_in`/`packet_out` = 0 за окно | «Получено 0»: по направлению — провал |
+| Всё по времени, PID/версии и дамп подтверждены, оба направления дали байты | Приёмка пройдена |
+
+Функция проверяется на фиксированных данных: `.\run-stage1.ps1 -SelfTest`.
+
+Каждый прогон привязывается к сборке: в начале `logs\run-<...>.log` печатаются
+`run_id`, версия/ревизия из `BUILD-INFO.txt` и SHA-256 `ghostline-probe.exe` и
+`ghostline_adapter_x86.dll` (`INV-GL-31`). Если `already_attached=1`, хеш файла
+на диске **не** описывает уже загруженный экземпляр DLL — это отмечается в
+журнале.
+
+### 4.2. Сигналы и что они означают
 
 | Наблюдение | Вывод | Действие |
 |---|---|---|
@@ -126,8 +157,10 @@ client disconnected read_err=<E> session_ms=<ms>
 | `recv=0` при подтверждённой живой сессии и активных действиях | Адрес тела приёма неверен либо слой не вызывается | Проверить RVA `ReceivedRawPacket` (`07` §7.3), повторить |
 | `recv>0`, но `assembled_packets=0` и `resyncs>0` | Байты не L2-поток (не тот слой, ещё зашифровано) | Разобрать `prefix` сэмпла руками; проверить, что это `[u16 len][opcode]` |
 | `assembled_packets>0`, `prefix` выглядит как `len opcode ...` | **Слой верный**: снимаем plaintext приёма | Зафиксировать в `ls-x10-hooks.md` |
+| `recv_calls>0`, но `published IN=0` | Детур приёма вызывается, кадры до `probe` не доходят | Прислать лог: разобрать кольцо/канал |
 | `send>0` | Тело `SendRawBunch` угадано верно, детур вызывается | Раскладка `bunch` — следующий шаг |
 | `send=0` при активной отправке | Неверное тело отправки или другой путь исходящих | Проверить RVA `SendRawBunch` |
+| `lost>0` | Наблюдения теряются (кольцо занято или кадр не влез) | Сообщить; не критично для вердикта |
 | `sample_store_busy>0` | Кольцо диагностики не успевает | Увеличить `SAMPLE_CAPACITY`, не влияет на основное кольцо |
 | `error=... profile check failed` | SHA-256 `l2.exe`/`Engine.dll` не совпал с профилем | Обновить хеши в `ls-x10-hooks.md`, если сборка клиента иная |
 
@@ -153,9 +186,12 @@ client disconnected read_err=<E> session_ms=<ms>
 Минимальный набор для решения о следующем шаге:
 
 1. Строки установки хука из `logs\ghostline-adapter-<pid>.log` (база, IAT, прологи).
-2. Несколько секунд снимков `hooks:` — чтобы видеть `recv`/`send`/`assembled`/`resyncs`.
+2. Несколько секунд снимков `hooks:` — чтобы видеть `recv`/`send`/`assembled`/`resyncs`
+   и `published IN/OUT` (накопительные).
 3. `watch-<N>.log` — байты `PacketIn`/`PacketOut`.
-4. Описание выполненных в игре действий с отметками времени.
+4. `logs\run-<дата-время>.log` — журнал прогона: версия/ревизия комплекта, SHA-256
+   бинарников, итог приёмки.
+5. Описание выполненных в игре действий с отметками времени.
 
 По этим данным мы либо подтверждаем слой и переходим к `SendPacket`, либо
 уточняем RVA/слой и повторяем прогон.

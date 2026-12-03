@@ -88,6 +88,19 @@ Get-FileHash .\ghostline-ctl.exe, .\ghostline-loader-x86.exe, .\ghostline_adapte
 сценария) и `logs\watch-<дата-время>.log` (дамп байтов от probe). Повторный
 запуск создаёт новые файлы, поэтому результаты обоих прогонов сохраняются.
 
+В конце журнала сценарий печатает **итог приёмки**: подтверждено ли соединение
+(совпадение PID и версий), завершилось ли наблюдение по времени, поддержаны ли
+направления и пришли ли по ним пакеты с байтами. Коды выхода `run-stage1.cmd`:
+
+| Код | Значение |
+|---|---|
+| `0` | Прогон состоялся; при `engine_packet` — оба направления подтверждены либо это диагностический режим |
+| `2` | Клиент `l2.exe` не найден |
+| `3` | `attach` не удался |
+| `4` | Канал не поднялся (`pipe_ready!=1`) |
+| `5` | Ошибка `probe`, повреждённый отчёт или приёмка не пройдена |
+| `6` | В папке комплекта не хватает файлов |
+
 ### 3B. Вручную, по шагам
 
 Все команды выполняются **из папки комплекта** в `cmd.exe` или PowerShell,
@@ -165,8 +178,12 @@ ghostline-ctl.exe status --pid <PID>
 (шаг, удар по NPC, открытие инвентаря, смена локации) — каждое действие меняет поток.
 
 ```text
-ghostline-probe.exe watch --pid <PID> --duration-ms 60000 --dump watch.log
+ghostline-probe.exe watch --pid <PID> --duration-ms 60000 --json --dump watch.log
 ```
+
+Флаг `--json` удобен тем, что итог можно разобрать машинно (его использует
+пусковой файл). Ключевое поле — `stop_reason`: `duration_elapsed` означает, что
+окно выдержано целиком.
 
 Параметры:
 
@@ -179,26 +196,41 @@ ghostline-probe.exe watch --pid <PID> --duration-ms 60000 --dump watch.log
 | `--ping-ms <MS>` | период `Ping` для RTT; `0` — не пинговать | 1000 |
 | `--json` | итоговая сводка одним JSON | обычный текст |
 
-**Что должны получить** (пример):
+**Что должны получить** (пример для **текущей** сборки):
 
 ```text
 probe: watch pid=12345
-hello_ack: protocol=1 abi=1 caps=0x0000000f(window|marker|packet_in|packet_out) host_pid=12345 generation=1 session=0a1b2c3d hwnd=0x123456
-traffic: packet_in=812 (41230 байт) packet_out=240 (9800 байт)
+hello_ack: protocol=1 abi=1 caps=0x00000007(window|marker|packet_in) host_pid=12345 generation=1 session=0a1b2c3d hwnd=0x123456
+traffic: packet_in=812 (41230 байт) packet_out=0 (0 байт)
 events: window=0 session=0 pings=57 pongs=57 rtt_ms=3
 errors: errors=0 decode_errors=0
+run: stop_reason=duration_elapsed requested_ms=60000 elapsed_ms=60012 connect_ms=0 close_ms=417
 last 8 packets:
    IN t=1203 stream=game flags=0x01 len=11 prefix=0b00...
-  OUT t=1204 stream=game flags=0x01 len=5 prefix=050001...
 dump=watch.log
 ```
 
 Ключевое здесь:
 
-- `hello_ack` получен, `caps` содержит `packet_in` и `packet_out` — адаптер реально
-  несёт игровой бэкенд.
-- `packet_in` и `packet_out` растут при действиях в игре — хук работает.
+- `hello_ack` получен — адаптер отвечает.
+- `caps=0x00000007` (`window|marker|packet_in`) — маска **текущей** ревизии: без
+  активного хука она равна `0x00000003`. Исходящее направление (`packet_out`)
+  пока **не объявляется** как возможность: раскладка `FOutBunch` не снята
+  (см. раздел 5 и `docs/stage1/11-watch-acceptance-fix-plan.md`). Если в
+  наблюдении мелькнут исходящие байты — это опытное наблюдение, а не гарантия.
+- `packet_in` растёт при действиях в игре — хук приёма работает.
+- `run: stop_reason=duration_elapsed` — наблюдение завершилось **по времени**, а
+  не по обрыву канала. `elapsed_ms` близко к `requested_ms`: окно выдержано.
+  Другие значения `stop_reason`: `packet_limit` (достигнут `--max-packets`),
+  `peer_closed` (канал закрылся раньше — прогон неполный).
 - `rtt_ms` — задержка `Ping`/`Pong` до канала (не до игрового сервера).
+
+Когда исходящее направление объявляется (маска `0x0000000f`), в сводке также
+растёт `packet_out`, а `caps` содержит `packet_out`.
+
+Если `status=error` (видно в JSON-режиме) — значит, прогон завершился
+неустранимой ошибкой транспорта или записи дампа; код процесса при этом
+ненулевой. Такой прогон нельзя считать состоявшимся.
 
 Режим `watch` **ничего не отправляет в игру** (кроме `Hello`/`Ping`) — это
 безопасное наблюдение.
@@ -220,6 +252,10 @@ dump=watch.log
 1. **Дамп probe** — `logs\watch-<дата-время>.log`. По строке на пакет:
    `t=<мс> IN|OUT stream=game flags=0xNN len=N hex=<байты>`.
 2. **Журнал прогона** — `logs\run-<дата-время>.log`: весь вывод шагов сценария.
+   В начале журнала печатаются `run_id`, версия и ревизия сборки из
+   `BUILD-INFO.txt`, а также SHA-256 рабочих файлов (`ghostline-probe.exe`,
+   `ghostline_adapter_x86.dll`). По ним прогон привязывается к конкретной сборке:
+   если дистрибутив менялся между прогонами, это видно сразу.
 3. **Лог адаптера** — `logs\ghostline-adapter-<PID-l2>.log` рядом с комплектом
    (адаптер получает каталог логов от `ghostline-ctl`). Здесь детальная
    диагностика хука. Запасная копия той же записи — в
@@ -264,11 +300,23 @@ client disconnected read_err=<E> session_ms=<ms>
 ```text
 hooks: calls: recv=<R> (<r>/s) send=<S> (<s>/s)
 hooks: stream: assembled_packets=<A> resyncs=<X> sample_store_busy=<B> dt=<t>s
+hooks: published: IN=<pi> lost=<li> OUT=<po> lost=<lo>
 hooks: last recv: this=0x... data=0x... len=<L>
 hooks: last send: this=0x... bunch=0x... merge=<M> tid=<T>
 hooks: last <n> samples:
 hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 ```
+
+Счётчики накопительные (за всё время процесса). Строка `published` показывает,
+сколько кадров каждого направления **дошло до probe** и сколько потеряно:
+
+- `recv_calls`/`send_calls` — сколько раз вызван детур приёма/отправки;
+- `assembled_packets` — сколько целых пакетов нарезано из принятого потока;
+- `published: IN`/`OUT` — сколько кадров ушло в канал (именно это видит `probe`);
+- `lost` — сколько наблюдений потеряно (кольцо занято или кадр не влез).
+
+Разрыв между `recv_calls`, `assembled_packets` и `published IN` — ключ к
+диагностике: он показывает, на какой границе теряются события.
 
 ---
 
@@ -285,6 +333,9 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 | `assembled_packets>0`, `prefix` вида `len opcode ...` | **Слой верный**: хук снимает plaintext приёма. | Это цель прогона. |
 | `send>0` | Адрес тела `SendRawBunch` верен, детур вызывается. | Раскладка отправки — следующий шаг. |
 | `send=0` при активной отправке | Неверное тело отправки или другой путь исходящих. | Прислать лог. |
+| `recv_calls>0`, но `assembled_packets=0` | Детур приёма вызывается, но поток не похож на L2. | Прислать `prefix` из сэмплов. |
+| `published: IN=0` при `recv_calls>0` | Детур вызывается, но кадры не доходят до `probe`. | Прислать лог: разберём кольцо/канал. |
+| `lost>0` | Наблюдения теряются (кольцо занято или кадр не влез). | Не критично; сообщить. |
 | `sample_store_busy>0` | Кольцо диагностики не успевает. | Не критично; сообщить. |
 
 «Правдоподобный префикс» = первые два байта — длина пакета (совпадает с числом
@@ -345,7 +396,13 @@ hooks:   #<seq>  IN t=...ms tid=... declared=<D> prefix=<hex>
 
 ### `probe`: `caps=...` без `packet_in`
 Адаптер поднял канал, но **без** хука движка (профиль не совпал или база не
-определилась). Тогда `PacketIn`/`PacketOut` не придут. Смотрите лог адаптера.
+определилась). Тогда `PacketIn` не придёт. Смотрите лог адаптера.
+
+### `probe`: `caps=0x00000007` без `packet_out`
+Это **норма** для текущей сборки: исходящее направление ещё не объявляется как
+возможность (раскладка `FOutBunch` не снята), поэтому приёмка по `engine_packet`
+закономерно не проходит по исходящим. См. раздел 5 и
+`docs/stage1/11-watch-acceptance-fix-plan.md`.
 
 ### Игра вылетела или зависла при `attach`
 Не продолжайте серию: закройте `l2.exe`. Пришлите `logs\ghostline-adapter-<pid>.log`
