@@ -61,6 +61,10 @@ fn run(opts: &Options) -> Result<bool, String> {
         opts.run_id.as_deref().unwrap_or("-")
     )
     .map_err(|err| format!("запись заголовка дампа {}: {err}", opts.dump.display()))?;
+    // Сбрасываем заголовок на диск сразу: оборванный прогон должен оставлять
+    // доказательство создания файла, а не пустой файл из буфера.
+    dump.flush()
+        .map_err(|err| format!("сброс заголовка дампа {}: {err}", opts.dump.display()))?;
 
     // Внешние монотонные часы вокруг наблюдения (шаг 7.4 плана 12).
     let watch_started = Instant::now();

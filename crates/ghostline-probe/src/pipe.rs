@@ -60,6 +60,11 @@ pub fn classify_read_error(err: u32) -> ReadOutcome {
 pub const ERROR_NO_DATA: u32 = 232;
 pub const ERROR_IO_PENDING: u32 = 997;
 pub const ERROR_IO_INCOMPLETE: u32 = 996;
+/// Операция отменена через `CancelIoEx` — это штатный исход истечения дедлайна,
+/// а не ошибка канала.
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+/// `CancelIoEx` не нашёл ожидающей операции: она уже завершилась.
+pub const ERROR_NOT_FOUND: u32 = 1168;
 
 /// Переносимый исход одной overlapped-операции (шаг 7.1 плана 12).
 ///
@@ -107,7 +112,8 @@ pub fn classify_start(started: bool, transferred: u32, error: u32) -> StartOutco
 /// Таблица: успех после ожидания; ошибка ожидания; отказ самого ожидания
 /// (`wait_error`); истечение дедлайна с **подтверждённой отменой**; успех,
 /// пришедший одновременно с запросом отмены (`cancel_ok` — кадр нельзя терять,
-/// в том числе нулевой = EOF).
+/// в том числе нулевой = EOF); прочая ошибка после запроса отмены не выдаётся
+/// за штатный таймаут.
 pub fn classify_completion(
     timed_out: bool,
     wait_error: u32,
@@ -129,9 +135,12 @@ pub fn classify_completion(
         };
     }
     if cancel_ok {
-        OverlappedOutcome::Transfer(cancel_bytes)
-    } else {
+        return OverlappedOutcome::Transfer(cancel_bytes);
+    }
+    if after_error == ERROR_OPERATION_ABORTED {
         OverlappedOutcome::TimedOut
+    } else {
+        OverlappedOutcome::OsError(after_error)
     }
 }
 
@@ -256,9 +265,10 @@ mod imp {
     /// Один overlapped-вызов с собственным событием и стабильным `OVERLAPPED`.
     ///
     /// Возвращает переносимый [`OverlappedOutcome`]. При истечении дедлайна
-    /// операция отменяется через `CancelIoEx` и **дожидается результата** через
-    /// `GetOverlappedResult(..., wait=TRUE)`: незавершённых операций к моменту
-    /// освобождения буфера не остаётся, ошибка 996 не возникает. Успех,
+    /// операция **сначала** отменяется через `CancelIoEx` и только затем
+    /// дожидается результата через `GetOverlappedResult(..., wait=TRUE)`:
+    /// незавершённых операций к моменту освобождения буфера не остаётся,
+    /// ошибка 996 не возникает, а молчащий канал не блокирует поток. Успех,
     /// пришедший одновременно с отменой, распознаётся отдельно и не теряет
     /// прочитанное сообщение (шаг 7.1).
     unsafe fn overlapped_io(
@@ -302,18 +312,29 @@ mod imp {
                 } else {
                     unsafe { GetLastError() }
                 };
+
+                // Отмена строго до чтения результата: `GetOverlappedResult` с
+                // `bWait=TRUE` ждёт завершения операции, и на молчащем канале
+                // без `CancelIoEx` наблюдение зависает за дедлайном.
+                if timed_out {
+                    let cancel_ok = unsafe { CancelIoEx(handle, &mut overlapped) } != 0;
+                    let cancel_error = unsafe { GetLastError() };
+                    if !cancel_ok && cancel_error != ERROR_NOT_FOUND {
+                        // Отмена не принята. Документированы только «операции
+                        // уже нет» и «дескриптор закрыт», поэтому незавершённой
+                        // операции здесь быть не может и ждать нечего.
+                        unsafe { CloseHandle(event) };
+                        return OverlappedOutcome::OsError(cancel_error);
+                    }
+                }
+
                 let mut done = 0_u32;
                 let after_ok = wait_error == 0
                     && unsafe { GetOverlappedResult(handle, &mut overlapped, &mut done, 1) } != 0;
                 let after_error = unsafe { GetLastError() };
-                if timed_out {
-                    unsafe { CancelIoEx(handle, &mut overlapped) };
-                }
-                let mut cancel_bytes = 0_u32;
-                let cancel_ok = timed_out
-                    && unsafe {
-                        GetOverlappedResult(handle, &mut overlapped, &mut cancel_bytes, 1)
-                    } != 0;
+                // Кадр, пришедший одновременно с отменой, не теряется: успешный
+                // `GetOverlappedResult` после `CancelIoEx` отдаёт его байты.
+                let cancel_ok = timed_out && after_ok;
                 classify_completion(
                     timed_out,
                     wait_error,
@@ -321,7 +342,7 @@ mod imp {
                     done,
                     after_error,
                     cancel_ok,
-                    cancel_bytes,
+                    done,
                 )
             }
         };
@@ -339,7 +360,19 @@ mod imp {
         /// Открывает уже созданный пайп адаптера, ожидая его готовности до
         /// `ready_timeout`. Дескриптор — overlapped, операции отменяемы.
         pub fn connect(pid: u32, ready_timeout: Duration) -> io::Result<Self> {
-            let name = pipe_name(pid);
+            Self::connect_named(&pipe_name(pid), pid, ready_timeout)
+        }
+
+        /// Открывает конкретное имя пайпа и сверяет PID его сервера.
+        ///
+        /// Отдельный вход нужен тестам на настоящем Named Pipe: они поднимают
+        /// собственный сервер в процессе теста и не могут использовать имя,
+        /// привязанное к PID клиента.
+        fn connect_named(
+            name: &str,
+            expected_server_pid: u32,
+            ready_timeout: Duration,
+        ) -> io::Result<Self> {
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let timeout_ms = ready_timeout.as_millis().min(u32::MAX as u128) as u32;
             if unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) } == 0 {
@@ -380,9 +413,8 @@ mod imp {
             // l2, для которого создан пайп. Чужой PID ОС — явный отказ до учёта
             // событий (шаг 6.1 плана 12).
             let mut server_pid = 0_u32;
-            let owner_ok =
-                unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) != 0 };
-            if !owner_ok || server_pid != pid {
+            let owner_ok = unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) != 0 };
+            if !owner_ok || server_pid != expected_server_pid {
                 let os_err = if owner_ok {
                     0
                 } else {
@@ -392,8 +424,8 @@ mod imp {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "pipe owner mismatch: ожидался server_pid={pid}, получен {server_pid} \
-                         (owner_ok={owner_ok}, err={os_err})"
+                        "pipe owner mismatch: ожидался server_pid={expected_server_pid}, \
+                         получен {server_pid} (owner_ok={owner_ok}, err={os_err})"
                     ),
                 ));
             }
@@ -451,6 +483,187 @@ mod imp {
     impl Drop for PipeTransport {
         fn drop(&mut self) {
             unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// Проверки на настоящем Named Pipe (Windows).
+    ///
+    /// Хостовые тесты таблицы исходов не видят главный риск: молчащий сервер
+    /// и `GetOverlappedResult(wait=TRUE)` до отмены. Здесь сервер создаётся в
+    /// том же процессе и ничего не пишет, поэтому `recv` обязан вернуть
+    /// `TimedOut`, а не ждать данных (шаг 7.2 плана 12).
+    #[cfg(test)]
+    mod pipe_deadline_tests {
+        use super::*;
+        use crate::Transport;
+        use ghostline_proto::MAX_FRAME_LEN;
+        use std::ffi::c_void;
+        use std::io;
+        use std::ptr;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
+        const PIPE_WAIT: u32 = 0x0000_0000;
+        const ERROR_PIPE_CONNECTED: u32 = 535;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                max_instances: u32,
+                out_buffer_size: u32,
+                in_buffer_size: u32,
+                default_timeout: u32,
+                security_attributes: *mut c_void,
+            ) -> isize;
+            fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
+        }
+
+        static NEXT_PIPE_ID: AtomicU32 = AtomicU32::new(0);
+
+        /// Поднимает сервер в текущем процессе и подключает к нему настоящий
+        /// транспорт. Если задан `payload`, сервер отправит его через
+        /// `send_after` после подключения; иначе канал останется молчащим.
+        fn connect_test_pipe(
+            payload: Option<Vec<u8>>,
+            send_after: Duration,
+        ) -> (PipeTransport, mpsc::Sender<()>, thread::JoinHandle<()>) {
+            let id = NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!(r"\\.\pipe\ghostline-test-{}-{id}", std::process::id());
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let server_name = name.clone();
+
+            let server = thread::spawn(move || {
+                let wide: Vec<u16> = server_name
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = unsafe {
+                    CreateNamedPipeW(
+                        wide.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                        1,
+                        MAX_FRAME_LEN as u32,
+                        MAX_FRAME_LEN as u32,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let _ = ready_tx.send(true);
+                let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+                let connect_error = unsafe { GetLastError() };
+                if connected == 0 && connect_error != ERROR_PIPE_CONNECTED {
+                    // Соединение не установилось: клиент ниже получит ошибку
+                    // вместо тестовых данных.
+                    unsafe { CloseHandle(handle) };
+                    return;
+                }
+
+                if let Some(data) = payload {
+                    thread::sleep(send_after);
+                    let mut written = 0_u32;
+                    unsafe {
+                        WriteFile(
+                            handle,
+                            data.as_ptr(),
+                            data.len() as u32,
+                            &mut written,
+                            ptr::null_mut(),
+                        );
+                    }
+                }
+
+                // Держим соединение открытым, пока тест не закончит чтение.
+                let _ = stop_rx.recv_timeout(Duration::from_secs(10));
+                unsafe { CloseHandle(handle) };
+            });
+
+            assert_eq!(
+                ready_rx.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "тестовый сервер не создал Named Pipe"
+            );
+            let transport =
+                PipeTransport::connect_named(&name, std::process::id(), Duration::from_secs(5))
+                    .expect("клиент не подключился к тестовому Named Pipe");
+            (transport, stop_tx, server)
+        }
+
+        /// Выполняет `recv` в отдельном потоке и ограничивает ожидание теста.
+        /// Регресс «завис на дедлайне» должен упасть, а не повесить набор.
+        fn recv_with_watchdog(
+            mut transport: PipeTransport,
+            deadline: Instant,
+        ) -> (io::Result<Vec<u8>>, Duration) {
+            let (tx, rx) = mpsc::channel();
+            let started = Instant::now();
+            let worker = thread::spawn(move || {
+                let mut out = Vec::new();
+                let result = transport.recv(&mut out, Some(deadline)).map(|_| out);
+                let _ = tx.send(result);
+            });
+            let result = match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("recv не вернулся за 5 с — дедлайн не отменяет операцию");
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("поток recv завершился без результата");
+                }
+            };
+            let _ = worker.join();
+            (result, started.elapsed())
+        }
+
+        #[test]
+        fn recv_returns_timeout_on_silent_pipe() {
+            let (transport, stop, server) = connect_test_pipe(None, Duration::ZERO);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let (result, elapsed) = recv_with_watchdog(transport, deadline);
+
+            let err = result.expect_err("молчащий канал не должен отдавать данные");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                elapsed >= Duration::from_millis(150),
+                "recv завершился раньше дедлайна: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "recv не уложился в дедлайн: {elapsed:?}"
+            );
+
+            let _ = stop.send(());
+            let _ = server.join();
+        }
+
+        #[test]
+        fn recv_delivers_message_from_real_pipe() {
+            let payload = b"ghostline-frame".to_vec();
+            let (transport, stop, server) =
+                connect_test_pipe(Some(payload.clone()), Duration::from_millis(20));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (result, elapsed) = recv_with_watchdog(transport, deadline);
+
+            assert_eq!(result.expect("кадр не прочитан"), payload);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "чтение кадра не уложилось в окно: {elapsed:?}"
+            );
+
+            let _ = stop.send(());
+            let _ = server.join();
         }
     }
 }
@@ -551,6 +764,12 @@ mod tests {
         assert_eq!(
             classify_completion(true, 0, true, 0, 0, true, 0),
             OverlappedOutcome::Transfer(0)
+        );
+        // Дедлайн, но после отмены пришла не ERROR_OPERATION_ABORTED:
+        // такую ошибку нельзя выдавать за штатный таймаут.
+        assert_eq!(
+            classify_completion(true, 0, false, 0, 87, false, 0),
+            OverlappedOutcome::OsError(87)
         );
     }
 }

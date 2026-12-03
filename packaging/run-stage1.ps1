@@ -372,6 +372,11 @@ function Invoke-SelfTest {
     $cases += [pscustomobject]@{ Name = 'код дочернего процесса 9';
         Expect = $false; Probe = $positive; Pid = 7136; Mode = 'engine_packet';
         Dump = $dumpData; RequestedMs = 60000; Child = 9 }
+    # Сторожевой таймаут пускового сценария: процесс остановлен, отчёт может
+    # выглядеть полным, но приёмка обязана провалиться.
+    $cases += [pscustomobject]@{ Name = 'probe остановлен по сторожевому таймауту';
+        Expect = $false; Probe = $positive; Pid = 7136; Mode = 'engine_packet';
+        Dump = $dumpData; RequestedMs = 60000; Child = 124 }
 
     # --- Расхождение фактической длительности -----------------------------
     $short = $fixture7136 -replace '"elapsed_ms": 60007', '"elapsed_ms": 1'
@@ -539,22 +544,57 @@ function Invoke-Bundle {
     [pscustomobject]@{ Code = $code; Output = @($output) }
 }
 
-# Запускает программу, сохраняя stdout и stderr раздельно (требуется для разбора
-# JSON). Возвращает код выхода и оба потока.
-function Invoke-BundleCapture {
-    param([string]$Exe, [string[]]$StepArgs)
+# Собирает командную строку для Start-Process: аргументы с пробелами или
+# кавычками должны дойти до дочернего процесса без потери границ.
+function Format-ProcessArguments {
+    param([string[]]$Arguments)
+    ($Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+}
+
+# Запускает программу с ограничением времени, сохраняя stdout и stderr раздельно.
+# Зависший наблюдатель не должен вешать весь приёмочный прогон: по таймауту
+# процесс останавливается, а вызывающий код получает код 124 и признак TimedOut.
+function Invoke-BundleCaptureWithTimeout {
+    param([string]$Exe, [string[]]$StepArgs, [int]$TimeoutMs)
     Write-Log (">> {0} {1}" -f $Exe, ($StepArgs -join ' '))
     $outFile = Join-Path $env:TEMP ('ghostline-out-' + [guid]::NewGuid().ToString('N') + '.txt')
     $errFile = Join-Path $env:TEMP ('ghostline-err-' + [guid]::NewGuid().ToString('N') + '.txt')
-    & (Join-Path $root $Exe) @StepArgs 1> $outFile 2> $errFile
-    $code = $LASTEXITCODE
+
+    $process = $null
+    try {
+        $process = Start-Process -FilePath (Join-Path $root $Exe) `
+            -ArgumentList (Format-ProcessArguments $StepArgs) `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+            -NoNewWindow -PassThru
+    }
+    catch {
+        Write-Log ('[!] Не удалось запустить {0}: {1}' -f $Exe, $_.Exception.Message)
+    }
+
+    $timedOut = $false
+    $code = 1
+    if ($null -ne $process) {
+        $timedOut = -not $process.WaitForExit($TimeoutMs)
+        if ($timedOut) {
+            Write-Log ('[!] {0} не завершился за {1} мс — процесс остановлен' -f $Exe, $TimeoutMs)
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            [void]$process.WaitForExit(5000)
+            $code = 124
+        }
+        else {
+            $code = $process.ExitCode
+        }
+    }
+
     $stdout = if (Test-Path -LiteralPath $outFile) { @(Get-Content -LiteralPath $outFile) } else { @() }
     $stderr = if (Test-Path -LiteralPath $errFile) { @(Get-Content -LiteralPath $errFile) } else { @() }
     Remove-Item -LiteralPath $outFile, $errFile -ErrorAction SilentlyContinue
     foreach ($line in $stdout) { Write-Host $line; Add-Content -LiteralPath $log -Value $line }
     foreach ($line in $stderr) { Write-Host $line; Add-Content -LiteralPath $log -Value $line }
     Write-Log ('<< exit code {0}' -f $code)
-    [pscustomobject]@{ Code = $code; Stdout = $stdout; Stderr = $stderr }
+    [pscustomobject]@{ Code = $code; Stdout = $stdout; Stderr = $stderr; TimedOut = $timedOut }
 }
 
 Write-Log ('ghostline: приёмочный прогон этапа 1; каталог комплекта {0}' -f $root)
@@ -655,10 +695,17 @@ Write-Host 'Наблюдение включится сразу после наж
 Write-Host ('сколько указано параметром -DurationMs (сейчас {0} мс).' -f $DurationMs)
 [void](Read-Host 'Нажмите Enter, чтобы начать наблюдение')
 
-$probe = Invoke-BundleCapture 'ghostline-probe.exe' @(
+# Запас на подключение и закрытие: приёмка всё равно отдельно проверяет окно,
+# а сторож не даёт зависшему probe удержать весь прогон.
+$probeWatchdogMs = $DurationMs + 30000
+$probe = Invoke-BundleCaptureWithTimeout 'ghostline-probe.exe' @(
     'watch', '--pid', "$clientPid", '--duration-ms', "$DurationMs", '--json', '--dump', $probeDump,
     '--run-id', $runId
-)
+) -TimeoutMs $probeWatchdogMs
+if ($probe.TimedOut) {
+    Write-Log ('[!] Наблюдатель не завершился за {0} мс (запрошено {1} мс) и был остановлен.' -f `
+        $probeWatchdogMs, $DurationMs)
+}
 
 # Разбор JSON выполняем строго: повреждённый или пропущенный обязательный отчёт
 # не должен молча превращаться в ноль.
