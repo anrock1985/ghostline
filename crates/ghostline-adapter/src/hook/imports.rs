@@ -39,36 +39,47 @@ pub struct ImportSlot {
     pub function: Option<String>,
 }
 
-/// Перечисляет все слоты импорта PE32-образа.
+/// Один дескриптор импорта PE32-образа с раскрытыми RVA таблиц.
 ///
-/// Нужен сокетной линии диагностики: она ищет слоты, указывающие на
-/// `ws2_32!recv/send/select/WSAAsyncSelect`, **во всех модулях** процесса, а не
-/// только в `Engine.dll` (`INV-GL-40`). Ошибка разбора на любом шаге завершает
-/// перечисление без паники: неполный список безопаснее падения.
-pub fn import_slots<M: ImageMemory>(memory: &M) -> Vec<ImportSlot> {
-    let mut slots = Vec::new();
+/// `original_thunks_rva == 0` означает **bound import**: имена импортов в образе
+/// отсутствуют, а `first_thunk_rva` (IAT) содержит уже разрешённые адреса
+/// функций. Так устроена `Engine.dll` (`docs/stage1/07-static-results.md` §7.2),
+/// поэтому поиск слота по имени для неё невозможен в принципе.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportDescriptor {
+    module: String,
+    original_thunks_rva: u32,
+    first_thunk_rva: u32,
+}
+
+/// Перебирает дескрипторы импорта PE32-образа.
+///
+/// Ошибка разбора на любом шаге прекращает обход без паники: неполный список
+/// безопаснее падения.
+fn import_descriptors<M: ImageMemory>(memory: &M) -> Vec<ImportDescriptor> {
+    let mut descriptors = Vec::new();
     let Some(pe_offset) = read_u32(memory, 0x3C) else {
-        return slots;
+        return descriptors;
     };
     if read_u32(memory, pe_offset) != Some(PE_SIGNATURE) {
-        return slots;
+        return descriptors;
     }
     let Some(optional_header) = pe_offset.checked_add(4).and_then(|v| v.checked_add(20)) else {
-        return slots;
+        return descriptors;
     };
     if read_u16(memory, optional_header) != Some(PE32_MAGIC) {
-        return slots;
+        return descriptors;
     }
     let Some(directories) = optional_header.checked_add(OPTIONAL_HEADER_DATA_DIRECTORIES) else {
-        return slots;
+        return descriptors;
     };
     let Some(import_rva) =
         read_u32(memory, directories.wrapping_add(IMAGE_DIRECTORY_ENTRY_IMPORT * 8))
     else {
-        return slots;
+        return descriptors;
     };
     if import_rva == 0 {
-        return slots;
+        return descriptors;
     }
 
     for descriptor_index in 0..MAX_DESCRIPTORS {
@@ -89,12 +100,28 @@ pub fn import_slots<M: ImageMemory>(memory: &M) -> Vec<ImportSlot> {
         if original_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
             break;
         }
-        let module_name = read_c_string(memory, name_rva).unwrap_or_default();
-        let thunks = if original_first_thunk != 0 {
-            original_first_thunk
-        } else {
-            first_thunk
-        };
+        descriptors.push(ImportDescriptor {
+            module: read_c_string(memory, name_rva).unwrap_or_default(),
+            original_thunks_rva: original_first_thunk,
+            first_thunk_rva: first_thunk,
+        });
+    }
+    descriptors
+}
+
+/// Перечисляет слоты импорта PE32-образа, у которых есть таблица имён
+/// (`OriginalFirstThunk != 0`).
+///
+/// Для **bound import** (`OriginalFirstThunk == 0`) список будет пуст: имён в
+/// образе нет. В этом случае слот ищется по значению через
+/// [`find_import_slot_by_value`].
+pub fn import_slots<M: ImageMemory>(memory: &M) -> Vec<ImportSlot> {
+    let mut slots = Vec::new();
+    for descriptor in import_descriptors(memory) {
+        let thunks = descriptor.original_thunks_rva;
+        if thunks == 0 {
+            continue;
+        }
         for entry_index in 0..MAX_THUNKS {
             let Some(thunk_rva) = thunks.checked_add(entry_index as u32 * 4) else {
                 break;
@@ -111,12 +138,15 @@ pub fn import_slots<M: ImageMemory>(memory: &M) -> Vec<ImportSlot> {
             } else {
                 read_import_name(memory, thunk & 0x7FFF_FFFF)
             };
-            let Some(slot_rva) = first_thunk.checked_add(entry_index as u32 * 4) else {
+            let Some(slot_rva) = descriptor
+                .first_thunk_rva
+                .checked_add(entry_index as u32 * 4)
+            else {
                 break;
             };
             slots.push(ImportSlot {
                 slot_rva,
-                module: module_name.clone(),
+                module: descriptor.module.clone(),
                 function,
             });
         }
@@ -124,10 +154,12 @@ pub fn import_slots<M: ImageMemory>(memory: &M) -> Vec<ImportSlot> {
     slots
 }
 
-/// RVA слота `FirstThunk` для `module!function` в PE32-образе.
+/// RVA слота `FirstThunk` для `module!function` в PE32-образе по имени.
 ///
 /// Возвращает именно адрес ячейки IAT, а не адрес функции: по нему
-/// подменяется указатель, и сохраняется исходное значение.
+/// подменяется указатель, и сохраняется исходное значение. Работает только
+/// когда в образе есть таблица имён импорта; для bound import используйте
+/// [`find_import_slot_by_value`].
 pub fn find_import_slot<M: ImageMemory>(memory: &M, module: &str, function: &str) -> Option<u32> {
     import_slots(memory)
         .into_iter()
@@ -139,6 +171,47 @@ pub fn find_import_slot<M: ImageMemory>(memory: &M, module: &str, function: &str
                     .is_some_and(|name| name.eq_ignore_ascii_case(function))
         })
         .map(|slot| slot.slot_rva)
+}
+
+/// RVA слота IAT модуля `module`, чьё **разрешённое значение** равно `target`.
+///
+/// Нужен для **bound import** (`OriginalFirstThunk == 0`), когда имён в образе
+/// нет и слот нельзя найти по имени: тогда IAT уже содержит адрес функции, и
+/// слот опознаётся по совпадению с адресом, который вернул `GetProcAddress`
+/// (`INV-GL-40`). Значение читается как абсолютный адрес в адресном
+/// пространстве процесса.
+pub fn find_import_slot_by_value<M: ImageMemory>(
+    memory: &M,
+    module: &str,
+    target: u32,
+) -> Option<u32> {
+    if target == 0 {
+        return None;
+    }
+    for descriptor in import_descriptors(memory) {
+        if !descriptor.module.eq_ignore_ascii_case(module) {
+            continue;
+        }
+        for entry_index in 0..MAX_THUNKS {
+            let Some(slot_rva) = descriptor
+                .first_thunk_rva
+                .checked_add(entry_index as u32 * 4)
+            else {
+                break;
+            };
+            let Some(value) = read_u32(memory, slot_rva) else {
+                break;
+            };
+            // IAT завершается нулевым указателем.
+            if value == 0 {
+                break;
+            }
+            if value == target {
+                return Some(slot_rva);
+            }
+        }
+    }
+    None
 }
 
 fn read_u16<M: ImageMemory>(memory: &M, rva: u32) -> Option<u16> {
@@ -258,5 +331,86 @@ mod tests {
         let bytes = vec![0_u8; 0x10];
         let image = SyntheticImage { bytes };
         assert_eq!(find_import_slot(&image, "ws2_32.dll", "recv"), None);
+    }
+
+    /// Синтетический PE32-образ с **bound import**: у дескриптора
+    /// `OriginalFirstThunk == 0`, а IAT (`FirstThunk`) содержит уже разрешённые
+    /// адреса. Таблица имён отсутствует — так устроена `Engine.dll`.
+    struct BoundImportImage {
+        bytes: Vec<u8>,
+    }
+
+    impl BoundImportImage {
+        fn new() -> Self {
+            let mut bytes = vec![0_u8; 0x400];
+            let pe_offset = 0x80_u32;
+            bytes[0x3C..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+            bytes[pe_offset as usize..pe_offset as usize + 4]
+                .copy_from_slice(&PE_SIGNATURE.to_le_bytes());
+            let optional = pe_offset + 4 + 20;
+            bytes[optional as usize..optional as usize + 2]
+                .copy_from_slice(&PE32_MAGIC.to_le_bytes());
+            let directories = optional + OPTIONAL_HEADER_DATA_DIRECTORIES;
+            let import_rva = 0x200_u32;
+            let entry = directories + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+            bytes[entry as usize..entry as usize + 4].copy_from_slice(&import_rva.to_le_bytes());
+
+            // Дескриптор: OFT=0 (bound), имя 0x300, FT=0x260.
+            let descriptor = import_rva as usize;
+            bytes[descriptor..descriptor + 4].copy_from_slice(&0_u32.to_le_bytes());
+            bytes[descriptor + 12..descriptor + 16].copy_from_slice(&0x300_u32.to_le_bytes());
+            bytes[descriptor + 16..descriptor + 20].copy_from_slice(&0x260_u32.to_le_bytes());
+
+            bytes[0x300..0x300 + 11].copy_from_slice(b"ws2_32.dll\0");
+            // Разрешённые адреса прямо в IAT: recv=0x76543210, send=0x76543220.
+            bytes[0x260..0x264].copy_from_slice(&0x7654_3210_u32.to_le_bytes());
+            bytes[0x264..0x268].copy_from_slice(&0x7654_3220_u32.to_le_bytes());
+            Self { bytes }
+        }
+    }
+
+    impl ImageMemory for BoundImportImage {
+        fn read(&self, rva: u32, out: &mut [u8]) -> bool {
+            let start = rva as usize;
+            let Some(end) = start.checked_add(out.len()) else {
+                return false;
+            };
+            if end > self.bytes.len() {
+                return false;
+            }
+            out.copy_from_slice(&self.bytes[start..end]);
+            true
+        }
+    }
+
+    #[test]
+    fn name_lookup_is_empty_for_bound_import() {
+        let image = BoundImportImage::new();
+        // Имён в образе нет — по имени слот не находится.
+        assert_eq!(find_import_slot(&image, "ws2_32.dll", "recv"), None);
+        assert!(import_slots(&image).is_empty());
+    }
+
+    #[test]
+    fn value_lookup_finds_bound_import_slots() {
+        let image = BoundImportImage::new();
+        assert_eq!(
+            find_import_slot_by_value(&image, "ws2_32.dll", 0x7654_3210),
+            Some(0x260)
+        );
+        assert_eq!(
+            find_import_slot_by_value(&image, "ws2_32.dll", 0x7654_3220),
+            Some(0x264)
+        );
+        // Неизвестное значение и чужой модуль — не находятся.
+        assert_eq!(
+            find_import_slot_by_value(&image, "ws2_32.dll", 0x1111_1111),
+            None
+        );
+        assert_eq!(
+            find_import_slot_by_value(&image, "kernel32.dll", 0x7654_3210),
+            None
+        );
+        assert_eq!(find_import_slot_by_value(&image, "ws2_32.dll", 0), None);
     }
 }

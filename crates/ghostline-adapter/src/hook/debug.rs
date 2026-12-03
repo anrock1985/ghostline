@@ -23,6 +23,10 @@ pub const SAMPLE_CAPACITY: usize = 16;
 /// Сколько байт пакета показывать в сэмпле.
 pub const SAMPLE_PREFIX_BYTES: usize = 24;
 
+/// Сколько снятых цепочек возвратов хранить (по одной на первые сокетные
+/// вызовы каждого направления).
+pub const CHAIN_CAPACITY: usize = 4;
+
 /// Направление наблюдения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -48,6 +52,24 @@ pub struct Sample {
     pub thread_id: u32,
     pub declared_len: Option<u16>,
     pub prefix: Vec<u8>,
+}
+
+/// Живая цепочка возвратов приёма, снятая прямо в детуре сокетного `recv`.
+///
+/// Нужна, чтобы **без отладчика** увидеть внутренний путь приёма в `Engine.dll`:
+/// `recv` вызывается из скрытого модуля, и адреса возврата на стеке — это
+/// реальные кадры сетевого цикла. Все адреса хранятся как RVA (`адрес − база`),
+/// поэтому координаты постоянны между запусками (`INV-GL-40`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainCapture {
+    /// Направление сокетного вызова, из которого снята цепочка.
+    pub direction: Direction,
+    pub tick_ms: u64,
+    pub thread_id: u32,
+    /// База `Engine.dll` на момент снятия.
+    pub base: u32,
+    /// Возвраты внутри `[base, base+SizeOfImage)`, по порядку от вершины стека.
+    pub frames_rva: Vec<u32>,
 }
 
 /// Счётчики вызовов и результатов разбора (все — атомарные).
@@ -95,12 +117,18 @@ pub struct Counters {
     pub last_send_merge: AtomicI64,
     pub last_send_this: AtomicUsize,
     pub last_send_thread: AtomicU64,
+    /// Сколько раз снятие цепочки возвратов дало хотя бы один кадр внутри
+    /// `Engine.dll` (счётчик успешных снимков наблюдаемого пути приёма/отправки).
+    pub chain_captures: AtomicU64,
 }
 
 /// Разделяемое диагностическое состояние.
 pub struct DebugState {
     counters: Counters,
     samples: Mutex<VecDeque<Sample>>,
+    /// Снятые цепочки возвратов сокетных вызовов (по направлению). Копится
+    /// несколько первых снимков, дальше не перезаписывается — путь стабилен.
+    chains: Mutex<Vec<ChainCapture>>,
     next_seq: AtomicU64,
     started: Instant,
     last_snapshot: Mutex<SnapshotCursor>,
@@ -129,6 +157,7 @@ impl DebugState {
         Self {
             counters: Counters::default(),
             samples: Mutex::new(VecDeque::with_capacity(SAMPLE_CAPACITY)),
+            chains: Mutex::new(Vec::with_capacity(CHAIN_CAPACITY)),
             next_seq: AtomicU64::new(1),
             started: Instant::now(),
             last_snapshot: Mutex::new(SnapshotCursor::default()),
@@ -183,6 +212,22 @@ impl DebugState {
         self.counters
             .iat_async_select_calls
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Сохраняет снятую цепочку возвратов сокетного вызова.
+    ///
+    /// Хранится несколько первых цепочек каждого направления: путь приёма
+    /// стабилен, поэтому повторные снимки не нужны. Запись — через `try_lock`,
+    /// чтобы детур не блокировался (`INV-GL-11`).
+    pub fn record_chain(&self, capture: ChainCapture) {
+        self.counters.chain_captures.fetch_add(1, Ordering::Relaxed);
+        let Ok(mut guard) = self.chains.try_lock() else {
+            return;
+        };
+        if guard.len() >= CHAIN_CAPACITY {
+            return;
+        }
+        guard.push(capture);
     }
 
     /// Учитывает попадание в диагностический зонд тела `Engine.dll` по индексу
@@ -397,6 +442,30 @@ impl DebugState {
             self.counters.last_send_thread.load(Ordering::Relaxed),
         ));
 
+        let captures = self.counters.chain_captures.load(Ordering::Relaxed);
+        out.push_str(&format!("chain captures: {captures}\n"));
+        let chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        for chain in chains.iter() {
+            let frames: Vec<String> = chain
+                .frames_rva
+                .iter()
+                .map(|rva| format!("0x{rva:x}"))
+                .collect();
+            let frames_text = if frames.is_empty() {
+                "none".to_owned()
+            } else {
+                frames.join(" ")
+            };
+            out.push_str(&format!(
+                "  chain {:>3} t={}ms tid={} base=0x{:08x} ret={}\n",
+                chain.direction.as_str(),
+                chain.tick_ms,
+                chain.thread_id,
+                chain.base,
+                frames_text,
+            ));
+        }
+
         let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         out.push_str(&format!("last {} samples:\n", samples.len()));
         for sample in samples.iter() {
@@ -480,6 +549,22 @@ mod tests {
         assert!(snapshot.contains("socket IAT: recv=2 bytes=16384 last=-1"));
         assert!(snapshot.contains("send=1 bytes=120 last=120"));
         assert!(snapshot.contains("select=1 async=1"));
+    }
+
+    #[test]
+    fn chain_captures_appear_in_snapshot() {
+        let state = DebugState::new();
+        state.record_chain(ChainCapture {
+            direction: Direction::In,
+            tick_ms: 42,
+            thread_id: 7,
+            base: 0x00C3_0000,
+            frames_rva: vec![0x120A03, 0x060D83],
+        });
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.contains("chain captures: 1"));
+        assert!(snapshot.contains("chain  IN t=42ms tid=7 base=0x00c30000 ret=0x120a03 0x60d83"));
     }
 
     #[test]

@@ -45,6 +45,10 @@ impl EngineRvas {
     pub const TICK_FLUSH: u32 = 0x46C110;
     /// `UNetDriver::TickDispatch(float)` — общий цикл приёма.
     pub const TICK_DISPATCH: u32 = 0x46C1E0;
+    /// Кандидат на отправку, найденный через IAT send stack walk (dev19-send-stack).
+    /// Первый кадр после `call ws2_32!send` — адрес `0x3EFBF6`.
+    /// Вероятно `FlushNet` или `SendRawBunch` с другим оффсетом в этом билде.
+    pub const SEND_CANDIDATE_1: u32 = 0x3EFBF6;
 }
 
 /// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
@@ -68,7 +72,10 @@ pub struct BodyProbe {
 /// уровнях: `FlushNet`/`SendBunch` — отправка, `ReadInput`/`TickDispatch` —
 /// приём, `TickFlush` — общий цикл сброса. Порядок строк снимка совпадает с
 /// порядком массива.
-pub const BODY_PROBES: [BodyProbe; 5] = [
+///
+/// Добавлен кандидат `send_candidate_1` (RVA 0x3EFBF6) — найден через
+/// IAT send stack walk (dev19-send-stack): первый кадр после `call ws2_32!send`.
+pub const BODY_PROBES: [BodyProbe; 6] = [
     BodyProbe {
         label: "flushnet",
         rva: EngineRvas::FLUSH_NET,
@@ -88,6 +95,10 @@ pub const BODY_PROBES: [BodyProbe; 5] = [
     BodyProbe {
         label: "tickdispatch",
         rva: EngineRvas::TICK_DISPATCH,
+    },
+    BodyProbe {
+        label: "send_cand1",
+        rva: EngineRvas::SEND_CANDIDATE_1,
     },
 ];
 
@@ -197,6 +208,20 @@ impl EngineLayout {
 /// байты не совпали, адрес, скорее всего, не тот, и хук ставить нельзя.
 pub fn looks_like_body(bytes: &[u8]) -> bool {
     bytes.len() >= PROLOGUE_PREFIX.len() && bytes[..PROLOGUE_PREFIX.len()] == PROLOGUE_PREFIX
+}
+
+/// Проверяет пролог по абсолютному адресу, читая байты через переданную функцию чтения.
+/// Используется runtime-слоем для верификации fallback-адресов из профиля.
+pub fn looks_like_body_at<F>(addr: u32, read: F) -> bool
+where
+    F: FnOnce(u32, &mut [u8]) -> bool,
+{
+    let mut buf = [0u8; PROLOGUE_PREFIX.len()];
+    if read(addr, &mut buf) {
+        looks_like_body(&buf)
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]

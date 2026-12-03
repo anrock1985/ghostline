@@ -66,16 +66,17 @@ impl BackendMode {
 
     /// Флаги способностей для `HelloAck` в этом режиме.
     ///
-    /// Учёт вызова детура отправки ещё **не** даёт потребителю событий
-    /// `PacketOut` (раскладка `FOutBunch` не снята), поэтому `CAP_PACKET_OUT` в
-    /// текущей ревизии не объявляется: маска при активном бэкенде — `0x07`
-    /// (окно, маркер, `PacketIn`), без бэкенда — `0x03`. Фактическое число
-    /// полученных кадров остаётся отдельной метрикой
-    /// (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 3).
+    /// С `0.1.0-dev.20` сокетный слой `Engine.dll` (`ws2_32!recv/send`) отдаёт
+    /// кадры в обоих направлениях, поэтому объявляются и `CAP_PACKET_IN`, и
+    /// `CAP_PACKET_OUT`. Байты на этом слое ещё зашифрованы (открыт только
+    /// двухбайтовый префикс длины), поэтому кадры помечаются без
+    /// `PKT_DECRYPTED` — потребитель отличает их по флагу, а не по биту
+    /// способности. Маска при активном бэкенде — `0x0F`, без бэкенда — `0x03`
+    /// (`docs/stage1/12-review-and-run-7136-fix-plan.md`, шаг 3).
     pub fn capabilities(self) -> u32 {
         let base = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER;
         if self.hooks_engine() {
-            base | CAP_PACKET_IN
+            base | CAP_PACKET_IN | ghostline_proto::CAP_PACKET_OUT
         } else {
             base
         }
@@ -117,9 +118,12 @@ mod tests {
     fn capabilities_reflect_engine_hook() {
         assert_eq!(BackendMode::None.capabilities(), CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER);
         let caps = BackendMode::EnginePacket.capabilities();
-        assert_eq!(caps, CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN);
-        // OUT пока не объявляется: события `PacketOut` потребителю не доставляются.
-        assert_eq!(caps & ghostline_proto::CAP_PACKET_OUT, 0);
+        assert_eq!(
+            caps,
+            CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN | ghostline_proto::CAP_PACKET_OUT
+        );
+        // Сокетный слой отдаёт кадры обоих направлений (dev.20).
+        assert_eq!(caps & ghostline_proto::CAP_PACKET_OUT, ghostline_proto::CAP_PACKET_OUT);
         assert_eq!(caps & CAP_PACKET_IN, CAP_PACKET_IN);
         assert_eq!(caps & CAP_WINDOW_EVENTS, CAP_WINDOW_EVENTS);
     }
