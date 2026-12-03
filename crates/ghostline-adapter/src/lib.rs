@@ -690,7 +690,27 @@ pub extern "C" fn GhostlineSetLogDir(dir: *const c_void) -> u32 {
         let slice = std::slice::from_raw_parts(wide, len);
         let text = String::from_utf16_lossy(slice);
         diag::set_log_dir(&text);
+        crate::hook::debug_logger::set_debug_log_dir(&text);
     }
+    0
+}
+
+/// Устанавливает конфигурацию дебаг-логгера (включение/уровень).
+/// Вызывается лоадером ДО GhostlineInit. Аргумент: packed DWORD (low 16 bits = enabled 0/1, high 16 bits = level 0..4).
+/// Возврат: `0` — принято.
+#[unsafe(no_mangle)]
+pub extern "C" fn GhostlineSetDebug(packed: u32) -> u32 {
+    use crate::hook::debug_logger::{LogLevel, DebugConfig};
+    let enabled = (packed & 0xFFFF) != 0;
+    let level = match (packed >> 16) & 0xFFFF {
+        0 => LogLevel::Trace,
+        1 => LogLevel::Debug,
+        2 => LogLevel::Info,
+        3 => LogLevel::Warn,
+        4 => LogLevel::Error,
+        _ => LogLevel::Debug,
+    };
+    crate::hook::debug_logger::set_debug_config(DebugConfig { enabled, level });
     0
 }
 

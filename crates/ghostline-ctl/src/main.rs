@@ -271,11 +271,29 @@ fn handle_attach(opts: &Options) -> ExitCode {
     // первой записи адаптера.
     let log_dir = exe_dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
+    // Читаем настройки дебага из окружения (наследуются от run-stage1.cmd)
+    let debug_enabled = std::env::var("GHOSTLINE_DEBUG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false) as u32;
+    let debug_level = std::env::var("GHOSTLINE_DEBUG_LEVEL")
+        .ok()
+        .and_then(|v| match v.to_lowercase().as_str() {
+            "trace" => Some(0),
+            "debug" => Some(1),
+            "info" => Some(2),
+            "warn" => Some(3),
+            "error" => Some(4),
+            _ => None,
+        })
+        .unwrap_or(1); // default Debug
+
     let mut child = match Command::new(&loader)
         .arg(pid.to_string())
         .arg(&dll)
         .arg(opts.backend.unwrap_or(0).to_string())
         .arg(&log_dir)
+        .arg(debug_enabled.to_string())
+        .arg(debug_level.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

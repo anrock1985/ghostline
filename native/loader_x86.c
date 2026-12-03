@@ -96,8 +96,8 @@ static BOOL find_remote_adapter(
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc < 3 || argc > 5) {
-        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH> [BACKEND_MODE] [LOG_DIR]\n");
+    if (argc < 3 || argc > 7) {
+        printf("Usage: ghostline-loader-x86.exe <PID> <DLL_PATH> [BACKEND_MODE] [LOG_DIR] [DEBUG_ENABLED] [DEBUG_LEVEL]\n");
         return 2;
     }
     wchar_t *end = NULL;
@@ -115,6 +115,9 @@ int wmain(int argc, wchar_t **argv)
         }
     }
     const wchar_t *log_dir = argc >= 5 ? argv[4] : NULL;
+    // DEBUG_ENABLED (argv[5]): 0/1, DEBUG_LEVEL (argv[6]): 0=Trace..4=Error
+    DWORD debug_enabled = argc >= 6 ? wcstoul(argv[5], &end, 10) : 0;
+    DWORD debug_level = argc >= 7 ? wcstoul(argv[6], &end, 10) : 1; // default Debug
     wchar_t abs_path[MAX_PATH];
     if (GetFullPathNameW(argv[2], MAX_PATH, abs_path, NULL) == 0) {
         printf("GetFullPathNameW failed: %lu\n", GetLastError());
@@ -222,6 +225,7 @@ int wmain(int argc, wchar_t **argv)
     }
     FARPROC local_set_backend = GetProcAddress(local_module, "GhostlineSetBackend");
     FARPROC local_set_log_dir = GetProcAddress(local_module, "GhostlineSetLogDir");
+    FARPROC local_set_debug = GetProcAddress(local_module, "GhostlineSetDebug");
     FARPROC local_running_mode = GetProcAddress(local_module, "GhostlineRunningMode");
     const DWORD init_rva = (DWORD)((BYTE *)local_init - (BYTE *)local_module);
     const DWORD set_backend_rva = local_set_backend != NULL
@@ -229,6 +233,9 @@ int wmain(int argc, wchar_t **argv)
         : 0;
     const DWORD set_log_dir_rva = local_set_log_dir != NULL
         ? (DWORD)((BYTE *)local_set_log_dir - (BYTE *)local_module)
+        : 0;
+    const DWORD set_debug_rva = local_set_debug != NULL
+        ? (DWORD)((BYTE *)local_set_debug - (BYTE *)local_module)
         : 0;
     const DWORD running_mode_rva = local_running_mode != NULL
         ? (DWORD)((BYTE *)local_running_mode - (BYTE *)local_module)
@@ -252,6 +259,20 @@ int wmain(int argc, wchar_t **argv)
                 }
             }
             VirtualFreeEx(process, remote_dir, 0, MEM_RELEASE);
+        }
+    }
+
+    // Передать конфигурацию дебаг-логгера до GhostlineInit.
+    // Упаковываем enabled (low 16 bits) и level (high 16 bits) в один DWORD.
+    if (set_debug_rva != 0) {
+        const DWORD remote_set_debug = remote_base + set_debug_rva;
+        DWORD packed_args = (debug_level << 16) | (debug_enabled & 0xFFFF);
+        HANDLE debug_thread = CreateRemoteThread(process, NULL, 0,
+            (LPTHREAD_START_ROUTINE)(uintptr_t)remote_set_debug,
+            (LPVOID)(uintptr_t)packed_args, 0, NULL);
+        if (debug_thread != NULL) {
+            WaitForSingleObject(debug_thread, 5000);
+            CloseHandle(debug_thread);
         }
     }
 

@@ -17,7 +17,7 @@
 
 [CmdletBinding()]
 param(
-    [int]$DurationMs = 60000,
+    [int]$DurationMs = 30000,
     [string]$Backend = 'engine_packet',
     [string]$ProcessName = 'l2.exe',
     [switch]$SelfTest
