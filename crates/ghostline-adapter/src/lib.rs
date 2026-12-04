@@ -23,9 +23,20 @@ mod win {
     const PIPE_TYPE_MESSAGE: u32 = 4;
     const PIPE_READMODE_MESSAGE: u32 = 2;
     const PIPE_NOWAIT: u32 = 1;
+    const PIPE_WAIT: u32 = 0;
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_NO_DATA: u32 = 232;
+
+    // Security constants
+    const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const DACL_REVISION: u8 = 1;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
+    const GENERIC_READ: u32 = 0x80000000;
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const GENERIC_ALL: u32 = 0x10000000;
+    const FILE_ALL_ACCESS: u32 = 0x001F01FF;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -59,6 +70,8 @@ mod win {
         fn GetCurrentProcessId() -> u32;
         fn GetLastError() -> u32;
         fn GetTickCount64() -> u64;
+        fn LocalAlloc(u_flags: u32, size: usize) -> *mut c_void;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "user32")]
@@ -69,6 +82,70 @@ mod win {
         fn GetWindowTextW(hwnd: *mut c_void, text: *mut u16, max_count: i32) -> i32;
     }
 
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn InitializeSecurityDescriptor(
+            security_descriptor: *mut c_void,
+            revision: u32,
+        ) -> i32;
+        fn SetSecurityDescriptorDacl(
+            security_descriptor: *mut c_void,
+            dacl_present: i32,
+            dacl: *mut c_void,
+            dacl_defaulted: i32,
+        ) -> i32;
+        fn SetSecurityDescriptorOwner(
+            security_descriptor: *mut c_void,
+            owner: *mut c_void,
+            owner_defaulted: i32,
+        ) -> i32;
+        fn SetSecurityDescriptorGroup(
+            security_descriptor: *mut c_void,
+            group: *mut c_void,
+            group_defaulted: i32,
+        ) -> i32;
+        fn AllocateAndInitializeSid(
+            identifier_authority: *const SID_IDENTIFIER_AUTHORITY,
+            sub_authority_count: u8,
+            sub_authority_0: u32,
+            sub_authority_1: u32,
+            sub_authority_2: u32,
+            sub_authority_3: u32,
+            sub_authority_4: u32,
+            sub_authority_5: u32,
+            sub_authority_6: u32,
+            sub_authority_7: u32,
+            sid: *mut *mut c_void,
+        ) -> i32;
+        fn FreeSid(sid: *mut c_void) -> i32;
+        fn InitializeAcl(acl: *mut c_void, acl_length: u32, acl_revision: u32) -> i32;
+        fn AddAccessAllowedAce(
+            acl: *mut c_void,
+            ace_revision: u32,
+            access_mask: u32,
+            sid: *mut c_void,
+        ) -> i32;
+        fn AddAccessAllowedAceEx(
+            acl: *mut c_void,
+            ace_revision: u32,
+            ace_flags: u32,
+            access_mask: u32,
+            sid: *mut c_void,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct SID_IDENTIFIER_AUTHORITY {
+        value: [u8; 6],
+    }
+
+    #[repr(C)]
+    struct SECURITY_ATTRIBUTES {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
     /// Делегирует в общий диагностический лог `crate::diag` (единая точка).
     fn log_line(msg: &str) {
         crate::diag::log_line(msg);
@@ -76,6 +153,94 @@ mod win {
 
     fn utf16z(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Создаёт SECURITY_ATTRIBUTES с DACL, разрешающим Everyone GENERIC_READ | GENERIC_WRITE
+    unsafe fn create_pipe_security_attributes() -> *mut SECURITY_ATTRIBUTES {
+        // Выделяем память для SECURITY_ATTRIBUTES
+        let sa = LocalAlloc(0x40, std::mem::size_of::<SECURITY_ATTRIBUTES>()) as *mut SECURITY_ATTRIBUTES; // LMEM_ZEROINIT = 0x40
+        if sa.is_null() {
+            return null_mut();
+        }
+        (*sa).n_length = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+        (*sa).b_inherit_handle = 0;
+
+        // Выделяем память для SECURITY_DESCRIPTOR
+        let sd_size = std::mem::size_of::<u64>() * 4; // выравненный буфер для SECURITY_DESCRIPTOR
+        let sd = LocalAlloc(0x40, sd_size) as *mut c_void;
+        if sd.is_null() {
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+        (*sa).lp_security_descriptor = sd;
+
+        // Инициализируем SECURITY_DESCRIPTOR
+        if InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION as u32) == 0 {
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Создаём SID для Everyone (S-1-1-0)
+        let mut everyone_sid: *mut c_void = null_mut();
+        let auth = SID_IDENTIFIER_AUTHORITY { value: [0, 0, 0, 0, 0, 1] }; // SECURITY_WORLD_SID_AUTHORITY
+        if AllocateAndInitializeSid(
+            &auth,
+            1,
+            0, // SECURITY_WORLD_RID
+            0, 0, 0, 0, 0, 0, 0,
+            &mut everyone_sid,
+        ) == 0
+        {
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Вычисляем размер ACL: sizeof(ACL) + sizeof(ACE) + GetLengthSid(sid)
+        // ACE = ACCESS_ALLOWED_ACE (8 bytes) + SID
+        // Упростим: выделим достаточно большой буфер
+        let acl_size = 1024;
+        let acl = LocalAlloc(0x40, acl_size) as *mut c_void;
+        if acl.is_null() {
+            FreeSid(everyone_sid);
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Инициализируем ACL
+        if InitializeAcl(acl, acl_size as u32, DACL_REVISION as u32) == 0 {
+            FreeSid(everyone_sid);
+            LocalFree(acl);
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Добавляем ACE: Everyone -> GENERIC_READ | GENERIC_WRITE
+        let access_mask = GENERIC_READ | GENERIC_WRITE;
+        if AddAccessAllowedAce(acl, DACL_REVISION as u32, access_mask, everyone_sid) == 0 {
+            FreeSid(everyone_sid);
+            LocalFree(acl);
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Устанавливаем DACL в Security Descriptor
+        if SetSecurityDescriptorDacl(sd, 1, acl, 0) == 0 {
+            FreeSid(everyone_sid);
+            LocalFree(acl);
+            LocalFree(sd);
+            LocalFree(sa as *mut c_void);
+            return null_mut();
+        }
+
+        // Освобождаем SID (уже скопирован в ACL)
+        FreeSid(everyone_sid);
+
+        sa
     }
 
     fn write_frame(pipe: isize, msg: &Message, seq: u32) -> bool {
@@ -137,27 +302,47 @@ mod win {
         let pipe_str = pipe_name_for_pid(pid);
         let pipe_w = utf16z(&pipe_str);
 
+        // Создаём SECURITY_ATTRIBUTES с DACL для Everyone (R/W)
+        let sa = unsafe { create_pipe_security_attributes() };
+
         let pipe = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
                 PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 1,
                 MAX_FRAME_LEN as u32,
                 MAX_FRAME_LEN as u32,
                 0,
-                null_mut(),
+                sa as *mut c_void,
             )
         };
         if pipe == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
             log_line(&format!("CreateNamedPipeW failed err={err} pipe={pipe_str}"));
+            // Освобождаем память security attributes при ошибке
+            if !sa.is_null() {
+                unsafe {
+                    let sd = (*sa).lp_security_descriptor;
+                    LocalFree(sd);
+                    LocalFree(sa as *mut c_void);
+                }
+            }
             return Err(err);
         }
         log_line(&format!(
             "started pipe={pipe_str} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}"
         ));
         debug_assert_ne!(pipe, INVALID_HANDLE_VALUE);
+
+        // Освобождаем security attributes после успешного создания пайпа
+        if !sa.is_null() {
+            unsafe {
+                let sd = (*sa).lp_security_descriptor;
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+            }
+        }
 
         let hwnd = hwnd_val as *mut c_void;
         let mut title_buf = [0_u16; 256];
@@ -223,6 +408,7 @@ mod win {
                 if !connected {
                     let rc = unsafe { ConnectNamedPipe(pipe, null_mut()) };
                     let err = unsafe { GetLastError() };
+                    log_line(&format!("ConnectNamedPipe rc={} err={}", rc, err));
                     if rc != 0 || err == ERROR_PIPE_CONNECTED {
                         connected = true;
                         state.generation = state.generation.wrapping_add(1);
