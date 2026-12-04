@@ -170,6 +170,7 @@ echo "Building ghostline-loader-x86.exe..."
 
 # 4. Сборка CLI ghostline-ctl (x64)
 # 5. Сборка тестового клиента ghostline-probe (x64)
+# 6. Сборка лаунчера ghostline-launcher (x86, для совместимости с x86 loader)
 # На Windows собираем родным тулчейном (получаем .exe без внешнего линкера).
 # На других хостах (macOS/Linux) — кросс-сборка под x86_64-pc-windows-gnu,
 # для которой нужен x86_64-w64-mingw32-gcc.
@@ -201,6 +202,15 @@ echo "Building ghostline-probe..."
 )
 cp "$cli_dir/ghostline-probe.exe" "$dist/ghostline-probe.exe"
 
+# 6. Сборка лаунчера ghostline-launcher (x86)
+# Используем ту же цель i686-pc-windows-msvc как и для adapter
+echo "Building ghostline-launcher..."
+(
+    cd "$root_dir"
+    cargo build --release -p ghostline-launcher --target i686-pc-windows-msvc
+)
+cp "$root_dir/target/i686-pc-windows-msvc/release/ghostline-launcher.exe" "$dist/ghostline-launcher.exe"
+
 # 6. Инструкция, пусковые файлы и README комплекта.
 cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
 cp "$root_dir/packaging/run-stage1.cmd" "$dist/run-stage1.cmd"
@@ -219,7 +229,7 @@ echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline_adapter_x86.dll ghostline-loader-x86.exe ghostline-ctl.exe ghostline-probe.exe \
+    for file in ghostline_adapter_x86.dll ghostline-loader-x86.exe ghostline-ctl.exe ghostline-probe.exe ghostline-launcher.exe \
                 run-stage1.cmd run-stage1.ps1 INSTRUCTIONS.md; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
@@ -268,7 +278,7 @@ rust_target_cli=${cli_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
-files=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe,run-stage1.cmd,run-stage1.ps1,INSTRUCTIONS.md,README.md,BUILD-INFO.txt,SHA256SUMS.txt
+files=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe,ghostline-launcher.exe,run-stage1.cmd,run-stage1.ps1,INSTRUCTIONS.md,README.md,BUILD-INFO.txt,SHA256SUMS.txt
 EOF
 
 # --- README.md комплекта ---------------------------------------------------
@@ -295,7 +305,8 @@ cat > "$dist/README.md" <<EOF
 | \`ghostline-loader-x86.exe\` | Нативный x86-загрузчик (вызывается \`attach\`) |
 | \`ghostline_adapter_x86.dll\` | Адаптер: канал и хук \`Engine.dll\` |
 | \`ghostline-probe.exe\` | Тестовый клиент канала (\`watch\`) |
-| \`run-stage1.cmd\` / \`run-stage1.ps1\` | Пусковой файл приёмочного прогона |
+| \`ghostline-launcher.exe\` | **Единый лаунчер** для прогона Stage 1 (заменяет run-stage1.cmd/.ps1) |
+| \`run-stage1.cmd\` / \`run-stage1.ps1\` | Пусковой файл приёмочного прогона (legacy, для совместимости) |
 | \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
 | \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
 | \`SHA256SUMS.txt\` | Контрольные суммы исполняемых файлов, библиотеки, пусковых файлов и \`INSTRUCTIONS.md\` |
