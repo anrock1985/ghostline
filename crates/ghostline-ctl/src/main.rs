@@ -1,9 +1,11 @@
 //! CLI controller (`ghostline-ctl`) implementing the `ghostline` v1 command contract.
 
-use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
+use ghostline_proto::{ABI_VERSION, FrameHeader, MAGIC, Message, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
 use std::env;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
         }
         "status" => handle_status(&opts),
         "attach" => handle_attach(&opts),
+        "stop" => handle_stop(&opts),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -175,6 +178,198 @@ fn pipe_ready(name: &str) -> bool {
 #[cfg(not(windows))]
 fn pipe_ready(_: &str) -> bool {
     false
+}
+
+/// Открывает именованный канал клиента на чтение/запись (для команды `stop`).
+#[cfg(windows)]
+fn open_pipe(name: &str) -> Result<isize, u32> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: isize,
+        ) -> isize;
+    }
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        Err(get_last_error())
+    } else {
+        Ok(h)
+    }
+}
+
+#[cfg(windows)]
+fn get_last_error() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+    }
+    unsafe { GetLastError() }
+}
+
+#[cfg(not(windows))]
+fn open_pipe(_: &str) -> Result<isize, u32> {
+    Err(0)
+}
+
+#[cfg(not(windows))]
+fn get_last_error() -> u32 {
+    0
+}
+
+/// Отправляет команду `Stop` в канал адаптера и ждёт `StopAck`.
+#[cfg(windows)]
+fn send_stop(pipe: isize, reason: &str, timeout_ms: u64) -> Result<bool, String> {
+    use ghostline_proto::{FrameKind, HEADER_LEN, MAX_FRAME_LEN};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WriteFile(
+            file: isize,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn ReadFile(
+            file: isize,
+            buffer: *mut u8,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let msg = Message::Stop {
+        reason: reason.to_owned(),
+    };
+    let frame = msg.encode_frame(0, 1).map_err(|e| e.to_string())?;
+    if frame.len() > MAX_FRAME_LEN {
+        return Err("stop frame too large".to_owned());
+    }
+
+    let mut written = 0_u32;
+    let ok = unsafe {
+        WriteFile(pipe, frame.as_ptr(), frame.len() as u32, &mut written, null_mut())
+    };
+    if ok == 0 {
+        return Err(format!("WriteFile failed err={}", get_last_error()));
+    }
+
+    let mut buf = [0_u8; MAX_FRAME_LEN];
+    let mut read = 0_u32;
+    let ok = unsafe {
+        ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut())
+    };
+    if ok == 0 {
+        return Err(format!("ReadFile failed err={}", get_last_error()));
+    }
+
+    let (header, reply) =
+        Message::decode_frame(&buf[..read as usize]).map_err(|e| e.to_string())?;
+    if header.kind != FrameKind::StopAck {
+        return Err(format!("unexpected reply kind: {:?}", header.kind));
+    }
+    match reply {
+        Message::StopAck { ok } => Ok(ok),
+        other => Err(format!("unexpected reply message: {other:?}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn send_stop(_: isize, _: &str, _: u64) -> Result<bool, String> {
+    Err("stop requires Windows".to_owned())
+}
+
+/// Команда `stop`: подключается к каналу адаптера, отправляет `Stop` и ждёт `StopAck`.
+/// После успешной остановки адаптер снимает хуки с Engine.dll, и игровой клиент
+/// можно освободить без перезапуска.
+fn handle_stop(opts: &Options) -> ExitCode {
+    let pid = match opts.pid {
+        Some(pid) => pid,
+        None => {
+            emit_error(opts.json, "ERR-GL-005", "stop requires --pid <PID>");
+            return ExitCode::from(2);
+        }
+    };
+    let pipe_name = pipe_name_for_pid(pid);
+
+    // Ждём готовности канала (не дольше timeout_ms).
+    let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms);
+    while !pipe_ready(&pipe_name) {
+        if Instant::now() >= deadline {
+            emit_error(opts.json, "ERR-GL-024", "pipe did not become ready in time");
+            return ExitCode::from(1);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let pipe = match open_pipe(&pipe_name) {
+        Ok(h) => h,
+        Err(err) => {
+            emit_error(
+                opts.json,
+                "ERR-GL-024",
+                &format!("failed to open pipe: err={err}"),
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    let reason = format!("stop requested by ghostline-ctl pid={pid}");
+    let result = send_stop(pipe, &reason, opts.timeout_ms);
+
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let _ = unsafe { CloseHandle(pipe) };
+    }
+
+    match result {
+        Ok(true) => {
+            if opts.json {
+                println!("{{\"status\":\"ok\",\"pid\":{pid},\"stopped\":true}}");
+            } else {
+                println!("status=ok");
+                println!("pid={pid}");
+                println!("stopped=true");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            emit_error(opts.json, "ERR-GL-024", "adapter rejected stop");
+            ExitCode::from(1)
+        }
+        Err(msg) => {
+            emit_error(opts.json, "ERR-GL-024", &msg);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn handle_status(opts: &Options) -> ExitCode {
@@ -452,6 +647,7 @@ fn print_usage() {
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
     eprintln!("  ghostline-ctl attach --pid <PID> [--backend <none|engine_packet>] [--timeout-ms <MS>] [--json]");
+    eprintln!("  ghostline-ctl stop --pid <PID> [--timeout-ms <MS>] [--json]");
 }
 
 #[cfg(test)]

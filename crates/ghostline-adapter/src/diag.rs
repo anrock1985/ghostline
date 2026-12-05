@@ -20,14 +20,11 @@
 mod platform {
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     /// Каталог логов, переданный лоадером до `GhostlineInit`. `None` — писать
     /// только в `%TEMP%`.
     static CONFIGURED_DIR: Mutex<Option<String>> = Mutex::new(None);
-
-    /// Итоговый список путей лога (каталог комплекта, затем `%TEMP%`), ленивый.
-    static PATHS: OnceLock<Vec<String>> = OnceLock::new();
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -52,19 +49,18 @@ mod platform {
 
     /// Список путей лога текущего процесса. Первый — основной (каталог
     /// комплекта, если задан), затем `%TEMP%`, если он отличается.
-    fn paths() -> &'static [String] {
-        PATHS.get_or_init(|| {
-            let pid = unsafe { GetCurrentProcessId() };
-            let mut result = Vec::new();
-            if let Some(primary) = configured_path(pid) {
-                result.push(primary);
-            }
-            let fallback = temp_path(pid);
-            if result.first().map(|p| p != &fallback).unwrap_or(true) {
-                result.push(fallback);
-            }
-            result
-        })
+    /// Вычисляется при каждом вызове, чтобы учитывать изменение CONFIGURED_DIR.
+    fn paths() -> Vec<String> {
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut result = Vec::new();
+        if let Some(primary) = configured_path(pid) {
+            result.push(primary);
+        }
+        let fallback = temp_path(pid);
+        if result.first().map(|p| p != &fallback).unwrap_or(true) {
+            result.push(fallback);
+        }
+        result
     }
 
     /// Задаёт каталог логов (вызывается лоадером до `GhostlineInit`).
@@ -94,8 +90,8 @@ mod platform {
 
     /// Основной путь лога — для сообщений пользователю (например, при ошибке
     /// установки). Совпадает с первым файлом из [`paths`].
-    pub fn log_path() -> &'static str {
-        paths().first().map(String::as_str).unwrap_or("")
+    pub fn log_path() -> String {
+        paths().first().cloned().unwrap_or_default()
     }
 }
 

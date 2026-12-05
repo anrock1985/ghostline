@@ -64,6 +64,9 @@ pub enum FrameKind {
     PacketOut = 0x0031,
     SendPacket = 0x0032,
     SendPacketAck = 0x0033,
+
+    Stop = 0x0040,
+    StopAck = 0x0041,
 }
 
 impl FrameKind {
@@ -84,6 +87,8 @@ impl FrameKind {
             0x0031 => Ok(Self::PacketOut),
             0x0032 => Ok(Self::SendPacket),
             0x0033 => Ok(Self::SendPacketAck),
+            0x0040 => Ok(Self::Stop),
+            0x0041 => Ok(Self::StopAck),
             other => Err(ProtoError::UnsupportedKind(other)),
         }
     }
@@ -354,6 +359,12 @@ pub enum Message {
         status: u32,
         bridge_tick_ms: u64,
     },
+    Stop {
+        reason: String,
+    },
+    StopAck {
+        ok: bool,
+    },
 }
 
 impl Message {
@@ -374,6 +385,8 @@ impl Message {
             Self::PacketOut { .. } => FrameKind::PacketOut,
             Self::SendPacket { .. } => FrameKind::SendPacket,
             Self::SendPacketAck { .. } => FrameKind::SendPacketAck,
+            Self::Stop { .. } => FrameKind::Stop,
+            Self::StopAck { .. } => FrameKind::StopAck,
         }
     }
 
@@ -512,6 +525,16 @@ impl Message {
             } => {
                 payload.extend_from_slice(&status.to_le_bytes());
                 payload.extend_from_slice(&bridge_tick_ms.to_le_bytes());
+            }
+            Self::Stop { reason } => {
+                let bytes = reason.as_bytes();
+                let msg_len = u16::try_from(bytes.len())
+                    .map_err(|_| ProtoError::FrameTooLarge(HEADER_LEN + 2 + bytes.len()))?;
+                payload.extend_from_slice(&msg_len.to_le_bytes());
+                payload.extend_from_slice(bytes);
+            }
+            Self::StopAck { ok } => {
+                payload.push(u8::from(*ok));
             }
         }
 
@@ -678,6 +701,25 @@ impl Message {
                     bridge_tick_ms: read_u64(p, 4),
                 }
             }
+            FrameKind::Stop => {
+                if p.len() < 2 {
+                    return Err(ProtoError::InvalidPayload("stop payload too short"));
+                }
+                let msg_len = read_u16(p, 0) as usize;
+                if p.len() != 2 + msg_len {
+                    return Err(ProtoError::InvalidPayload("stop reason length mismatch"));
+                }
+                let reason = std::str::from_utf8(&p[2..])
+                    .map_err(|_| ProtoError::InvalidPayload("stop reason is not valid utf-8"))?
+                    .to_owned();
+                Self::Stop { reason }
+            }
+            FrameKind::StopAck => {
+                require_exact(p, 1)?;
+                Self::StopAck {
+                    ok: p[0] != 0,
+                }
+            }
         };
         Ok((header, msg))
     }
@@ -809,6 +851,10 @@ mod tests {
                 status: 0,
                 bridge_tick_ms: 1_000_005,
             },
+            Message::Stop {
+                reason: "user requested stop".to_owned(),
+            },
+            Message::StopAck { ok: true },
         ];
 
         for (idx, msg) in cases.into_iter().enumerate() {

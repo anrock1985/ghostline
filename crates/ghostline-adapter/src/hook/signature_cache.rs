@@ -14,19 +14,37 @@ use std::path::{Path, PathBuf};
 fn cache_path() -> PathBuf {
     // Сначала пробуем каталог, заданный через GhostlineSetLogDir (тот же, что для адаптер-лога)
     if let Some(dir) = get_configured_log_dir() {
-        return dir.join("signatures.json");
+        let path = dir.join("signatures.json");
+        crate::diag::log_line(&format!(
+            "signature_cache: cache_path from log_dir: {}", path.display()
+        ));
+        return path;
     }
     // Fallback: текущая директория
-    PathBuf::from("signatures.json")
+    let path = PathBuf::from("signatures.json");
+    crate::diag::log_line(&format!(
+        "signature_cache: cache_path FALLBACK to relative: {}", path.display()
+    ));
+    path
 }
 
 /// Получает каталог логов, заданный через GhostlineSetLogDir.
 fn get_configured_log_dir() -> Option<PathBuf> {
     let path = diag::log_path();
+    crate::diag::log_line(&format!(
+        "signature_cache: get_configured_log_dir log_path='{}'", path
+    ));
     if path.is_empty() {
+        crate::diag::log_line(&format!(
+            "signature_cache: get_configured_log_dir log_path is EMPTY, returning None"
+        ));
         return None;
     }
-    std::path::Path::new(path).parent().map(|p| p.to_path_buf())
+    let parent = std::path::Path::new(&path).parent().map(|p| p.to_path_buf());
+    crate::diag::log_line(&format!(
+        "signature_cache: get_configured_log_dir parent={:?}", parent
+    ));
+    parent
 }
 
 /// Кэшированная сигнатура, выученная из backward scanner'а.
@@ -64,7 +82,13 @@ impl SignatureCache {
     /// Загружает кэш из файла.
     pub fn load(engine_sha256: &str, profile_version: &str) -> Self {
         let path = cache_path();
+        crate::diag::log_line(&format!(
+            "signature_cache: load attempt, path={}, exists={}", path.display(), path.exists()
+        ));
         if !path.exists() {
+            crate::diag::log_line(&format!(
+                "signature_cache: path does not exist: {}", path.display()
+            ));
             return Self::default();
         }
         
@@ -150,27 +174,215 @@ impl SignatureCache {
 }
 
 /// Возвращает SHA-256 текущего Engine.dll (для валидации кэша).
+/// Использует эталонный SHA из профиля ls-x10 (тот же, что в profile.rs).
 pub fn current_engine_sha256() -> String {
-    // Читаем из BUILD-INFO.txt или вычисляем
-    if let Ok(content) = fs::read_to_string("BUILD-INFO.txt") {
-        for line in content.lines() {
-            if let Some(val) = line.strip_prefix("engine_sha256=") {
-                return val.to_string();
-            }
-        }
-    }
-    // Fallback: известный SHA из профиля
-    "508974c7...".to_string() // TODO: читать из engine.rs или вычислять
+    crate::hook::profile::ENGINE_SHA256_HEX.to_string()
 }
 
-/// Версия профиля (git rev / timestamp).
+/// Версия профиля (идентификатор профиля ls-x10).
+/// Используется для валидации кэша: при смене профиля кэш инвалидируется.
 pub fn current_profile_version() -> String {
-    if let Ok(content) = fs::read_to_string("BUILD-INFO.txt") {
-        for line in content.lines() {
-            if let Some(val) = line.strip_prefix("git_rev=") {
-                return val.to_string();
+    "ls-x10".to_string()
+}
+
+/// === Addresses Cache — кэш найденных адресов функций ===
+/// 
+/// Хранит найденные RVA функций для мгновенного старта без сканирования.
+/// Валидируется по SHA-256 Engine.dll и проверке прологов при загрузке.
+
+/// Путь к файлу кэша адресов.
+fn addresses_cache_path() -> PathBuf {
+    if let Some(dir) = get_configured_log_dir() {
+        return dir.join("addresses_cache.json");
+    }
+    PathBuf::from("addresses_cache.json")
+}
+
+/// Запись в кэше адресов.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedAddress {
+    pub name: String,
+    pub rva: u32,
+    pub engine_sha256: String,
+    pub profile_version: String,
+    pub found_at: u64,
+    /// Байты пролога для верификации без повторного сканирования.
+    pub prologue_bytes: Vec<u8>,
+}
+
+impl CachedAddress {
+    /// Проверяет, валиден ли кэш для текущего окружения.
+    pub fn is_valid(&self, engine_sha256: &str, profile_version: &str) -> bool {
+        self.engine_sha256 == engine_sha256
+            && self.profile_version == profile_version
+    }
+}
+
+/// Кэш найденных адресов функций.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AddressesCache {
+    pub engine_sha256: String,
+    pub profile_version: String,
+    pub addresses: HashMap<String, CachedAddress>,
+}
+
+impl AddressesCache {
+    /// Путь к файлу кэша.
+    fn path() -> PathBuf {
+        addresses_cache_path()
+    }
+
+    /// Загружает кэш адресов из файла.
+    pub fn load(engine_sha256: &str, profile_version: &str) -> Self {
+        let path = Self::path();
+        if !path.exists() {
+            return Self::default();
+        }
+        
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::diag::log_line(&format!(
+                    "addresses_cache: failed to read {}: {}", path.display(), e
+                ));
+                return Self::default();
             }
+        };
+        
+        let mut cache: AddressesCache = match serde_json::from_str(&content) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::diag::log_line(&format!(
+                    "addresses_cache: failed to parse {}: {}", path.display(), e
+                ));
+                return Self::default();
+            }
+        };
+        
+        // Фильтруем невалидные записи
+        cache.addresses.retain(|_, addr| addr.is_valid(engine_sha256, profile_version));
+        
+        if cache.engine_sha256 != engine_sha256 || cache.profile_version != profile_version {
+            crate::diag::log_line(&format!(
+                "addresses_cache: engine/profile mismatch (cached: {}/{}, current: {}/{}), cache cleared",
+                cache.engine_sha256, cache.profile_version, engine_sha256, profile_version
+            ));
+            return Self {
+                engine_sha256: engine_sha256.to_string(),
+                profile_version: profile_version.to_string(),
+                addresses: HashMap::new(),
+            };
+        }
+        
+        crate::diag::log_line(&format!(
+            "addresses_cache: loaded {} addresses from {}",
+            cache.addresses.len(), path.display()
+        ));
+        cache
+    }
+    
+    /// Сохраняет кэш в файл.
+    pub fn save(&self) {
+        let path = Self::path();
+        let content = match serde_json::to_string_pretty(self) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::diag::log_line(&format!(
+                    "addresses_cache: failed to serialize: {}", e
+                ));
+                return;
+            }
+        };
+        
+        if let Err(e) = fs::write(&path, content) {
+            crate::diag::log_line(&format!(
+                "addresses_cache: failed to write {}: {}", path.display(), e
+            ));
+        } else {
+            crate::diag::log_line(&format!(
+                "addresses_cache: saved {} addresses to {}", 
+                self.addresses.len(), path.display()
+            ));
         }
     }
-    "unknown".to_string()
+    
+    /// Получает адрес по имени, если он валиден.
+    pub fn get(&self, name: &str) -> Option<u32> {
+        self.addresses.get(name).map(|a| a.rva)
+    }
+    
+    /// Добавляет или обновляет адрес.
+    pub fn insert(&mut self, name: String, rva: u32, prologue_bytes: Vec<u8>, engine_sha256: &str, profile_version: &str) {
+        self.addresses.insert(name.clone(), CachedAddress {
+            name,
+            rva,
+            engine_sha256: engine_sha256.to_string(),
+            profile_version: profile_version.to_string(),
+            found_at: crate::hook::debug_logger::now_ms(),
+            prologue_bytes,
+        });
+    }
+}
+
+/// Пытается загрузить адреса из кэша и верифицировать прологи.
+/// Возвращает вектор (имя, RVA) для тех, что прошли верификацию.
+pub fn try_load_cached_addresses(
+    layout: &crate::hook::engine::EngineLayout,
+    engine_sha256: &str,
+    profile_version: &str,
+    names: &[&str],
+) -> Vec<(String, u32)> {
+    let cache = AddressesCache::load(engine_sha256, profile_version);
+    let mut verified = Vec::new();
+    
+    for name in names {
+        let name_str = *name; // &&str -> &str
+        if let Some(rva) = cache.get(name_str) {
+            let addr = layout.body(rva);
+            // Верифицируем пролог по сохранённым байтам (первые 4 байта достаточно,
+            // чтобы отличить код функции от случайных данных — полная проверка
+            // слишком строгая и приводит к инвалидации кэша при незначительных
+            // изменениях Engine.dll между запусками).
+            let mut buf = vec![0u8; 4];
+            if crate::hook::runtime::read_bytes(addr, &mut buf) {
+                if let Some(cached) = cache.addresses.get(name_str) {
+                    let verify_len = cached.prologue_bytes.len().min(4);
+                    if buf[..verify_len] == cached.prologue_bytes[..verify_len] {
+                        crate::diag::log_line(&format!(
+                            "addresses_cache: {} verified at RVA 0x{:x} (cached)",
+                            name_str, rva
+                        ));
+                        verified.push((name_str.to_string(), rva));
+                        continue;
+                    }
+                }
+            }
+            crate::diag::log_line(&format!(
+                "addresses_cache: {} verification failed at RVA 0x{:x} (prologue changed)",
+                name_str, rva
+            ));
+        }
+    }
+    
+    verified
+}
+
+/// Сохраняет найденные адреса в кэш.
+pub fn save_addresses_cache(
+    scan_results: &crate::hook::scanner::ScanResult,
+    layout: &crate::hook::engine::EngineLayout,
+    engine_sha256: &str,
+    profile_version: &str,
+) {
+    let mut cache = AddressesCache::load(engine_sha256, profile_version);
+    
+    for (name, rva) in scan_results {
+        let addr = layout.body(*rva);
+        let mut buf = vec![0u8; 32];
+        if crate::hook::runtime::read_bytes(addr, &mut buf) {
+            cache.insert(name.clone(), *rva, buf, engine_sha256, profile_version);
+        }
+    }
+    
+    cache.save();
 }

@@ -1,6 +1,7 @@
 //! Реализация inline-перехвата через трамплин (только `windows`).
 
 use super::{PROLOGUE_LEN, encode_jmp_rel32, prologue_matches};
+use crate::diag;
 use std::ffi::c_void;
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -53,6 +54,93 @@ impl InlineHook {
     ///
     /// `target` должен указывать на начало реальной функции в исполняемой
     /// памяти; `detour` — на корректный детур с тем же соглашением о вызове.
+    /// Проверяет, помещается ли относительный прыжок в 32 бита со знаком.
+    /// Используем консервативный порог 512 МБ вместо полных 2 ГБ для надежности
+    /// cross-module хуков (rel32 кодируется со знаком, граничные случаи могут
+    /// давать некорректный код прыжка).
+    fn rel32_fits(from: usize, to: usize) -> bool {
+        const MAX_REL32_DISTANCE: usize = 512 * 1024 * 1024; // 512 МБ
+        let diff = to.max(from) - to.min(from);
+        diff <= MAX_REL32_DISTANCE
+    }
+
+    /// Выделяет "near stub" рядом с target для дальнего прыжка к detour.
+    /// Stub делает: push ecx; mov eax, detour_addr; pop ecx; jmp eax  (9 байт: 51 B8 xx xx xx xx 59 FF E0)
+    /// Это сохраняет ECX (this для thiscall) и стек для перехода к детуру.
+    /// 
+    /// ВАЖНО: VirtualAlloc с конкретным адресом может вернуть другой адрес.
+    /// Мы проверяем, что возвращённый адрес находится в пределах ±1GB от target,
+    /// иначе освобождаем и пробуем следующий адрес.
+    /// x86 rel32 jump поддерживает ±2GB, поэтому используем ±1GB запас.
+    unsafe fn alloc_near_stub(target: usize, detour: usize) -> Result<*mut u8, HookError> {
+        const SEARCH_RANGE: usize = 1024 * 1024 * 1024; // ±1GB для rel32 (x86 поддерживает ±2GB)
+        
+        let start = target.saturating_sub(1024 * 1024 * 1024);
+        let end = target.saturating_add(1024 * 1024 * 1024);
+        
+        let mut addr = start & !0xFFF; // выравнивание на страницу
+        while addr < end {
+            let stub = VirtualAlloc(
+                addr as *mut c_void,
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            
+            if !stub.is_null() {
+                let stub_addr = stub as usize;
+                
+                // КРИТИЧНО: VirtualAlloc может вернуть адрес далеко от запрошенного.
+                // Проверяем, что stub находится в пределах ±1GB от target.
+                let distance = if stub_addr > target {
+                    stub_addr - target
+                } else {
+                    target - stub_addr
+                };
+                
+                if distance > 1024 * 1024 * 1024 {
+                    // Слишком далеко - освобождаем и пробуем следующий адрес
+                    diag::log_line(&format!(
+                        "InlineHook: near stub at 0x{:08x} too far from target 0x{:08x} (distance={}MB), skipping",
+                        stub_addr, target, distance / (1024 * 1024)
+                    ));
+                    VirtualFree(stub as *mut c_void, 0, MEM_RELEASE);
+                    addr += 0x1000;
+                    continue;
+                }
+                
+                // Пишем: push ecx (51); mov eax, detour_addr (B8 xx xx xx xx); pop ecx (59); jmp eax (FF E0)
+                // 9 байт: 51 B8 xx xx xx xx 59 FF E0
+                // Это сохраняет ECX (this для thiscall) через стек.
+                let mut code = [0x90_u8; 9];
+                code[0] = 0x51; // push ecx
+                code[1] = 0xB8; // mov eax, imm32
+                code[2..6].copy_from_slice(&(detour as u32).to_le_bytes());
+                code[6] = 0x59; // pop ecx
+                code[7] = 0xFF; // jmp eax
+                code[8] = 0xE0;
+                std::ptr::copy_nonoverlapping(code.as_ptr(), stub, 9);
+                
+                // Flush instruction cache for the stub page
+                unsafe {
+                    FlushInstructionCache(GetCurrentProcess(), stub as *const c_void, 9);
+                }
+                
+                // Verify stub content
+                let mut verify = [0_u8; 9];
+                std::ptr::copy_nonoverlapping(stub, verify.as_mut_ptr(), 9);
+                diag::log_line(&format!(
+                    "InlineHook: near stub at 0x{:08x} content: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} (expected 51 B8 xx xx xx xx 59 FF E0)",
+                    stub as usize, verify[0], verify[1], verify[2], verify[3], verify[4], verify[5], verify[6], verify[7], verify[8]
+                ));
+                
+                return Ok(stub);
+            }
+            addr += 0x1000;
+        }
+        Err(HookError::TrampolineAlloc)
+    }
+
     pub unsafe fn install(target: usize, detour: usize) -> Result<Self, HookError> {
         let target_ptr = target as *mut u8;
         let mut original = [0_u8; PROLOGUE_LEN];
@@ -62,6 +150,22 @@ impl InlineHook {
         if !prologue_matches(&original) {
             return Err(HookError::UnexpectedPrologue);
         }
+
+        // Если detour слишком далеко для rel32 — создаём near stub.
+        let effective_detour = if Self::rel32_fits(target, detour) {
+            detour
+        } else {
+            diag::log_line(&format!(
+                "InlineHook: detour too far (target=0x{:08x}, detour=0x{:08x}), allocating near stub",
+                target, detour
+            ));
+            let stub = Self::alloc_near_stub(target, detour)?;
+            diag::log_line(&format!(
+                "InlineHook: near stub allocated at 0x{:08x} for target 0x{:08x}",
+                stub as usize, target
+            ));
+            stub as usize
+        };
 
         let trampoline = unsafe {
             VirtualAlloc(
@@ -107,8 +211,12 @@ impl InlineHook {
             // когда по адресу лежит недописанная последовательность. Даже при
             // замороженных потоках это убирает гонку, если заморозка не удалась.
             let mut patch = [0x90_u8; PROLOGUE_LEN];
-            let jump = encode_jmp_rel32(target, detour);
+            let jump = encode_jmp_rel32(target, effective_detour);
             patch[..jump.len()].copy_from_slice(&jump);
+            diag::log_line(&format!(
+                "InlineHook: patching target 0x{:08x} with jmp to 0x{:08x} (bytes: {:02x} {:02x} {:02x} {:02x} {:02x})",
+                target, effective_detour, jump[0], jump[1], jump[2], jump[3], jump[4]
+            ));
             std::ptr::copy_nonoverlapping(patch.as_ptr(), target_ptr, PROLOGUE_LEN);
             let mut restored = 0_u32;
             VirtualProtect(
@@ -118,6 +226,14 @@ impl InlineHook {
                 &mut restored,
             );
             FlushInstructionCache(GetCurrentProcess(), target_ptr as *const c_void, PROLOGUE_LEN);
+            
+            // Verify patch
+            let mut verify = [0_u8; 5];
+            std::ptr::copy_nonoverlapping(target_ptr, verify.as_mut_ptr(), 5);
+            diag::log_line(&format!(
+                "InlineHook: verify patch at 0x{:08x}: {:02x} {:02x} {:02x} {:02x} {:02x}",
+                target, verify[0], verify[1], verify[2], verify[3], verify[4]
+            ));
         }
 
         Ok(Self {

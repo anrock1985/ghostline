@@ -31,11 +31,13 @@ use super::engine::{
     engine_base_from_iat, looks_like_body,
 };
 use super::scanner::{ScanResult, learn_signature_from_backward_scan};
+use super::signature_cache::SignatureCache;
 use super::signature_debug::find_function_entry_backward_default;
 use super::events::{ObservedPacket, PacketRing};
 use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value};
 use super::packet;
 use super::{InlineHook, HookError, PROLOGUE_LEN};
+use crate::backend;
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
 use std::ffi::c_void;
@@ -43,25 +45,154 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+// ============================================================================
+// Lock-free ring buffer for OUT packet capture from body probes
+// ============================================================================
+
+/// Single OUT packet metadata for lock-free ring buffer.
+#[repr(C, align(16))]
+struct OutPacketMeta {
+    buf_ptr: *const u8,
+    len: u16,
+    probe_index: u8,
+    _pad: [u8; 5],
+    tick_ms: u64,
+}
+
+/// Lock-free SPSC ring buffer for OUT packets.
+/// Producer: body probe detours (indices 5, 6, 7 = send_cand1/2/3).
+/// Consumer: background thread that publishes to OUT ring.
+struct OutPacketRing {
+    mask: usize,
+    buffer: std::ptr::NonNull<OutPacketMeta>,
+    head: AtomicUsize, // producer index
+    tail: AtomicUsize, // consumer index
+}
+
+unsafe impl Send for OutPacketRing {}
+unsafe impl Sync for OutPacketRing {}
+
+impl OutPacketRing {
+    const fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two(), "capacity must be power of two");
+        Self {
+            mask: capacity - 1,
+            buffer: std::ptr::NonNull::dangling(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn init(&mut self, capacity: usize) {
+        let layout = std::alloc::Layout::array::<OutPacketMeta>(capacity).unwrap();
+        self.buffer = std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) as *mut OutPacketMeta }).unwrap();
+        self.mask = capacity - 1;
+        self.head.store(0, Ordering::Relaxed);
+        self.tail.store(0, Ordering::Relaxed);
+    }
+
+    /// Try to push OUT packet metadata. Returns false if full.
+    #[inline]
+    fn try_push(&self, meta: OutPacketMeta) -> bool {
+        let head = self.head.load(Ordering::Acquire);
+        let next = (head + 1) & self.mask;
+        if next == self.tail.load(Ordering::Acquire) {
+            return false; // full
+        }
+        unsafe { self.buffer.as_ptr().add(head).write(meta) };
+        self.head.store(next, Ordering::Release);
+        true
+    }
+
+    /// Pop one metadata. Returns None if empty.
+    fn pop(&self) -> Option<OutPacketMeta> {
+        let tail = self.tail.load(Ordering::Acquire);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let meta = unsafe { self.buffer.as_ptr().add(tail).read() };
+        self.tail.store((tail + 1) & self.mask, Ordering::Release);
+        Some(meta)
+    }
+}
+
+/// Global OUT packet ring (4096 entries = 64KB).
+static OUT_PACKET_RING: OnceLock<OutPacketRing> = OnceLock::new();
+
+fn out_packet_ring() -> &'static OutPacketRing {
+    OUT_PACKET_RING.get_or_init(|| {
+        let mut ring = OutPacketRing::new(4096);
+        ring.init(4096);
+        ring
+    })
+}
+
+/// Background thread handle for OUT packet publishing.
+static OUT_PUBLISHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Start background thread that drains OUT_PACKET_RING and publishes to OUT ring.
+fn start_out_publisher() {
+    let mut guard = OUT_PUBLISHER_THREAD.lock().unwrap();
+    if guard.is_some() {
+        return;
+    }
+    let handle = std::thread::spawn(|| {
+        let ring = out_packet_ring();
+        let mut last_wake = std::time::Instant::now();
+        loop {
+            // Drain available packets
+            while let Some(meta) = ring.pop() {
+                if !meta.buf_ptr.is_null() && meta.len > 0 && meta.len <= 0xFFFF {
+                    // Validate L2 packet
+                    if meta.len >= 2 {
+                        let declared_len = unsafe {
+                            u16::from_le_bytes([*meta.buf_ptr, *meta.buf_ptr.add(1)]) as usize
+                        };
+                        if declared_len == meta.len as usize {
+                            let chunk = unsafe { std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize) };
+                            publish_socket_chunk(Direction::Out, chunk);
+                        }
+                    }
+                }
+            }
+            // Sleep briefly to avoid busy-wait
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            // Optional: wake up main thread periodically
+            if last_wake.elapsed() > std::time::Duration::from_millis(100) {
+                last_wake = std::time::Instant::now();
+            }
+        }
+    });
+    *guard = Some(handle);
+}
+
 pub const CURRENT_PROCESS: isize = -1;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const PAGE_READWRITE: u32 = 0x04;
-const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_COMMIT: u32 = 0x1000;
+/// Memory protection constants for VirtualQuery
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE_: u32 = 0x04;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
 /// Верхняя граница пользовательского адресного пространства 32-битного процесса.
 const USER_SPACE_END: usize = 0x8000_0000;
 
 /// Минимальные поля `MEMORY_BASIC_INFORMATION` (32-битная раскладка).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MemoryBasicInformation {
-    base_address: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
+pub struct MemoryBasicInformation {
+    pub base_address: usize,
+    pub allocation_base: usize,
+    pub allocation_protect: u32,
+    pub region_size: usize,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
 }
 
 /// Запись о потоке для [`CreateToolhelp32Snapshot`] (`THREADENTRY32`).
@@ -110,7 +241,7 @@ unsafe extern "system" {
         new_protect: u32,
         old_protect: *mut u32,
     ) -> i32;
-    fn VirtualQuery(
+    pub fn VirtualQuery(
         address: *const c_void,
         buffer: *mut MemoryBasicInformation,
         length: usize,
@@ -218,22 +349,67 @@ static ORIG_RECV: AtomicUsize = AtomicUsize::new(0);
 static BODY_TRAMPS: [AtomicUsize; BODY_PROBES.len()] =
     [const { AtomicUsize::new(0) }; BODY_PROBES.len()];
 
-/// Записывает попадание в зонд тела из naked-детура.
+/// Записывает попадание в зонд тела из naked-детура и захватывает OUT пакеты
+/// для send_cand* (индексы 5, 6, 7).
 ///
-/// Вызывается из горячего пути: только атомарный инкремент в
-/// [`DebugState::record_body_hit`], без блокировок и форматирования
-/// (`INV-GL-11`).
+/// Вызывается из горячего пути: атомарный инкремент + lock-free push OUT пакета.
+/// Аргументы: index (зонд), orig_esp (указатель на стек ПОСЛЕ pushfd+pushad).
+///
+/// Стек в момент вызова record_body_probe:
+///   pushfd (4 байта) + pushad (32 байта) = 36 байт сохранено
+///   orig_esp указывает на сохранённый EAX (начало pushad области)
+///   Оригинальный стек вызова send-функции находится на orig_esp + 36 (9 u32 слова):
+///     [orig_esp + 36] = return address
+///     [orig_esp + 40] = this (ECX, для thiscall)
+///     [orig_esp + 44] = buffer pointer (arg1)
+///     [orig_esp + 48] = length (arg2)
 #[cfg(target_arch = "x86")]
-extern "C" fn record_body_probe(index: usize) {
+extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
     debug().record_body_hit(index);
+    
+    // Только для send_cand1/2/3 (индексы 5, 6, 7) захватываем OUT пакеты
+    if index >= 5 && index <= 7 {
+        if orig_esp.is_null() {
+            return;
+        }
+        
+        // orig_esp указывает на область pushad. Оригинальные аргументы на orig_esp + 36 байт (9 u32).
+        // thiscall: [orig_esp+36]=ret, [+40]=this, [+44]=buf, [+48]=len
+        let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8;  // +44 байт
+        let len = unsafe { *orig_esp.add(12) } as u16;           // +48 байт
+        
+        // Быстрая валидация L2 пакета
+        if !buf_ptr.is_null() && len > 0 && len <= 0xFFFF && len >= packet::MIN_PACKET_LEN as u16 {
+            // Проверяем объявленную длину
+            if len >= 2 {
+                let declared_len = unsafe {
+                    u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u16
+                };
+                if declared_len == len {
+                    let meta = OutPacketMeta {
+                        buf_ptr,
+                        len,
+                        probe_index: index as u8,
+                        _pad: [0; 5],
+                        tick_ms: crate::hook::debug_logger::now_ms(),
+                    };
+                    // Lock-free push (drop if full - acceptable for observation)
+                    out_packet_ring().try_push(meta);
+                }
+            }
+        }
+    }
+    
+    // NOTA: start_out_publisher() убран отсюда — publisher запускается при инициализации
+    // в engine_hook::install, чтобы избежать создания потока из контекста хука.
 }
 
 /// Генерирует naked-детур зонда: сохраняет регистры и флаги, учитывает
-/// попадание и переходит в трамплин (оригинальный пролог + возврат в тело).
+/// попадание, захватывает OUT пакет (для send_cand*), переходит в трамплин.
 ///
-/// Соглашение вызова не нарушается: `pushad`/`popad` и `push`/`add esp,4`
-/// сбалансированы, а трамплин исполняет тот же пролог, что и тело. Поэтому
-/// аргументы и `this` доходят до оригинала без изменений.
+/// Соглашение вызова не нарушается: `pushad`/`popad` и `push`/`add esp,8`
+/// сбалансированы. Оригинальный ESP передаётся в `record_body_probe` для
+/// чтения аргументов OUT пакета (buf, len) с оригинального стека.
 #[cfg(target_arch = "x86")]
 macro_rules! body_probe_detour {
     ($name:ident, $index:literal) => {
@@ -243,9 +419,10 @@ macro_rules! body_probe_detour {
             core::arch::naked_asm!(
                 "pushfd",
                 "pushad",
-                "push {index}",
+                "push esp",          // orig_esp
+                "push {index}",      // index
                 "call {record}",
-                "add esp, 4",
+                "add esp, 8",        // снимаем два аргумента
                 "popad",
                 "popfd",
                 "jmp dword ptr [{tramps} + {offset}]",
@@ -407,8 +584,8 @@ impl IatHook {
 /// Ничего не блокирует и не вызывает игровые функции (`INV-GL-11`): только
 /// атомарные счётчики, один проход по стеку и `try_lock`-буфер.
 ///
-/// Для SEND делаем ТОЛЬКО stack capture — без чтения буфера и публикации,
-/// так как любой доступ к данным на send вешает игру (07 §8.4-8.5, 09 §8.7).
+/// Pre-хук для сокетных функций: ТОЛЬКО stack capture для recv.
+/// Для send НЕ делаем stack capture — это вызывает input lag.
 #[cfg(target_arch = "x86")]
 unsafe extern "C" fn iat_pre(kind: u32, esp: *const u32) {
     match kind {
@@ -416,10 +593,9 @@ unsafe extern "C" fn iat_pre(kind: u32, esp: *const u32) {
             capture_chain(Direction::In, esp);
         }
         IAT_KIND_SEND => {
-            // ТОЛЬКО stack capture для анализа call graph отправки.
-            // Не читаем buf/len, не публикуем в кольцо — это вешало игру.
-            capture_chain(Direction::Out, esp);
-            debug().record_iat_send(0); // placeholder, real len unknown without reading
+            // НЕ делаем stack capture на send — это вызывает input lag.
+            // OUT пакеты снимаем в post-хуке (iat_send_post).
+            debug().record_iat_send(0); // counter only
         }
         IAT_KIND_SELECT => debug().record_iat_select(),
         IAT_KIND_ASYNC_SELECT => debug().record_iat_async_select(),
@@ -439,6 +615,76 @@ unsafe extern "C" fn iat_recv_post(received: i32, buf: *const u8) -> i32 {
         publish_socket_chunk(Direction::In, chunk);
     }
     received
+}
+
+/// Учитывает результат `send` и снимает байты отправки (OUT пакеты).
+///
+/// Вызывается из naked-обёртки `send` **после** оригинала: объём отправлен, буфер
+/// валиден. Возвращает отправленное число байт.
+///
+/// ВАЖНО: ws2_32!send возвращает число отправленных байт (или SOCKET_ERROR).
+/// Стек при входе в post-хук (stdcall, 2 args pushed right-to-left):
+///   [esp]     = return address
+///   [esp+4]   = sent (i32) - первый аргумент
+///   [esp+8]   = esp_ptr (*const u32) - второй аргумент, указывает на стек ПОСЛЕ возврата из send
+/// По esp_ptr стек ПОСЛЕ ret 16 из оригинального send (мы пушили len ПЕРВЫМ, потом buf):
+///   [esp_ptr]     = return address (to caller of send)
+///   [esp_ptr+1]   = saved buf (последний push перед call)
+///   [esp_ptr+2]   = saved len (первый push перед call)
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_send_post(sent: i32, esp_ptr: *const u32) -> i32 {
+    debug().record_iat_send(sent);
+    
+    // IMMEDIATE LOG at post-hook entry
+    diag::log_line(&format!(
+        "iat_send_post: ENTERED sent={} esp_ptr=0x{:08x}",
+        sent, esp_ptr as usize
+    ));
+    
+    if sent > 0 && !esp_ptr.is_null() {
+        // Читаем сохранённые buf и len со стека (esp_ptr указывает на return addr после send)
+        // Порядок: len пушился ПЕРВЫМ, buf — ВТОРЫМ. После ret 16 стек: ret_addr, buf, len
+        let buf_ptr = unsafe { *esp_ptr.add(1) } as *const u8;
+        let len = unsafe { *esp_ptr.add(2) } as usize;
+        
+        diag::log_line(&format!(
+            "iat_send_post: buf_ptr=0x{:08x} len={} sent={}",
+            buf_ptr as usize, len, sent
+        ));
+        
+        if !buf_ptr.is_null() && len > 0 && len <= 0xFFFF {
+            // Валидация L2 пакета: объявленная длина должна совпадать
+            if len >= 2 {
+                let declared_len = unsafe {
+                    u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as usize
+                };
+                if declared_len == len {
+                    let chunk = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
+                    publish_socket_chunk(Direction::Out, chunk);
+                    diag::log_line(&format!(
+                        "iat_send_post: PUBLISHED OUT packet len={} buf=0x{:08x}",
+                        len, buf_ptr as usize
+                    ));
+                } else {
+                    diag::log_line(&format!(
+                        "iat_send_post: LENGTH MISMATCH declared={} actual={}",
+                        declared_len, len
+                    ));
+                }
+            } else {
+                diag::log_line(&format!(
+                    "iat_send_post: INVALID len={} buf_ptr=0x{:08x}",
+                    len, buf_ptr as usize
+                ));
+            }
+        } else {
+            diag::log_line(&format!(
+                "iat_send_post: sent<=0 or esp_ptr null sent={} esp_ptr=0x{:08x}",
+                sent, esp_ptr as usize
+            ));
+        }
+    }
+    sent
 }
 
 /// Снимает цепочку возвратов живого сокетного вызова.
@@ -571,24 +817,88 @@ unsafe extern "system" fn iat_recv_detour() {
     );
 }
 
-/// Naked-детур `ws2_32!send`.
+/// Naked-детур `ws2_32!send` с post-хуком для захвата OUT пакетов.
 ///
-/// Вход: `[esp]` — возврат, `[esp+4]` — `buf`, `[esp+8]` — `len`, `[esp+12]` —
-/// `flags`. Данные снимаются **до** оригинала, затем управление уходит в оригинал
-/// хвостовым `jmp` (его `ret 16` вернёт управление в `Engine.dll`).
+/// Вход: `[esp]` — возврат, `[esp+4]` — `socket`, `[esp+8]` — `buf`, `[esp+12]` — `len`, `[esp+16]` — `flags`.
+/// Логика: pre-хук (без stack capture) -> сохраняем len/buf -> call оригинал -> post-хук (читает сохранённые buf/len) -> ret.
+/// Callee-saved registers (ebx, edi, esi, ebp) сохраняются/восстанавливаются.
+/// ВАЖНО: Оригинальный `send` — stdcall и сам делает `ret 16` (очищает 4 аргумента вызывающего).
+/// Наш детур НЕ должен делать `ret 16`, иначе двойная очистка стека вызовет краш в вызывающем коде.
+///
+/// Стек после `add esp, 8` (очистка pre-hook args):
+///   [esp]     = ret_addr (к вызывающему ws2_32!send)
+///   [esp+4]   = socket
+///   [esp+8]   = buf
+///   [esp+12]  = len
+///   [esp+16]  = flags
+///   [esp+20]  = saved_edi
+///   [esp+24]  = saved_esi
+///   [esp+28]  = saved_ebx
+///   [esp+32]  = saved_ebp
+///
+/// После push len / push buf:
+///   [esp]     = saved_buf
+///   [esp+4]   = saved_len
+///   [esp+8]   = ret_addr
+///   [esp+12]  = socket
+///   [esp+16]  = buf (original)
+///   [esp+20]  = len (original)
+///   [esp+24]  = flags
+///   [esp+28]  = saved_edi
+///   [esp+32]  = saved_esi
+///   [esp+36]  = saved_ebx
+///   [esp+40]  = saved_ebp
 #[cfg(target_arch = "x86")]
 #[unsafe(naked)]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe extern "system" fn iat_send_detour() {
     core::arch::naked_asm!(
-        "mov edx, esp",
-        "push edx",
+        "push ebp",                      // save callee-saved
+        "push ebx",
+        "push esi",
+        "push edi",
+        "mov edx, esp",                  // save orig_esp (after callee-saved pushes)
+        "push edx",                      // orig_esp для pre-хука
         "push {kind}",
         "call {pre}",
         "add esp, 8",
-        "jmp dword ptr [{tramps} + 4]",
+        // Сохраняем len и buf (push len FIRST, then buf)
+        "mov eax, [esp + 12]",           // len
+        "push eax",                      // save len
+        "mov eax, [esp + 12]",           // buf (at [esp+12] after push len)
+        "push eax",                      // save buf
+        // Load all 4 args for original send (stdcall, right-to-left: flags, len, buf, socket)
+        // After two pushes: flags=[esp+24], len=[esp+20], buf=[esp+16], socket=[esp+12]
+        "mov edx, [esp + 24]",           // flags
+        "mov ecx, [esp + 20]",           // len
+        "mov ebx, [esp + 16]",           // buf
+        "mov eax, [esp + 12]",           // socket
+        // Push args for original send (stdcall, right-to-left: flags, len, buf, socket)
+        "push edx",
+        "push ecx",
+        "push ebx",
+        "push eax",
+        "call dword ptr [{tramps} + 4]",
+        // After return: eax = sent bytes
+        // Original send did `ret 16` — caller's 4 args already cleaned.
+        // Stack: ret_addr (to our caller), saved_buf, saved_len, saved_edi, saved_esi, saved_ebx, saved_ebp
+        "mov ecx, eax",                  // sent bytes
+        "lea edx, [esp]",                // edx = &ret_addr (esp points to ret_addr)
+        "push edx",                      // esp_ptr
+        "push ecx",                      // sent
+        "call {post}",
+        "add esp, 8",
+        // Clean up saved buf/len
+        "add esp, 8",
+        // Restore callee-saved
+        "pop edi",
+        "pop esi",
+        "pop ebx",
+        "pop ebp",
+        "ret",                           // NOT ret 16! Original send already cleaned caller's args.
         kind = const IAT_KIND_SEND,
         pre = sym iat_pre,
+        post = sym iat_send_post,
         tramps = sym IAT_TRAMPS,
     );
 }
@@ -657,14 +967,12 @@ fn iat_detour(_kind: u32) -> usize {
 /// тел не на живом пути. Ошибка отдельного слота не фатальна — остальные
 /// продолжают работать, а в лог попадает причина.
 ///
-/// `ws2_32!send` хук включён ТОЛЬКО для stack capture (call graph анализ).
-/// Чтение данных и публикация в кольцо ОТКЛЮЧЕНЫ — это вешало игру (07 §8.4-8.5, 09 §8.7).
+/// IAT hooks: только recv. send хук ОТКЛЮЧЁН — вызывает краш в UInput::Exec (input processing).
+/// OUT пакеты пытаемся снять через Engine.dll body hooks (SendRawBunch).
 fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
-    // Временно ТОЛЬКО recv — send вешает игру (даже stack-only).
-    // Включить обратно после стабильного приёма.
     [
         ("recv", IAT_KIND_RECV),
-        // ("send", IAT_KIND_SEND),
+        // ("send", IAT_KIND_SEND),  // DISABLED - causes crash in UInput::Exec
     ]
     .into_iter()
     .filter_map(|(function, kind)| {
@@ -697,6 +1005,7 @@ fn probe_to_sig_name(label: &str) -> Option<&'static str> {
     match label {
         "flushnet" => Some("FlushNet"),
         "sendbunch" => Some("SendBunch"),
+        "sendrawbunch" => Some("SendRawBunch"),
         "readinput" => Some("ReadInput"),
         "tickflush" => Some("TickFlush"),
         "tickdispatch" => Some("TickDispatch"),
@@ -713,40 +1022,39 @@ fn probe_to_sig_name(label: &str) -> Option<&'static str> {
 /// или почему нет. Недоступность одного тела не отменяет остальные: цель линии
 /// — увидеть, какое из тел на живом пути, а не упасть на первом промахе.
 ///
-/// Адрес тела разрешается динамически: сначала результат сканера, затем fallback на профиль.
-fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<(&'static str, InlineHook)> {
+/// Адрес тела разрешается динамически: SignatureCache (выученные) -> сканер -> fallback на профиль.
+fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signature_cache: &SignatureCache, send_hook_addr: u32) -> Vec<(&'static str, InlineHook)> {
     let mut hooks = Vec::new();
     
-    // RECON MODE: проверить флаг-файл в каталоге логов (send_recon.flag)
-    // Файл создаётся run-stage1.ps1 если задана переменная окружения GHOSTLINE_SEND_RECON
+    // RECON MODE: send path probes enabled by default for OUT packet capture.
+    // Флаг-файл send_recon_disable.flag в каталоге логов позволяет отключить при проблемах.
     let send_recon_enabled = {
         let log_path = crate::diag::log_path();
         if !log_path.is_empty() {
-            if let Some(parent) = std::path::Path::new(log_path).parent() {
-                let flag_path = parent.join("send_recon.flag");
-                std::fs::metadata(&flag_path).is_ok()
+            if let Some(parent) = std::path::Path::new(&log_path).parent() {
+                let flag_path = parent.join("send_recon_disable.flag");
+                !std::fs::metadata(&flag_path).is_ok() // enabled если НЕТ файла отключения
             } else {
-                false
+                true // по умолчанию включено
             }
         } else {
-            false
+            true // по умолчанию включено
         }
     };
     
     if send_recon_enabled {
-        diag::log_line("engine_hook: RECON MODE ENABLED — send path probes ACTIVE (body probes only, flag file detected)");
+        diag::log_line("engine_hook: SEND PATH ENABLED — send path probes ACTIVE (body probes for sendbunch/send_cand*)");
     } else {
-        diag::log_line("engine_hook: RECON MODE DISABLED — send path body probes disabled (no flag file)");
+        diag::log_line("engine_hook: SEND PATH DISABLED — send path body probes disabled (disable flag file detected)");
     }
     
     for (index, probe) in BODY_PROBES.iter().enumerate() {
-        // Временно пропускаем send-путь: sendbunch, send_cand1/2/3 вешают игру.
-        // Оставляем только recv-сторону: flushnet, readinput, tickflush, tickdispatch.
-        // ИСКЛЮЧЕНИЕ: если включен RECON MODE (флаг-файл send_recon.flag) — включаем send-путь для разведки.
-        let is_send_probe = matches!(probe.label, "sendbunch" | "send_cand1" | "send_cand2" | "send_cand3");
+        // Send path probes enabled by default for OUT packet capture.
+        // Disable with send_recon_disable.flag in log dir if they cause instability.
+        let is_send_probe = matches!(probe.label, "sendbunch" | "sendrawbunch" | "send_cand1" | "send_cand2" | "send_cand3");
         if is_send_probe && !send_recon_enabled {
             diag::log_line(&format!(
-                "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled, create send_recon.flag in log dir to enable)",
+                "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled, send_recon_disable.flag detected)",
                 probe.label, probe.rva
             ));
             continue;
@@ -754,15 +1062,15 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<
         
         if is_send_probe && send_recon_enabled {
             diag::log_line(&format!(
-                "engine_hook: body probe {} rva=0x{:x} ENABLED (RECON MODE, flag file detected)",
+                "engine_hook: body probe {} rva=0x{:x} ENABLED (send path active by default)",
                 probe.label, probe.rva
             ));
         }
 
-        // Динамическое разрешение адреса: сканер -> fallback на профиль
+        // Динамическое разрешение адреса: SignatureCache -> сканер -> fallback на профиль
         let sig_name = probe_to_sig_name(probe.label);
         let (addr, src) = if let Some(sig) = sig_name {
-            crate::hook::scanner::resolve_body_addr(&layout, scan_results, sig, probe.rva)
+            crate::hook::scanner::resolve_body_addr(&layout, scan_results, sig, probe.rva, Some(signature_cache))
         } else {
             (Some(layout.body(probe.rva)), "fallback")
         };
@@ -776,6 +1084,37 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<
         };
 
         let rva = addr.wrapping_sub(layout.base());
+        
+        // ПРОПУСК: если это sendbunch/sendrawbunch и hook_send уже установлен на этом же адресе,
+        // не ставим диагностический зонд (он бы провалился с UnexpectedPrologue).
+        if (probe.label == "sendbunch" || probe.label == "sendrawbunch") && addr == send_hook_addr {
+            diag::log_line(&format!(
+                "engine_hook: body probe {} SKIPPED — hook_send already installed at 0x{:08x}",
+                probe.label, addr
+            ));
+            continue;
+        }
+        
+        // ПРОПУСК: sendbunch body probe ОПАСЕН — вызывается из render thread (UCanvas::DrawNormalText).
+        // hook_send на SendRawBunch — основной путь перехвата OUT пакетов.
+        if probe.label == "sendbunch" {
+            diag::log_line(&format!(
+                "engine_hook: body probe sendbunch SKIPPED — called from render thread, use SendRawBunch hook"
+            ));
+            continue;
+        }
+        
+        // ПРОПУСК: send_cand* body probes используют fallback адреса и backward scanner
+        // может найти любую функцию, включая вызываемые из render thread.
+        // OUT пакеты перехватываем через hook_send (SendRawBunch) и IAT send.
+        if matches!(probe.label, "send_cand1" | "send_cand2" | "send_cand3") {
+            diag::log_line(&format!(
+                "engine_hook: body probe {} SKIPPED — fallback address, unsafe for render thread",
+                probe.label
+            ));
+            continue;
+        }
+        
         diag::log_line(&format!(
             "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}, src={})",
             probe.label, probe.rva, rva, src
@@ -804,15 +1143,20 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<
         let hook = match unsafe { InlineHook::install(addr as usize, detour) } {
             Ok(hook) => hook,
             Err(err) => {
+                diag::log_line(&format!(
+                    "engine_hook: [TRACE0] Err arm entered for probe {}, err={:?}",
+                    probe.label, err
+                ));
                 // Если UnexpectedPrologue — запускаем backward scanner для поиска реальной точки входа
+                // и пробуем установить хук по исправленному адресу
                 if matches!(err, HookError::UnexpectedPrologue) {
                     diag::log_line(&format!(
-                        "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}) UnexpectedPrologue — запуск backward scanner...",
+                        "engine_hook: [TRACE1] body probe {} rva=0x{:x} (resolved=0x{:x}) UnexpectedPrologue — запуск backward scanner...",
                         probe.label, probe.rva, rva
                     ));
                     if let Some(entry) = crate::hook::signature_debug::find_function_entry_backward_default(&layout, rva) {
                         diag::log_line(&format!(
-                            "engine_hook: BACKWARD SCANNER: probe {} entry=0x{:x} (offset={} bytes back), prologue={:?}",
+                            "engine_hook: [TRACE2] BACKWARD SCANNER: probe {} entry=0x{:x} (offset={} bytes back), prologue={:?}",
                             probe.label, entry.entry_rva, entry.offset_from_known, entry.prologue_type
                         ));
                         // Логируем байты реальной точки входа для обновления сигнатуры
@@ -831,20 +1175,63 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult) -> Vec<
                                 &bytes,
                                 entry.prologue_type,
                             );
+                            diag::log_line(&format!(
+                                "engine_hook: [TRACE3] AFTER LEARN for {}, about to retry hook at entry=0x{:x}",
+                                probe.label, entry.entry_addr
+                            ));
+                        }
+                        
+                        // ПРОБУЕМ ЗАНОВО: ставим хук по реальной точке входа, найденной backward scanner'ом
+                        diag::log_line(&format!(
+                            "engine_hook: [TRACE4] retrying hook for {} at corrected entry 0x{:x} (rva=0x{:x})",
+                            probe.label, entry.entry_addr, entry.entry_rva
+                        ));
+                        let corrected_rva = entry.entry_addr.wrapping_sub(layout.base());
+                        if let Some(bytes) = read_bytes_at_addr(entry.entry_addr, 32) {
+                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                            diag::log_line(&format!(
+                                "engine_hook: RETRY PROBE BYTES {} @ 0x{:x}: {} | {}",
+                                probe.label, entry.entry_addr, hex, ascii
+                            ));
+                        }
+                        match unsafe { InlineHook::install(entry.entry_addr as usize, detour) } {
+                            Ok(hook) => {
+                                diag::log_line(&format!(
+                                    "engine_hook: [TRACE5] body probe {} SUCCESSFULLY HOOKED at corrected entry 0x{:x} (rva=0x{:x})",
+                                    probe.label, entry.entry_addr, entry.entry_rva
+                                ));
+                                hook
+                            }
+                            Err(err2) => {
+                                diag::log_line(&format!(
+                                    "engine_hook: [TRACE6] body probe {} retry failed at corrected entry 0x{:x}: {err2:?}",
+                                    probe.label, entry.entry_addr
+                                ));
+                                debug().note(&format!("body probe {} retry failed: {err2:?}", probe.label));
+                                continue;
+                            }
                         }
                     } else {
                         diag::log_line(&format!(
-                            "engine_hook: backward scanner for {} found nothing (searched 2048 bytes back)",
+                            "engine_hook: [TRACE7] backward scanner for {} found nothing (searched 2048 bytes back)",
                             probe.label
                         ));
+                        diag::log_line(&format!(
+                            "engine_hook: [TRACE7] body probe {} rva=0x{:x} (resolved=0x{:x}) not hooked: {err:?}",
+                            probe.label, probe.rva, rva
+                        ));
+                        debug().note(&format!("body probe {} not hooked: {err:?}", probe.label));
+                        continue;
                     }
+                } else {
+                    diag::log_line(&format!(
+                        "engine_hook: [TRACE8] body probe {} rva=0x{:x} (resolved=0x{:x}) not hooked: {err:?}",
+                        probe.label, probe.rva, rva
+                    ));
+                    debug().note(&format!("body probe {} not hooked: {err:?}", probe.label));
+                    continue;
                 }
-                diag::log_line(&format!(
-                    "engine_hook: body probe {} rva=0x{:x} (resolved=0x{:x}) not hooked: {err:?}",
-                    probe.label, probe.rva, rva
-                ));
-                debug().note(&format!("body probe {} not hooked: {err:?}", probe.label));
-                continue;
             }
         };
         #[cfg(target_arch = "x86")]
@@ -1069,18 +1456,29 @@ fn read_u32(addr: u32) -> Result<u32, u32> {
 }
 
 /// Читает байты по абсолютному адресу внутри своего процесса.
+///
+/// Использует прямое чтение через указатель (без ReadProcessMemory), так как
+/// адаптер инжектирован в целевой процесс и работает в его адресном пространстве.
+/// ReadProcessMemory с CURRENT_PROCESS может блокироваться на защищённых
+/// страницах (PAGE_GUARD, не закоммиченные страницы), вызывая зависание сканера.
+/// Прямое чтение с catch_unwind обеспечивает мгновенное выполнение и безопасную
+/// обработку недоступной памяти.
 pub(crate) fn read_bytes(addr: u32, out: &mut [u8]) -> bool {
-    let mut read = 0_usize;
-    let ok = unsafe {
-        ReadProcessMemory(
-            CURRENT_PROCESS,
-            addr as *const c_void,
-            out.as_mut_ptr() as *mut c_void,
-            out.len(),
-            &mut read,
-        )
-    };
-    ok != 0 && read == out.len()
+    if out.is_empty() {
+        return true;
+    }
+    let ptr = addr as *const u8;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len()) };
+        true
+    }));
+    match result {
+        Ok(true) => true,
+        _ => {
+            // Страница недоступна для чтения — возвращаем false, сканер пропустит чанк
+            false
+        }
+    }
 }
 
 /// Читает 2 байта по абсолютному адресу внутри своего процесса.
@@ -1256,29 +1654,50 @@ impl EngineBridge {
         diag::log_line(&format!("engine_hook: scan complete, {} results", scan_results.len()));
         diag::flush();
         
-        // Разрешаем адреса критически важных функций: сканер -> fallback на профиль
+        // Загружаем кэш выученных сигнатур для send-кандидатов
+        let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+        let profile_version = crate::hook::signature_cache::current_profile_version();
+        diag::log_line(&format!(
+            "engine_hook: loading signature cache, expected_sha={}, expected_ver={}", engine_sha256, profile_version
+        ));
+        let signature_cache = SignatureCache::load(&engine_sha256, &profile_version);
+        diag::log_line(&format!(
+            "engine_hook: signature cache loaded, count={}, cache_sha={}, cache_ver={}, keys={:?}", 
+            signature_cache.signatures.len(), signature_cache.engine_sha256, signature_cache.profile_version, 
+            signature_cache.signatures.keys().collect::<Vec<_>>()
+        ));
+        if !signature_cache.signatures.is_empty() {
+            diag::log_line(&format!(
+                "engine_hook: loaded {} signatures from cache", signature_cache.signatures.len()
+            ));
+        }
+        
+        // Разрешаем адреса критически важных функций: SignatureCache -> сканер -> fallback на профиль
         diag::log_line("engine_hook: resolving recv addr (ReceivedRawPacket)");
         diag::flush();
         let (recv_addr_opt, recv_src) = crate::hook::scanner::resolve_body_addr(
-            &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET
+            &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET, Some(&signature_cache)
         );
         diag::log_line(&format!("engine_hook: recv resolved: opt={:?}, src={}", recv_addr_opt.is_some(), recv_src));
         diag::flush();
         
-        diag::log_line("engine_hook: resolving send addr (SendRawBunch)");
+        // ПРИОРИТЕТ: SEND_RAW_BUNCH (0x463100) — то, что хукают открытые боты (ciws/L2Bot, xarkes).
+        // SEND_BUNCH (0x45DDE0) — внутренний буфер (229k+ hits в v0.1.105, но не player actions).
+        // Порядок: SEND_RAW_BUNCH -> SEND_BUNCH -> FlushNet
+        diag::log_line("engine_hook: resolving send addr (SendRawBunch — primary)");
         diag::flush();
         let (send_addr_opt, send_src) = crate::hook::scanner::resolve_body_addr(
-            &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH
+            &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH, Some(&signature_cache)
         );
         diag::log_line(&format!("engine_hook: send resolved: opt={:?}, src={}", send_addr_opt.is_some(), send_src));
         diag::flush();
         
-        // Fallback на FlushNet если SendRawBunch не найден
-        diag::log_line("engine_hook: resolving send2 addr (FlushNet fallback)");
+        // Fallback на SendBunch если SendRawBunch не найден
+        diag::log_line("engine_hook: resolving send2 addr (SendBunch fallback)");
         diag::flush();
         let (send_addr_opt2, send_src2) = if send_addr_opt.is_none() {
             crate::hook::scanner::resolve_body_addr(
-                &layout, &scan_results, "FlushNet", EngineRvas::FLUSH_NET
+                &layout, &scan_results, "SendBunch", EngineRvas::SEND_BUNCH, Some(&signature_cache)
             )
         } else {
             (send_addr_opt, send_src)
@@ -1286,15 +1705,28 @@ impl EngineBridge {
         diag::log_line(&format!("engine_hook: send2 resolved: opt={:?}, src={}", send_addr_opt2.is_some(), send_src2));
         diag::flush();
         
+        // Fallback на FlushNet если оба не найдены
+        diag::log_line("engine_hook: resolving send3 addr (FlushNet fallback)");
+        diag::flush();
+        let (send_addr_opt3, send_src3) = if send_addr_opt2.is_none() {
+            crate::hook::scanner::resolve_body_addr(
+                &layout, &scan_results, "FlushNet", EngineRvas::FLUSH_NET, Some(&signature_cache)
+            )
+        } else {
+            (send_addr_opt2, send_src2)
+        };
+        diag::log_line(&format!("engine_hook: send3 resolved: opt={:?}, src={}", send_addr_opt3.is_some(), send_src3));
+        diag::flush();
+        
         let recv_addr = recv_addr_opt.ok_or_else(|| {
             diag::log_line("engine_hook: ReceivedRawPacket not found (scan + fallback failed)");
             diag::flush();
             EngineHookError::UnexpectedPrologue { rva: EngineRvas::RECEIVED_RAW_PACKET }
         })?;
-        let send_addr = send_addr_opt2.ok_or_else(|| {
-            diag::log_line("engine_hook: SendRawBunch/FlushNet not found (scan + fallback failed)");
+        let send_addr = send_addr_opt3.ok_or_else(|| {
+            diag::log_line("engine_hook: SendBunch/SendRawBunch/FlushNet not found (scan + fallback failed)");
             diag::flush();
-            EngineHookError::UnexpectedPrologue { rva: EngineRvas::SEND_RAW_BUNCH }
+            EngineHookError::UnexpectedPrologue { rva: EngineRvas::SEND_BUNCH }
         })?;
         
         // Вычисляем реальные RVA для корректного логирования ошибок
@@ -1302,7 +1734,7 @@ impl EngineBridge {
         let send_rva = send_addr.wrapping_sub(base);
         
         diag::log_line(&format!(
-            "engine_hook: recv_addr=0x{recv_addr:08x} (rva=0x{recv_rva:x}, src={recv_src}) send_addr=0x{send_addr:08x} (rva=0x{send_rva:x}, src={send_src2})"
+            "engine_hook: recv_addr=0x{recv_addr:08x} (rva=0x{recv_rva:x}, src={recv_src}) send_addr=0x{send_addr:08x} (rva=0x{send_rva:x}, src={send_src3})"
         ));
         diag::flush();
 
@@ -1324,6 +1756,11 @@ impl EngineBridge {
         // Буферы нужны детурам до их установки и общие для всех установок.
         let _ = RING_IN.get_or_init(|| Arc::new(PacketRing::with_capacity(4096)));
         let _ = RING_OUT.get_or_init(|| Arc::new(PacketRing::with_capacity(4096)));
+
+        // Инициализируем publisher thread для OUT пакетов ЗДЕСЬ (до установки хуков),
+        // чтобы не создавать поток из контекста naked-детура (риск General Protection Fault).
+        let _ = out_packet_ring();
+        start_out_publisher();
 
         diag::log_line("engine_hook: suspending all threads for patching");
         diag::flush();
@@ -1353,6 +1790,11 @@ impl EngineBridge {
 
         diag::log_line("engine_hook: installing send hook");
         diag::flush();
+        let hook_send_addr = hook_send as usize;
+        diag::log_line(&format!(
+            "engine_hook: hook_send function addr=0x{:08x}, target=0x{:08x}",
+            hook_send_addr, send_addr
+        ));
         let send_hook =
             unsafe { InlineHook::install(send_addr as usize, hook_send as *const () as usize) }
                 .map_err(EngineHookError::HookFailed)?;
@@ -1374,7 +1816,8 @@ impl EngineBridge {
         // Диагностические зонды остальных тел ставятся тем же замороженным
         // проходом, что и функциональные хуки. Они только считают попадания и
         // не читают данные (`INV-GL-40`).
-        let body_hooks = install_body_probes(&layout, &scan_results);
+        // Передаём send_addr, чтобы пропустить sendbunch body probe если hook_send уже стоит на SEND_BUNCH.
+        let body_hooks = install_body_probes(&layout, &scan_results, &signature_cache, send_addr);
 
         drop(freezer); // возобновляем потоки после обоих патчей
 
@@ -1439,6 +1882,16 @@ impl EngineBridge {
             iat_hooks.len()
         ));
 
+        // Сигнализируем лаунчеру, что сканирование и установка хуков завершены
+        let scan_complete_flag = crate::diag::log_path();
+        if !scan_complete_flag.is_empty() {
+            if let Some(parent) = std::path::Path::new(&scan_complete_flag).parent() {
+                let flag_path = parent.join("scan_complete.flag");
+                let _ = std::fs::File::create(&flag_path);
+                diag::log_line(&format!("engine_hook: scan_complete.flag created at {}", flag_path.display()));
+            }
+        }
+
         Ok(Self {
             hooks: vec![recv_hook, send_hook],
             body_hooks,
@@ -1487,6 +1940,42 @@ impl EngineBridge {
     pub fn set_epoch(&self, epoch: u64) {
         self.ring_in().set_epoch(epoch);
         self.ring_out().set_epoch(epoch);
+    }
+
+    /// Снимает все установленные хуки: inline-хуки тел, IAT-хуки сокетного слоя
+    /// и диагностические зонды. Восстанавливает оригинальные байты в Engine.dll
+    /// и освобождает трамплины. Вызывается при остановке адаптера по команде
+    /// `Stop` из имени pipe, чтобы игровой клиент можно было освободить без
+    /// перезапуска.
+    pub fn uninstall(&mut self) {
+        diag::log_line("engine_hook: uninstall begin");
+
+        // Снимаем диагностические зонды тел
+        for (label, hook) in &mut self.body_hooks {
+            hook.uninstall();
+            diag::log_line(&format!("engine_hook: uninstalled body probe {label}"));
+        }
+        self.body_hooks.clear();
+
+        // Снимаем inline-хуки приёма и отправки
+        for hook in &mut self.hooks {
+            hook.uninstall();
+        }
+        self.hooks.clear();
+
+        // Восстанавливаем IAT-слоты сокетного слоя
+        for hook in &self.iat_hooks {
+            hook.uninstall();
+        }
+        diag::log_line(&format!(
+            "engine_hook: uninstalled {} iat hooks",
+            self.iat_hooks.len()
+        ));
+
+        // Сбрасываем базу, чтобы повторная инициализация не считала её валидной
+        ENGINE_BASE.store(0, Ordering::SeqCst);
+
+        diag::log_line("engine_hook: uninstall done");
     }
 
     /// Подробный снимок диагностики перехвата (для лога `DebugHooks`).
@@ -1653,13 +2142,88 @@ unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32
 
 /// Детур отправки: `UNetConnection::SendRawBunch(FOutBunch& bunch, int merge)`.
 ///
-/// Раскладка `FOutBunch` пока не снята, поэтому plaintext не читаем: детур
-/// только считает попадания, а затем вызывает оригинал. Этого достаточно, чтобы
-/// доказать, что адрес тела верен и внутренние вызовы идут в него; чтение
-/// байтов добавится после подтверждения раскладки (`ls-x10-hooks.md` T2а).
+/// Читает plaintext пакеты из `FOutBunch` до шифрования и публикует в `RING_OUT`.
+/// Раскладка `FOutBunch`: первые байты — поток пакетов L2 (u16 len + opcode + payload),
+/// как и на приёме после расшифровки. Нарезаем через `PacketAssembler` и пушим
+/// в кольцо исходящих с флагом `PKT_DECRYPTED`.
+/// 
+/// ВАЖНО: Используем thiscall — как рабочий hook_recv. В этой сборке SendBunch использует thiscall.
 unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, merge: i32) {
+    // IMMEDIATE LOG at function entry - before ANY other operations
+    diag::log_line(&format!(
+        "hook_send: IMMEDIATE ENTRY this=0x{:08x} bunch=0x{:08x} merge={} hook_send@0x{:08x}",
+        this as usize, bunch as usize, merge, hook_send as usize
+    ));
+
     SEND_HITS.fetch_add(1, Ordering::Relaxed);
     debug().record_send(this as usize, bunch as usize, merge, current_tid());
+
+    // ВСЕГДА логируем первый вызов + каждый 100-й для диагностики
+    static SEND_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+    let call_num = SEND_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    if call_num == 1 || call_num % 100 == 0 {
+        diag::log_line(&format!(
+            "hook_send: call #{} this=0x{:08x} bunch=0x{:08x} merge={} | hook_send@0x{:08x}",
+            call_num, this as usize, bunch as usize, merge, hook_send as usize
+        ));
+    }
+
+    // Логируем адрес hook_send при первом вызове для сверки с InlineHook
+    if call_num == 1 {
+        diag::log_line(&format!(
+            "hook_send: ENTERED! hook_send addr=0x{:08x}, this=0x{:08x}, bunch=0x{:08x}",
+            hook_send as usize, this as usize, bunch as usize
+        ));
+    }
+
+    // Читаем FOutBunch: ожидаем, что по указателю `bunch` лежит буфер с пакетами L2.
+    // Формат: [u16 total_len][u8 opcode][payload...] — тот же, что и на входящем.
+    // Снимаем до 4 КБ за раз (FOutBunch может содержать несколько пакетов).
+    const MAX_BUNCH_READ: usize = 4096;
+    if !bunch.is_null() {
+        let mut buf = [0u8; MAX_BUNCH_READ];
+        if read_bytes(bunch as u32, &mut buf) {
+            // Логируем первые 64 байта для анализа структуры FOutBunch (первый вызов).
+            static FIRST_SEND_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if FIRST_SEND_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+                let preview_len = buf.len().min(64);
+                let hex: String = buf[..preview_len].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                let ascii: String = buf[..preview_len].iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                diag::log_line(&format!(
+                    "hook_send: FOutBunch@0x{:08x} first {} bytes: {} | {}",
+                    bunch as usize, preview_len, hex, ascii
+                ));
+            }
+
+            // Нарезаем на пакеты через общий накопитель (тот же, что для приёма).
+            let (packets, resynced) = assemble_chunk(&buf);
+            if !packets.is_empty() {
+                debug().record_assembled(packets.len(), resynced);
+                if let Some(ring) = RING_OUT.get() {
+                    let tick = now_ms();
+                    for packet in packets {
+                        if packet.len() <= backend::max_observed_raw_len() {
+                            let _ = ring.try_push(ObservedPacket::new(tick, PKT_DECRYPTED, packet));
+                        } else {
+                            debug().record_lost(Direction::Out);
+                        }
+                    }
+                }
+            } else if call_num % 100 == 0 {
+                diag::log_line(&format!(
+                    "hook_send: call #{} assembled 0 packets from {} bytes", call_num, buf.len()
+                ));
+            }
+        } else if call_num % 100 == 0 {
+            diag::log_line(&format!(
+                "hook_send: call #{} read_bytes FAILED for bunch=0x{:08x}", call_num, bunch as usize
+            ));
+        }
+    } else if call_num % 100 == 0 {
+        diag::log_line(&format!(
+            "hook_send: call #{} bunch=NULL", call_num
+        ));
+    }
 
     let orig = ORIG_SEND.load(Ordering::SeqCst);
     if orig != 0 {

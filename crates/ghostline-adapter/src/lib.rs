@@ -276,6 +276,9 @@ mod win {
         install_notes_logged: bool,
         /// Tick установления текущего соединения — для длительности сессии.
         connected_ms: u64,
+        /// Запрошена остановка адаптера (команда `Stop` из pipe): после
+        /// ответа `StopAck` serve-цикл завершится и хуки будут сняты.
+        stop_requested: bool,
     }
 
     impl SessionState {
@@ -391,12 +394,30 @@ mod win {
                 last_debug_log_ms: 0,
                 install_notes_logged: false,
                 connected_ms: 0,
+                stop_requested: false,
             };
 
             let mut connected = false;
             let mut buf = vec![0_u8; MAX_FRAME_LEN];
 
             loop {
+                // Команда остановки от клиента: снимаем хуки, закрываем канал и
+                // завершаем serve-цикл, чтобы игровой клиент можно было
+                // освободить без перезапуска.
+                if state.stop_requested {
+                    log_line("stop: completing current session and shutting down");
+                    if connected {
+                        end_session(&mut state, "stop_requested");
+                        unsafe { DisconnectNamedPipe(pipe) };
+                        connected = false;
+                    }
+                    if let Some(mut bridge) = state.bridge.take() {
+                        bridge.uninstall();
+                    }
+                    log_line("stop: hooks uninstalled, serve loop exiting");
+                    break;
+                }
+
                 // Периодический подробный снимок счётчиков и сэмплов перехвата —
                 // только пока идёт подтверждённый сеанс (шаг 5.2 плана 12). После
                 // конца сеанса подготовка и запись снимков прекращаются, а
@@ -552,6 +573,11 @@ mod win {
             },
             Message::SendPacket { pkt_flags, raw, .. } => {
                 handle_send_packet(state, pkt_flags, raw, header.seq)
+            }
+            Message::Stop { reason } => {
+                log_line(&format!("stop requested by client: {reason}"));
+                state.stop_requested = true;
+                Message::StopAck { ok: true }
             }
             _ => Message::Error {
                 error_code: ErrorCode::UnsupportedKind as u32,

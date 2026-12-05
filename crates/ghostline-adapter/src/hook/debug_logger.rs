@@ -105,7 +105,7 @@ pub struct DebugConfig {
 
 impl Default for DebugConfig {
     fn default() -> Self {
-        Self { enabled: false, level: LogLevel::Error }
+        Self { enabled: true, level: LogLevel::Debug }
     }
 }
 

@@ -46,6 +46,14 @@ pub mod stack_walker;
 #[cfg(windows)]
 pub mod runtime;
 
+/// Реэкспорт типов и функций из runtime для scanner.rs
+#[cfg(windows)]
+pub use runtime::{
+    VirtualQuery, MemoryBasicInformation, MEM_COMMIT,
+    PAGE_READONLY, PAGE_READWRITE_, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+};
+
 /// Длина перезаписываемой части пролога: префикс (6) + `imm32` push (4).
 pub const PROLOGUE_LEN: usize = 10;
 

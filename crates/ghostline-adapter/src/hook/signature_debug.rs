@@ -240,11 +240,10 @@ pub enum PrologueType {
 
 /// Сканирует назад от известного адреса внутри функции для поиска точки входа.
 ///
-/// Ищет стандартные прологи x86:
-/// - `55 8B EC` — стандартный пролог (push ebp; mov ebp, esp)
-/// - `55 8B EC 6A FF` — начало SEH пролога MSVC
-/// - `83 EC XX` — выделение стека (sub esp, imm8)
-/// - `81 EC XX XX XX XX` — выделение стека (sub esp, imm32)
+/// Ищет стандартные прологи x86 в порядке приоритета:
+/// 1. SEH пролог MSVC (55 8B EC 6A FF 68 ... 64 A1 ... 50 64 89 25) — реальная точка входа функции
+/// 2. Стандартный пролог (55 8B EC) — если SEH не найден
+/// 3. StackAlloc (83 EC XX / 81 EC XX XX XX XX) — только если выше не найдено в разумном диапазоне
 ///
 /// Останавливается при достижении начала модуля или после max_search байт.
 ///
@@ -267,9 +266,6 @@ pub fn find_function_entry_backward(
     // Максимальный поиск назад
     let search_limit = max_search.min(known_rva.saturating_sub(0x1000));
     
-    let mut best_match: Option<BackwardScanResult> = None;
-    let mut best_distance = u32::MAX;
-    
     // Лог начала сканирования
     crate::dlog!(
         crate::hook::debug_logger::LogLevel::Debug,
@@ -281,8 +277,23 @@ pub fn find_function_entry_backward(
         crate::hook::debug_logger::LogContext::new().rva(known_rva)
     );
     
-    let mut best_match: Option<BackwardScanResult> = None;
-    let mut best_distance = u32::MAX;
+    let mut seh_match: Option<BackwardScanResult> = None;
+    let mut seh_distance = u32::MAX;
+    let mut standard_match: Option<BackwardScanResult> = None;
+    let mut standard_distance = u32::MAX;
+    let mut stackalloc_match: Option<BackwardScanResult> = None;
+    let mut stackalloc_distance = 0u32; // ищем максимальный offset (самый дальний function entry)
+    
+    // ВАЖНО: Сначала собираем ВСЕ стандартные прологи (55 8B EC) в диапазоне 50..500,
+    // чтобы потом проверить каждый на предмет function entry (sub esp >= 0x14 + push regs + frame setup)
+    // Это решает проблему: generic standard_match находит inner prologue раньше,
+    // и мы должны отфильтровать только настоящие function entry.
+    struct StandardPrologueCandidate {
+        offset: u32,
+        addr: u32,
+        rva: u32,
+    }
+    let mut standard_candidates: Vec<StandardPrologueCandidate> = Vec::new();
     
     // Ищем назад от known_addr
     for offset in 1..=search_limit {
@@ -295,7 +306,7 @@ pub fn find_function_entry_backward(
         
         // Читаем байты по адресу
         let bytes = unsafe {
-            std::slice::from_raw_parts(addr as *const u8, 16.min(search_limit - offset + 1) as usize)
+            std::slice::from_raw_parts(addr as *const u8, 24.min(search_limit - offset + 1) as usize)
         };
         
         if bytes.len() < 3 {
@@ -317,45 +328,15 @@ pub fn find_function_entry_backward(
             continue;
         }
         
-        // Проверяем стандартный пролог: 55 8B EC
-        if bytes[0] == 0x55 && bytes[1] == 0x8B && bytes[2] == 0xEC {
-            let rva = addr - base;
-            let prologue_type = if bytes.len() >= 5 && bytes[3] == 0x6A && bytes[4] == 0xFF {
-                PrologueType::Seh
-            } else {
-                PrologueType::Standard
-            };
-            
-            let result = BackwardScanResult {
-                entry_rva: rva,
-                entry_addr: addr,
-                offset_from_known: offset,
-                prologue_type,
-            };
-            
-            // Предпочитаем более близкий пролог
-            if offset < best_distance {
-                best_distance = offset;
-                best_match = Some(result);
-                let hex: String = bytes.iter().take(12).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                crate::dlog!(
-                    crate::hook::debug_logger::LogLevel::Debug,
-                    crate::hook::debug_logger::LogCategory::Signature,
-                    &format!(
-                        "backward_scan: FOUND prologue type={:?} offset={} rva=0x{:x} bytes={}",
-                        prologue_type, offset, rva, hex
-                    ),
-                    crate::hook::debug_logger::LogContext::new().rva(rva).addr(addr)
-                );
-            }
-        }
-        
-        // Проверяем SEH пролог (более полный): 55 8B EC 6A FF 68 XX XX XX XX 64 A1 00 00 00 00 50 64 89 25
+        // === ПРИОРИТЕТ 1: Полный SEH пролог MSVC (гибкий) ===
+        // 55 8B EC 6A FF 68 XX XX XX XX 64 A1 00 00 00 00 50 64 89 25 XX XX XX XX
+        // Фиксированные байты: 0,1,2,3,4,5, 10,11,12,13,14,15, 16,17,18,19
+        // Переменные: 6-9 (handler addr), 20-23 (frame addr)
         if bytes.len() >= 20 
             && bytes[0] == 0x55 && bytes[1] == 0x8B && bytes[2] == 0xEC
             && bytes[3] == 0x6A && bytes[4] == 0xFF
             && bytes[5] == 0x68
-            && bytes[10] == 0x64 && bytes[11] == 0xA1
+            && bytes[10] == 0x64 && bytes[11] == 0xA1 && bytes[12] == 0x00 && bytes[13] == 0x00 && bytes[14] == 0x00 && bytes[15] == 0x00
             && bytes[16] == 0x50 && bytes[17] == 0x64 && bytes[18] == 0x89 && bytes[19] == 0x25 {
             let rva = addr - base;
             let result = BackwardScanResult {
@@ -365,52 +346,274 @@ pub fn find_function_entry_backward(
                 prologue_type: PrologueType::Seh,
             };
             
-            if offset < best_distance {
-                best_distance = offset;
-                best_match = Some(result);
+            if offset < seh_distance {
+                seh_distance = offset;
+                seh_match = Some(result);
+                let hex: String = bytes.iter().take(20).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                crate::dlog!(
+                    crate::hook::debug_logger::LogLevel::Debug,
+                    crate::hook::debug_logger::LogCategory::Signature,
+                    &format!(
+                        "backward_scan: SEH FOUND offset={} rva=0x{:x} bytes={}",
+                        offset, rva, hex
+                    ),
+                    crate::hook::debug_logger::LogContext::new().rva(rva).addr(addr)
+                );
             }
         }
         
-        // Проверяем sub esp, imm8: 83 EC XX
-        if bytes[0] == 0x83 && bytes[1] == 0xEC {
+        // === Сбор стандартных прологов (55 8B EC) для проверки function entry ===
+        // Запоминаем все стандартные прологи в диапазоне 50..2000 для последующей валидации
+        // (расширен с 500 до 2000 - функции могут быть дальше)
+        if bytes[0] == 0x55 && bytes[1] == 0x8B && bytes[2] == 0xEC && offset >= 50 && offset <= 2000 {
+            standard_candidates.push(StandardPrologueCandidate {
+                offset,
+                addr,
+                rva: addr - base,
+            });
+            eprintln!("[BACKWARD_SCAN] collected standard prologue candidate offset={} rva=0x{:x} addr=0x{:x}", offset, addr - base, addr);
+        }
+        
+        // === ДОПОЛНИТЕЛЬНЫЙ ПОИСК: ищем sub esp ≥ 0x14 БЕЗ требования 55 8B EC ===
+        // Engine.dll может использовать оптимизированные прологи без frame pointer
+        // Ищем: 83 EC XX (где XX >= 0x14) или 81 EC XX XX XX XX (где значение >= 0x14)
+        // в диапазоне 50..2000
+        if offset >= 50 && offset <= 2000 {
+            if bytes.len() >= 3 && bytes[0] == 0x83 && bytes[1] == 0xEC {
+                let stack_size = bytes[2] as u32;
+                if stack_size >= 0x14 {
+                    // Нашли sub esp, imm8 ≥ 0x14 - запоминаем как кандидата
+                    standard_candidates.push(StandardPrologueCandidate {
+                        offset,
+                        addr,
+                        rva: addr - base,
+                    });
+                    eprintln!("[BACKWARD_SCAN] collected StackAlloc(imm8) candidate offset={} rva=0x{:x} stack_size=0x{:x}", offset, addr - base, stack_size);
+                }
+            } else if bytes.len() >= 6 && bytes[0] == 0x81 && bytes[1] == 0xEC {
+                let stack_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+                if stack_size >= 0x14 {
+                    standard_candidates.push(StandardPrologueCandidate {
+                        offset,
+                        addr,
+                        rva: addr - base,
+                    });
+                    eprintln!("[BACKWARD_SCAN] collected StackAlloc(imm32) candidate offset={} rva=0x{:x} stack_size=0x{:x}", offset, addr - base, stack_size);
+                }
+            }
+        }
+        
+        // === ПРИОРИТЕТ 2: Стандартный пролог (55 8B EC) с 6A FF (SEH) ===
+        // Только если полный SEH не найден — generic fallback
+        if seh_match.is_none() && bytes[0] == 0x55 && bytes[1] == 0x8B && bytes[2] == 0xEC {
+            let prologue_type = if bytes.len() >= 5 && bytes[3] == 0x6A && bytes[4] == 0xFF {
+                PrologueType::Seh
+            } else {
+                PrologueType::Standard
+            };
+            
             let rva = addr - base;
             let result = BackwardScanResult {
                 entry_rva: rva,
                 entry_addr: addr,
                 offset_from_known: offset,
-                prologue_type: PrologueType::StackAlloc,
+                prologue_type,
             };
             
-            if offset < best_distance {
-                best_distance = offset;
-                best_match = Some(result);
-            }
-        }
-        
-        // Проверяем sub esp, imm32: 81 EC XX XX XX XX
-        if bytes.len() >= 6 && bytes[0] == 0x81 && bytes[1] == 0xEC {
-            let rva = addr - base;
-            let result = BackwardScanResult {
-                entry_rva: rva,
-                entry_addr: addr,
-                offset_from_known: offset,
-                prologue_type: PrologueType::StackAlloc,
-            };
-            
-            if offset < best_distance {
-                best_distance = offset;
-                best_match = Some(result);
+            if offset < standard_distance {
+                standard_distance = offset;
+                standard_match = Some(result);
+                let hex: String = bytes.iter().take(12).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                crate::dlog!(
+                    crate::hook::debug_logger::LogLevel::Debug,
+                    crate::hook::debug_logger::LogCategory::Signature,
+                    &format!(
+                        "backward_scan: STANDARD FOUND type={:?} offset={} rva=0x{:x} bytes={}",
+                        prologue_type, offset, rva, hex
+                    ),
+                    crate::hook::debug_logger::LogContext::new().rva(rva).addr(addr)
+                );
             }
         }
     }
+    
+    // === ПРИОРИТЕТ 3 (действует ПЕРЕД generic Standard): StackAlloc FUNCTION ENTRY detection ===
+    // Проверяем собранных кандидатов на предмет настоящего function entry.
+    // Кандидаты двух типов:
+    //  1. 55 8B EC пролог - смотрим вперед за sub esp ≥ 0x14
+    //  2. Прямой sub esp ≥ 0x14 - валидируем на месте
+    // Выбираем ДАЛЬНЕЙШИЙ (max offset) валидный function entry
+    for candidate in &standard_candidates {
+        // Читаем байты по адресу кандидата
+        let bytes_at_candidate = unsafe {
+            std::slice::from_raw_parts(candidate.addr as *const u8, 48)
+        };
+        
+        if bytes_at_candidate.len() < 6 {
+            continue;
+        }
+        
+        let mut is_function_entry = false;
+        let mut stack_size = 0u32;
+        let mut has_55_8b_ec_prologue = false;
+        
+        // Тип 1: Кандидат это 55 8B EC - смотрим вперед (addr + 3)
+        if bytes_at_candidate[0] == 0x55 && bytes_at_candidate[1] == 0x8B && bytes_at_candidate[2] == 0xEC {
+            has_55_8b_ec_prologue = true;
+            let forward_bytes = unsafe {
+                std::slice::from_raw_parts((candidate.addr as usize).wrapping_add(3) as *const u8, 48)
+            };
+            
+            if forward_bytes.len() >= 3 {
+                // Проверяем sub esp, imm8: 83 EC XX
+                if forward_bytes[0] == 0x83 && forward_bytes[1] == 0xEC {
+                    stack_size = forward_bytes[2] as u32;
+                    if stack_size >= 0x14 {
+                        is_function_entry = true;
+                    }
+                }
+                // Проверяем sub esp, imm32: 81 EC XX XX XX XX
+                else if forward_bytes[0] == 0x81 && forward_bytes[1] == 0xEC && forward_bytes.len() >= 6 {
+                    stack_size = u32::from_le_bytes([forward_bytes[2], forward_bytes[3], forward_bytes[4], forward_bytes[5]]);
+                    if stack_size >= 0x14 {
+                        is_function_entry = true;
+                    }
+                }
+            }
+        }
+        // Тип 2: Кандидат это ПРЯМОЙ sub esp ≥ 0x14 - валидируем на месте
+        else if bytes_at_candidate[0] == 0x83 && bytes_at_candidate[1] == 0xEC {
+            stack_size = bytes_at_candidate[2] as u32;
+            if stack_size >= 0x14 {
+                is_function_entry = true;
+            }
+        }
+        else if bytes_at_candidate[0] == 0x81 && bytes_at_candidate[1] == 0xEC && bytes_at_candidate.len() >= 6 {
+            stack_size = u32::from_le_bytes([bytes_at_candidate[2], bytes_at_candidate[3], bytes_at_candidate[4], bytes_at_candidate[5]]);
+            if stack_size >= 0x14 {
+                is_function_entry = true;
+            }
+        }
+        
+        // Дополнительная проверка: есть ли push regs / frame setup (для логирования)
+        let check_bytes = if has_55_8b_ec_prologue {
+            // Для 55 8B EC смотрим после sub esp
+            unsafe { std::slice::from_raw_parts((candidate.addr as usize).wrapping_add(6) as *const u8, 32) }
+        } else {
+            // Для прямого sub esp смотрим после него
+            unsafe { std::slice::from_raw_parts((candidate.addr as usize).wrapping_add(if bytes_at_candidate[0] == 0x83 { 3 } else { 6 }) as *const u8, 32) }
+        };
+        
+        let has_push_regs = if is_function_entry && check_bytes.len() >= 10 {
+            check_bytes[..10.min(check_bytes.len())].iter().any(|&b| b == 0x53 || b == 0x56 || b == 0x57)
+        } else { false };
+        
+        let has_frame_setup = if is_function_entry && check_bytes.len() >= 10 {
+            check_bytes[..10.min(check_bytes.len())].windows(3).any(|w| w == [0x89, 0x65, 0xF0])
+        } else { false };
+        
+        // Forced debug output to trace what we're finding
+        eprintln!(
+            "[BACKWARD_SCAN] candidate offset={} rva=0x{:x} type={} is_fn_entry={} stack_size=0x{:x} push_regs={} frame_setup={} bytes={:02x?}",
+            candidate.offset, 
+            candidate.rva, 
+            if has_55_8b_ec_prologue { "55_8B_EC" } else { "direct_sub_esp" },
+            is_function_entry, 
+            stack_size, 
+            has_push_regs, 
+            has_frame_setup,
+            &bytes_at_candidate[..20.min(bytes_at_candidate.len())]
+        );
+        
+        if is_function_entry {
+            let result = BackwardScanResult {
+                entry_rva: candidate.rva,
+                entry_addr: candidate.addr,
+                offset_from_known: candidate.offset,
+                prologue_type: PrologueType::StackAlloc,
+            };
+            
+            // Для function entry выбираем ДАЛЬНЕЙШИЙ (самый дальний) offset
+            if candidate.offset > stackalloc_distance {
+                stackalloc_distance = candidate.offset;
+                stackalloc_match = Some(result);
+                let hex: String = bytes_at_candidate.iter()
+                    .take(32)
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                crate::dlog!(
+                    crate::hook::debug_logger::LogLevel::Debug,
+                    crate::hook::debug_logger::LogCategory::Signature,
+                    &format!(
+                        "backward_scan: StackAlloc FUNCTION ENTRY offset={} rva=0x{:x} stack_size=0x{:x} push_regs={} frame_setup={} bytes={}",
+                        candidate.offset, candidate.rva, stack_size, has_push_regs, has_frame_setup, hex
+                    ),
+                    crate::hook::debug_logger::LogContext::new().rva(candidate.rva).addr(candidate.addr)
+                );
+            }
+        }
+    }
+    
+    // === Финальный выбор: приоритет HOOKABLE PROLOGUE > SEH > Standard > StackAlloc ===
+    // Важно: InlineHook требует стандартный пролог (55 8B EC или полный SEH) для установки хука.
+    // StackAlloc FUNCTION ENTRY часто не имеют стандартного пролога и НЕ хукабельны.
+    // SEH прологи (55 8B EC 6A FF 68...) и Standard (55 8B EC) ХУКАБЕЛЬНЫ.
+    // Среди хукабельных прологов выбираем ДАЛЬНЕЙШИЙ (max offset), что ближе к реальному function entry.
+    //
+    // Логика:
+    // 1. Собираем все хукабельные прологи: SEH + Standard (55 8B EC)
+    // 2. Выбираем ДАЛЬНЕЙШИЙ (максимальный offset) - ближе к real function entry
+    // 3. Только если хукабельных нет — fallback к StackAlloc (но он может не захукаться)
+    
+    // Находим самый дальний хукабельный пролог (SEH или Standard)
+    let mut hookable_match: Option<BackwardScanResult> = None;
+    let mut hookable_distance = 0u32; // ищем максимальный offset
+    
+    // Проверяем seh_match
+    if let Some(seh) = &seh_match {
+        if seh.offset_from_known > hookable_distance {
+            hookable_distance = seh.offset_from_known;
+            hookable_match = Some(seh.clone());
+        }
+    }
+    
+    // Проверяем standard_match (только если это Standard с 55 8B EC, не SEH)
+    if let Some(std) = &standard_match {
+        if matches!(std.prologue_type, PrologueType::Standard) && std.offset_from_known > hookable_distance {
+            hookable_distance = std.offset_from_known;
+            hookable_match = Some(std.clone());
+        }
+    }
+    
+    // Финальный выбор: хукабельный > StackAlloc > Standard(SEH) fallback
+    let best_match = hookable_match.or(stackalloc_match).or(standard_match).or(seh_match);
+    
+    // Forced debug output for final result
+    eprintln!(
+        "[BACKWARD_SCAN] RESULT: seh_match={:?} standard_match={:?} hookable_match={:?} stackalloc_match={:?} -> best={:?}",
+        seh_match.as_ref().map(|m| (m.entry_rva, m.offset_from_known)),
+        standard_match.as_ref().map(|m| (m.entry_rva, m.offset_from_known)),
+        hookable_match.as_ref().map(|m| (m.entry_rva, m.offset_from_known)),
+        stackalloc_match.as_ref().map(|m| (m.entry_rva, m.offset_from_known)),
+        best_match.as_ref().map(|m| (m.entry_rva, m.offset_from_known, format!("{:?}", m.prologue_type)))
+    );
     
     if let Some(ref result) = best_match {
         crate::dlog!(
             crate::hook::debug_logger::LogLevel::Info,
             crate::hook::debug_logger::LogCategory::Signature,
             &format!(
-                "backward_scan: RESULT entry_rva=0x{:x} offset={} prologue={:?}",
-                result.entry_rva, result.offset_from_known, result.prologue_type
+                "backward_scan: RESULT entry_rva=0x{:x} offset={} prologue={:?} (priority={})",
+                result.entry_rva, 
+                result.offset_from_known, 
+                result.prologue_type,
+                match result.prologue_type {
+                    PrologueType::Seh => "SEH",
+                    PrologueType::Standard => "Standard",
+                    PrologueType::StackAlloc => "StackAlloc",
+                    PrologueType::Unknown => "Unknown",
+                }
             ),
             crate::hook::debug_logger::LogContext::new().rva(result.entry_rva).addr(result.entry_addr)
         );
@@ -426,10 +629,10 @@ pub fn find_function_entry_backward(
     best_match
 }
 
-/// Удобная обёртка с дефолтным max_search=2048 (2 KB).
+/// Удобная обёртка с дефолтным max_search=16384 (16 KB).
 pub fn find_function_entry_backward_default(
     layout: &EngineLayout,
     known_rva: u32,
 ) -> Option<BackwardScanResult> {
-    find_function_entry_backward(layout, known_rva, 2048)
+    find_function_entry_backward(layout, known_rva, 16384)
 }

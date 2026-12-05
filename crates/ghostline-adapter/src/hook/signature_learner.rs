@@ -3,18 +3,18 @@
 use crate::hook::signature_cache::CachedSignature;
 use crate::hook::signature_debug::PrologueType;
 
-/// Генерирует сигнатуру (pattern + mask) из байт пролога точки входа.
+/// Генерирует сигнатуру (pattern + mask) из байт точки входа функции.
 ///
-/// Берёт первые N байт (до 24) и создаёт маску:
-/// - Фиксированные байты пролога → 0xFF
-/// - Переменные (imm8, imm32, адреса) → 0x00
+/// Берёт пролог + уникальную часть тела функции (до 32 байт всего).
+/// Для StackAlloc типов захватывает больше байт после пролога,
+/// чтобы сделать сигнатуру уникальной.
 ///
 /// Возвращает (pattern, mask, длина значимой части).
 pub fn generate_signature_from_entry_bytes(
     bytes: &[u8],
     prologue_type: PrologueType,
 ) -> (Vec<u8>, Vec<u8>, usize) {
-    let max_len = bytes.len().min(24);
+    let max_len = bytes.len().min(32); // увеличено с 24 до 32 для уникальности
     let mut pattern = Vec::with_capacity(max_len);
     let mut mask = Vec::with_capacity(max_len);
     
@@ -66,20 +66,35 @@ pub fn generate_signature_from_entry_bytes(
         }
         crate::hook::signature_debug::PrologueType::StackAlloc => {
             // sub esp, imm8 (83 EC XX) или sub esp, imm32 (81 EC XX XX XX XX)
-            if bytes.len() >= 2 && bytes[0] == 0x83 && bytes[1] == 0xEC {
+            // ПРОБЛЕМА: только пролог не уникален (много sub esp, XX)
+            // РЕШЕНИЕ: захватываем больше байт ПОСЛЕ пролога с маской 0xFF
+            // для первых уникальных инструкций тела функции
+            
+            let prologue_len = if bytes.len() >= 2 && bytes[0] == 0x83 && bytes[1] == 0xEC {
                 // sub esp, imm8
-                pattern.extend_from_slice(&[0x83, 0xEC, 0x00]);
-                mask.extend_from_slice(&[0xFF, 0xFF, 0x00]);
+                pattern.extend_from_slice(&[0x83, 0xEC, bytes[2]]); // конкретный imm8
+                mask.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+                3
             } else if bytes.len() >= 6 && bytes[0] == 0x81 && bytes[1] == 0xEC {
                 // sub esp, imm32
-                pattern.extend_from_slice(&[0x81, 0xEC, 0x00, 0x00, 0x00, 0x00]);
-                mask.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+                pattern.extend_from_slice(&[0x81, 0xEC, bytes[2], bytes[3], bytes[4], bytes[5]]);
+                mask.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+                6
             } else {
-                // Fallback: первые байты как есть
-                for &b in &bytes[..max_len] {
-                    pattern.push(b);
-                    mask.push(0xFF);
-                }
+                // Fallback
+                let fallback_len = max_len.min(bytes.len());
+                pattern.extend_from_slice(&bytes[..fallback_len]);
+                mask.extend_from_slice(&vec![0xFF; fallback_len]);
+                fallback_len
+            };
+            
+            // КРИТИЧНО: добавляем уникальные байты тела функции ПОСЛЕ пролога
+            // (до max_len всего). Маска 0xFF — требовать точное совпадение.
+            let remaining = max_len - prologue_len;
+            if remaining > 0 && bytes.len() > prologue_len {
+                let body_bytes = &bytes[prologue_len..prologue_len + remaining.min(bytes.len() - prologue_len)];
+                pattern.extend_from_slice(body_bytes);
+                mask.extend_from_slice(&vec![0xFF; body_bytes.len()]);
             }
         }
         crate::hook::signature_debug::PrologueType::Unknown => {

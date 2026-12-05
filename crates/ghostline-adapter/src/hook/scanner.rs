@@ -12,6 +12,11 @@ use crate::hook::engine::{EngineLayout, EngineRvas, ENGINE_IMAGE_SIZE};
 use crate::hook::runtime::read_bytes;
 use crate::hook::signature_cache::{SignatureCache, current_engine_sha256, current_profile_version};
 use crate::hook::signature_learner::learn_from_backward_scan;
+use std::time::Instant;
+
+/// Длина быстрого префикса для поиска (байты с маской 0xFF в начале паттерна).
+/// Для стандартного MSVC пролога это 3 байта: 55 8B EC (push ebp; mov ebp, esp).
+const FAST_PREFIX_MAX: usize = 4;
 
 #[allow(unused_macros)]
 macro_rules! dlog {
@@ -133,7 +138,11 @@ static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
     },
     HardcodedSignature {
         name: "SendRawBunch",
-        // SEH пролог + уникальный sub esp,60
+        // SEH пролог + уникальный sub esp,60 + mov [ebp-10],esp + mov edi, ecx + уникальная последовательность
+        // Настоящий SendRawBunch (RVA 0x463100): после 89 65 F0 → 8B F9 C7 45 FC 00 00 00 00 9B 8B 75 08 83 7E 5C 00 74...
+        // False positive (RVA 0x73db0): 8B F1 ... 9B D9 46 0C... (FPU инструкции)
+        // False positive 2 (RVA 0x21ef20): тоже 8B F9, но дальше другая последовательность
+        // Длина ~40 байт — уникальна для настоящего SendRawBunch
         pattern: &[
             0x55, 0x8B, 0xEC,
             0x6A, 0xFF,
@@ -141,9 +150,15 @@ static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
             0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
             0x50,
             0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
-            0x83, 0xEC, 0x60,           // sub esp, 60 (УНИКАЛЬНО для SendRawBunch)
+            0x83, 0xEC, 0x60,           // sub esp, 60 (УНИКАЛЬНО)
             0x53, 0x56, 0x57,
             0x89, 0x65, 0xF0,           // mov [ebp-10], esp
+            0x8B, 0xF9,                 // mov edi, ecx (vs 8B F1 у false positive 1)
+            0xC7, 0x45, 0xFC, 0x00, 0x00, 0x00, 0x00, // mov [ebp-4], 0
+            0x9B,                       // wait/fwait
+            0x8B, 0x75, 0x08,           // mov esi, [ebp+8]
+            0x83, 0x7E, 0x5C, 0x00,     // cmp dword [esi+5Ch], 0
+            0x74,                       // jz short (vs 0F 85 у false positive)
         ],
         mask: &[
             0xFF, 0xFF, 0xFF,
@@ -152,9 +167,15 @@ static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
             0xFF,
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF,           // sub esp, 60 (конкретное!)
+            0xFF, 0xFF, 0xFF,           // sub esp, 60
             0xFF, 0xFF, 0xFF,
             0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,                 // mov edi, ecx
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // mov [ebp-4], 0 (7 байт: C7 45 FC 00 00 00 00)
+            0xFF,                       // wait
+            0xFF, 0xFF, 0xFF,           // mov esi, [ebp+8]
+            0xFF, 0xFF, 0xFF, 0xFF,     // cmp [esi+5Ch], 0
+            0xFF,                       // jz short
         ],
         expected_rva: EngineRvas::SEND_RAW_BUNCH,
     },
@@ -248,7 +269,7 @@ pub type ScanResult = Vec<(String, u32)>;
 /// Сигнатуры уникальны (SEH пролог + уникальные байты), поэтому большая дельта не даёт false positive.
 const MAX_RVA_DELTA: u32 = 0x800000;
 
-/// Сканирует образ Engine.dll по сигнатурам (кэш + хардкод).
+/// Сканирует образ Engine.dll по сигнатурам (кэш адресов + кэш сигнатур + хардкод).
 /// Возвращает вектор найденных (имя, RVA).
 pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     let base = layout.base();
@@ -259,11 +280,43 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
         base, image_end, ENGINE_IMAGE_SIZE
     ));
     
-    // Загружаем набор сигнатур (кэш + хардкод)
-    let sig_set = SignatureSet::new(layout);
-    let mut results = Vec::new();
+    // 1. Пробуем загрузить адреса из кэша (мгновенный старт при повторных запусках)
+    let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+    let profile_version = crate::hook::signature_cache::current_profile_version();
+    let target_names = ["ReceivedRawPacket", "SendRawBunch", "FlushNet", "SendBunch", "ReadInput"];
+    let cached = crate::hook::signature_cache::try_load_cached_addresses(layout, &engine_sha256, &profile_version, &target_names);
     
-    for (idx, sig) in sig_set.iter().enumerate() {
+    let mut results = cached.clone();
+    let cached_names: std::collections::HashSet<_> = cached.iter().map(|(n, _)| n.as_str()).collect();
+    
+    if !cached.is_empty() {
+        crate::diag::log_line(&format!(
+            "scanner: loaded {} addresses from cache, skipping scan for them",
+            cached.len()
+        ));
+    }
+    
+    // 2. Загружаем набор сигнатур (кэш + хардкод) для оставшихся
+    let sig_set = SignatureSet::new(layout);
+    
+    // Фильтруем только те сигнатуры, которых нет в кэше
+    let sigs_to_scan: Vec<_> = sig_set.iter()
+        .filter(|sig| !cached_names.contains(sig.name.as_str()))
+        .collect();
+    
+    if sigs_to_scan.is_empty() {
+        crate::diag::log_line(&format!(
+            "scanner: all {} targets loaded from cache, skipping scan",
+            target_names.len()
+        ));
+        return results;
+    }
+    
+    crate::diag::log_line(&format!(
+        "scanner: scanning {} remaining signatures", sigs_to_scan.len()
+    ));
+    
+    for (idx, sig) in sigs_to_scan.iter().enumerate() {
         crate::diag::log_line(&format!(
             "scanner: scanning sig[{}/{}] name={} source={} pattern_len={} expected_rva=0x{:x}",
             idx + 1, sig_set.signatures.len(), sig.name, sig.source, sig.pattern.len(), sig.expected_rva
@@ -323,7 +376,11 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     crate::diag::log_line(&format!(
         "scanner: scan complete, {} results", results.len()
     ));
-    results
+    
+    // Объединяем с кэшированными и сохраняем новый кэш адресов
+    let all_results: Vec<_> = results.into_iter().chain(cached.into_iter()).collect();
+    crate::hook::signature_cache::save_addresses_cache(&all_results, layout, &engine_sha256, &profile_version);
+    all_results
 }
 
 /// Вызывается из runtime.rs при успешном backward scanner'е для обучения кэша.
@@ -378,8 +435,386 @@ fn log_bytes_at(addr: u32, name: &str, rva: u32) {
     }
 }
 
-/// Находит сигнатуру в диапазоне [base, image_end).
+/// Находит сигнатуру в диапазоне [base, image_end) с оптимизацией:
+/// - VirtualQuery для поиска EXECUTE регионов памяти
+/// - Приоритетное сканирование: сначала регионы рядом с expected_rva
+/// - Пакетное чтение 256KB чанками
+/// - Быстрый поиск по префиксу (начальные байты с маской 0xFF, обычно 55 8B EC)
+/// - Глобальный таймаут 10 сек на сигнатуру
+/// Проверка таймаута внутри цикла поиска.
 fn find_signature(base: u32, image_end: u32, sig: &Signature) -> Option<u32> {
+    let pattern = &sig.pattern;
+    let len = pattern.len();
+    
+    if len == 0 {
+        return None;
+    }
+    
+    let expected_rva = sig.expected_rva;
+    let expected_addr = base + expected_rva;
+    
+    crate::diag::log_line(&format!(
+        "scanner: find_signature start for {} base=0x{:x} end=0x{:x} len={} expected_rva=0x{:x} (addr=0x{:x})",
+        sig.name, base, image_end, len, expected_rva, expected_addr
+    ));
+    
+    // Глобальный таймаут на сигнатуру — защита от зависания на одном регионе
+    let sig_timeout_secs = 10;
+    let sig_start = Instant::now();
+    
+    // Получаем список читаемых регионов через VirtualQuery
+    let readable_regions = get_readable_regions(base, image_end);
+    
+    if readable_regions.is_empty() {
+        crate::diag::log_line(&format!(
+            "scanner: no readable regions found for {}, falling back to byte scanner", sig.name
+        ));
+        return find_signature_byte(base, image_end, sig);
+    }
+    
+    // Сортируем регионы по приоритету: ближе к expected_addr — выше приоритет
+    let mut prioritized_regions = readable_regions;
+    prioritized_regions.sort_by(|&(base_a, size_a), &(base_b, size_b)| {
+        let mid_a = base_a as i64 + (size_a as i64 / 2);
+        let mid_b = base_b as i64 + (size_b as i64 / 2);
+        let dist_a = (mid_a - expected_addr as i64).abs();
+        let dist_b = (mid_b - expected_addr as i64).abs();
+        dist_a.cmp(&dist_b)
+    });
+    
+    crate::diag::log_line(&format!(
+        "scanner: {} executable regions sorted by proximity to expected RVA 0x{:x}",
+        prioritized_regions.len(), expected_rva
+    ));
+    
+    // Сканируем регионы по приоритету
+    for (region_base, region_size) in prioritized_regions {
+        // Проверяем таймаут перед каждым регионом
+        if sig_start.elapsed().as_secs() >= sig_timeout_secs {
+            crate::diag::log_line(&format!(
+                "scanner: {} timeout after {}s, skipping remaining regions", sig.name, sig_timeout_secs
+            ));
+            return None;
+        }
+        
+        crate::diag::log_line(&format!(
+            "scanner: scanning region 0x{:x}-0x{:x} for {}", region_base, region_base + region_size, sig.name
+        ));
+        
+        if region_size < len as u32 {
+            continue;
+        }
+        
+        // Сначала пробуем окно вокруг expected_rva — функция должна быть рядом
+        if expected_rva != 0 && expected_addr >= region_base && expected_addr < region_base + region_size {
+            let window_size: u32 = 4096; // ±4KB вокруг expected_rva
+            let window_start = expected_addr.saturating_sub(window_size);
+            let window_end = (expected_addr + window_size).min(region_base + region_size);
+            let window_addr = window_start.max(region_base);
+            
+            if window_addr < window_end {
+                crate::diag::log_line(&format!(
+                    "scanner: {} trying window around expected_rva: 0x{:x}-0x{:x}", sig.name, window_addr, window_end
+                ));
+                if let Some(rva) = scan_region(base, window_addr, window_end - window_addr, sig, len, sig_start, sig_timeout_secs) {
+                    crate::diag::log_line(&format!(
+                        "scanner: {} found at RVA 0x{:x} in window around expected_rva", sig.name, rva
+                    ));
+                    let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+                    let profile_version = crate::hook::signature_cache::current_profile_version();
+                    let mut results = Vec::new();
+                    results.push((sig.name.clone(), rva));
+                    crate::hook::signature_cache::save_addresses_cache(
+                        &results, 
+                        &crate::hook::engine::EngineLayout::new(base).unwrap(), 
+                        &engine_sha256, &profile_version
+                    );
+                    return Some(rva);
+                }
+                crate::diag::log_line(&format!(
+                    "scanner: {} not found in window around expected_rva, falling back to full region scan", sig.name
+                ));
+            }
+        }
+        
+        if let Some(rva) = scan_region(base, region_base, region_size, sig, len, sig_start, sig_timeout_secs) {
+            crate::diag::log_line(&format!(
+                "scanner: {} found at RVA 0x{:x} in region 0x{:x}", sig.name, rva, region_base
+            ));
+            // Сохраняем кэш адресов после каждого успешного нахождения
+            let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
+            let profile_version = crate::hook::signature_cache::current_profile_version();
+            let mut results = Vec::new();
+            results.push((sig.name.clone(), rva));
+            crate::hook::signature_cache::save_addresses_cache(
+                &results, 
+                &crate::hook::engine::EngineLayout::new(base).unwrap(), 
+                &engine_sha256, &profile_version
+            );
+            return Some(rva);
+        }
+    }
+    
+    // Fallback на байтовый сканер если не нашли в читаемых регионах
+    crate::diag::log_line(&format!(
+        "scanner: region scan failed for {}, falling back to byte scanner", sig.name
+    ));
+    find_signature_byte(base, image_end, sig)
+}
+
+/// Получает список читаемых регионов памяти через VirtualQuery.
+/// Возвращает вектор (base_addr, size) для регионов с READ/EXECUTE правами.
+fn get_readable_regions(base: u32, image_end: u32) -> Vec<(u32, u32)> {
+    use crate::hook::runtime::{VirtualQuery, MemoryBasicInformation, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE_, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD};
+    
+    let mut regions = Vec::new();
+    let mut addr = base as usize;
+    let end_addr = image_end as usize;
+    
+    crate::diag::log_line(&format!(
+        "scanner: get_readable_regions start base=0x{:x} end=0x{:x}", base, image_end
+    ));
+    
+    while addr < end_addr {
+        let mut mbi: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            VirtualQuery(
+                addr as *const std::ffi::c_void,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        
+        crate::diag::log_line(&format!(
+            "scanner: VirtualQuery at 0x{:x} result={}", addr, result
+        ));
+        
+        if result == 0 {
+            crate::diag::log_line(&format!(
+                "scanner: VirtualQuery returned 0 at 0x{:x}, breaking", addr
+            ));
+            break;
+        }
+        
+        let region_size = mbi.region_size.max(0x1000);
+        let region_base = mbi.base_address as usize;
+        
+        crate::diag::log_line(&format!(
+            "scanner: region base=0x{:x} size=0x{:x} state=0x{:x} protect=0x{:x}",
+            region_base, region_size, mbi.state, mbi.protect
+        ));
+        
+        // Проверяем, что регион коммичен и имеет EXECUTE права (код находится в EXECUTE регионах)
+        let executable = mbi.state == MEM_COMMIT 
+            && (mbi.protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+            && (mbi.protect & PAGE_GUARD) == 0; // не PAGE_GUARD
+        
+        if executable {
+            let region_end = (region_base + region_size).min(end_addr);
+            if region_end > region_base {
+                regions.push((region_base as u32, (region_end - region_base) as u32));
+                crate::diag::log_line(&format!(
+                    "scanner: executable region 0x{:x}-0x{:x} protect=0x{:x}",
+                    region_base, region_end, mbi.protect
+                ));
+            }
+        } else {
+            crate::diag::log_line(&format!(
+                "scanner: skipping non-executable region 0x{:x}-0x{:x} (protect=0x{:x})",
+                region_base, region_base + region_size, mbi.protect
+            ));
+        }
+        
+        let next_addr = region_base + region_size;
+        if next_addr <= addr {
+            break;
+        }
+        addr = next_addr;
+    }
+    
+    crate::diag::log_line(&format!(
+        "scanner: get_readable_regions found {} regions", regions.len()
+    ));
+    
+    regions
+}
+
+/// Сканирует один непрерывный читаемый регион памяти.
+/// Оптимизирован: быстрый поиск по префиксу (байты с маской 0xFF в начале),
+/// затем проверка полного паттерна.
+/// `sig_start` — время начала сканирования сигнатуры (для глобального таймаута).
+fn scan_region(
+    base: u32,
+    region_base: u32,
+    region_size: u32,
+    sig: &Signature,
+    len: usize,
+    sig_start: Instant,
+    sig_timeout_secs: u64,
+) -> Option<u32> {
+    const CHUNK_SIZE: usize = 256 * 1024; // 256KB чанки
+    const OVERLAP: usize = 256;
+    const MAX_CHUNKS_PER_REGION: usize = 4; // 1MB на регион — достаточно для большинства, быстро переходим к следующему
+    
+    let pattern = &sig.pattern;
+    let mask = &sig.mask;
+    let region_end = region_base + region_size;
+    
+    // Строим быстрый префикс: последовательные байты в начале паттерна с маской 0xFF.
+    // Для стандартного MSVC пролога это 55 8B EC (push ebp; mov ebp, esp).
+    let mut prefix_len = 0;
+    while prefix_len < len.min(FAST_PREFIX_MAX) && mask[prefix_len] == 0xFF {
+        prefix_len += 1;
+    }
+    let prefix = &pattern[..prefix_len];
+    
+    crate::diag::log_line(&format!(
+        "scanner: {} prefix_len={} prefix={:02x?}", sig.name, prefix_len, prefix
+    ));
+    
+    let mut addr = region_base;
+    let mut chunk_buf = vec![0u8; CHUNK_SIZE + OVERLAP];
+    let mut chunks_processed = 0;
+    
+    while addr + len as u32 <= region_end {
+        // Глобальный таймаут внутри региона — защита от зависания на read_bytes
+        if sig_start.elapsed().as_secs() >= sig_timeout_secs {
+            crate::diag::log_line(&format!(
+                "scanner: {} timeout inside region 0x{:x} after {}s", sig.name, region_base, sig_timeout_secs
+            ));
+            break;
+        }
+        // Защита от зависания на огромных регионах
+        if chunks_processed >= MAX_CHUNKS_PER_REGION {
+            crate::diag::log_line(&format!(
+                "scanner: WARNING: max chunks ({}) reached for region 0x{:x}, stopping scan",
+                MAX_CHUNKS_PER_REGION, region_base
+            ));
+            break;
+        }
+        chunks_processed += 1;
+        
+        let remaining = region_end - addr;
+        let read_size = (remaining as usize).min(CHUNK_SIZE) as usize;
+        
+        if !read_bytes(addr, &mut chunk_buf[..read_size]) {
+            crate::diag::log_line(&format!(
+                "scanner: {} read_bytes failed at 0x{:x} in region 0x{:x} (read_size={})", sig.name, addr, region_base, read_size
+            ));
+            addr += read_size as u32;
+            continue;
+        }
+        
+        if read_size < len {
+            addr += read_size as u32;
+            continue;
+        }
+        
+        // Быстрый поиск префикса
+        let search_end = read_size - len + 1;
+        let mut offset = 0usize;
+        let mut pattern_checks = 0u32;
+        
+        while offset < search_end {
+            // Проверка таймаута каждые 4096 итераций (не на каждой, чтобы не тормозить)
+            if (offset & 0xFFF) == 0 && sig_start.elapsed().as_secs() >= sig_timeout_secs {
+                crate::diag::log_line(&format!(
+                    "scanner: {} timeout during search at offset 0x{:x}", sig.name, offset
+                ));
+                return None;
+            }
+            
+            // Ищем префикс
+            let mut found = false;
+            if prefix_len == 1 {
+                // Специализация для 1 байта — простой поиск
+                for i in offset..search_end {
+                    if chunk_buf[i] == prefix[0] {
+                        offset = i;
+                        found = true;
+                        break;
+                    }
+                }
+            } else if prefix_len == 2 {
+                for i in offset..search_end {
+                    if chunk_buf[i] == prefix[0] && chunk_buf[i + 1] == prefix[1] {
+                        offset = i;
+                        found = true;
+                        break;
+                    }
+                }
+            } else if prefix_len == 3 {
+                for i in offset..search_end {
+                    if chunk_buf[i] == prefix[0] && chunk_buf[i + 1] == prefix[1] && chunk_buf[i + 2] == prefix[2] {
+                        offset = i;
+                        found = true;
+                        break;
+                    }
+                }
+            } else {
+                // Общий случай для prefix_len >= 4
+                for i in offset..search_end {
+                    let mut ok = true;
+                    for j in 0..prefix_len {
+                        if chunk_buf[i + j] != prefix[j] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        offset = i;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            
+            if !found {
+                crate::diag::log_line(&format!(
+                    "scanner: {} prefix not found in chunk at 0x{:x}, search_end={}", sig.name, addr, search_end
+                ));
+                break; // префикс не найден в оставшейся части чанка
+            }
+            
+            crate::diag::log_line(&format!(
+                "scanner: {} prefix found at offset 0x{:x} (addr=0x{:x}), checking full pattern", sig.name, offset, addr + offset as u32
+            ));
+            
+            // Префикс найден — проверяем полный паттерн
+            pattern_checks += 1;
+            let mut ok = true;
+            for i in 0..len {
+                let m = mask[i];
+                if m != 0 && chunk_buf[offset + i] != pattern[i] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let found_addr = addr + offset as u32;
+                crate::diag::log_line(&format!(
+                    "scanner: {} PATTERN FOUND at offset 0x{:x} (addr=0x{:x}) pattern_checks={}", sig.name, offset, found_addr, pattern_checks
+                ));
+                return Some(found_addr.wrapping_sub(base));
+            }
+            
+            offset += 1; // продолжаем поиск после текущей позиции
+        }
+        
+        addr += (read_size.saturating_sub(OVERLAP)) as u32;
+    }
+    
+    if chunks_processed > 0 {
+        crate::diag::log_line(&format!(
+            "scanner: {} scanned {} chunks in region 0x{:x}-0x{:x}", 
+            sig.name, chunks_processed, region_base, region_end
+        ));
+    }
+    None
+}
+
+/// Старый надёжный байтовый сканер (fallback).
+fn find_signature_byte(base: u32, image_end: u32, sig: &Signature) -> Option<u32> {
     let len = sig.pattern.len();
     let mut addr = base;
     
@@ -392,40 +827,63 @@ fn find_signature(base: u32, image_end: u32, sig: &Signature) -> Option<u32> {
     None
 }
 
-/// Проверяет совпадение байтов по адресу с маской.
-/// Использует безопасное чтение через ReadProcessMemory для защиты от нечитаемых страниц.
+/// Проверяет совпадение байтов по адресу с маской (fallback для коротких паттернов).
 fn matches_at(addr: u32, sig: &Signature) -> bool {
     let len = sig.pattern.len();
     let mut buf = vec![0u8; len];
-    // Безопасное чтение: если память не читается, считаем несовпадением
     if !read_bytes(addr, &mut buf) {
         return false;
     }
     for i in 0..len {
         let mask = sig.mask[i];
-        if mask != 0 {
-            let expected = sig.pattern[i];
-            let actual = buf[i];
-            if actual != expected {
-                return false;
-            }
+        if mask != 0 && buf[i] != sig.pattern[i] {
+            return false;
         }
     }
     true
 }
 
-/// Разрешает адрес тела: сканер (кэш/хардкод) -> fallback на профиль.
-/// Возвращает (адрес, источник: "scan" | "fallback" | "none").
+/// Разрешает адрес тела: SignatureCache (выученные) -> сканер (кэш/хардкод) -> fallback на профиль.
+/// Возвращает (адрес, источник: "cache" | "scan" | "fallback" | "none").
 pub fn resolve_body_addr(
     layout: &EngineLayout,
     scan_results: &ScanResult,
     name: &str,
     fallback_rva: u32,
+    signature_cache: Option<&crate::hook::signature_cache::SignatureCache>,
 ) -> (Option<u32>, &'static str) {
-    // 1. Сначала результат сканера (кэш или хардкод)
+    // 1. Сначала SignatureCache (выученные сигнатуры) — максимальный приоритет для send-кандидатов
+    if let Some(cache) = signature_cache {
+        crate::diag::log_line(&format!(
+            "scanner: resolve_body_addr name={} cache_size={} cache_sha={} cache_ver={}", 
+            name, cache.signatures.len(), cache.engine_sha256, cache.profile_version
+        ));
+        if let Some(cached) = cache.get(name) {
+            crate::diag::log_line(&format!(
+                "scanner: resolve_body_addr name={} CACHE HIT entry_rva=0x{:x}", name, cached.entry_rva
+            ));
+            return (Some(layout.body(cached.entry_rva)), "cache");
+        } else {
+            crate::diag::log_line(&format!(
+                "scanner: resolve_body_addr name={} CACHE MISS (keys: {:?})", 
+                name, cache.signatures.keys().collect::<Vec<_>>()
+            ));
+        }
+    } else {
+        crate::diag::log_line(&format!(
+            "scanner: resolve_body_addr name={} NO CACHE PROVIDED", name
+        ));
+    }
+    // 2. Затем результат сканера (кэш адресов или хардкод)
     if let Some(&(_, rva)) = scan_results.iter().find(|(n, _)| *n == name) {
+        crate::diag::log_line(&format!(
+            "scanner: resolve_body_addr name={} SCAN HIT rva=0x{:x}", name, rva
+        ));
         return (Some(layout.body(rva)), "scan");
     }
-    // 2. Fallback на профиль — верификацию пролога делает вызывающий код
+    // 3. Fallback на профиль — верификацию пролога делает вызывающий код
+    crate::diag::log_line(&format!(
+        "scanner: resolve_body_addr name={} FALLBACK rva=0x{:x}", name, fallback_rva
+    ));
     (Some(layout.body(fallback_rva)), "fallback")
 }

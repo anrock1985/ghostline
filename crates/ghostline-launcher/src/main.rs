@@ -52,6 +52,7 @@ struct Options {
     process_name: String,
     json: bool,
     no_wait: bool,
+    stop: bool,
 }
 
 struct Logger {
@@ -224,6 +225,64 @@ fn pause_and_exit_code(code: i32) {
     std::process::exit(code);
 }
 
+/// Интерактивный вопрос при запуске без аргументов командной строки.
+/// Возвращает true, если пользователь выбрал очистку клиента (y), false — нет (n, по умолчанию).
+fn ask_cleanup() -> bool {
+    println!("");
+    println!("==============================================");
+    println!("  ghostline-launcher");
+    println!("==============================================");
+    print!("Очистить игровой клиент (снять хуки)? [y/N]: ");
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    match io::stdin().read_line(&mut input) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    let ans = input.trim().to_lowercase();
+    ans == "y" || ans == "yes"
+}
+
+/// Режим только очистки клиента: находит l2.exe, вызывает ghostline-ctl stop,
+/// снимает хуки с Engine.dll. Клиент остаётся работать. Возвращает true при успехе.
+fn run_cleanup(logger: &mut Logger, exe_dir: &Path) -> bool {
+    logger.info("Поиск клиента l2.exe...");
+    let client_pid = match find_client_pid(exe_dir, "l2.exe", logger) {
+        Ok(pid) => {
+            logger.info(&format!("Клиент найден: pid={}", pid));
+            pid
+        }
+        Err(e) => {
+            logger.error(&format!("ERR-GL-005 — {}", e));
+            logger.info("Убедитесь, что игра запущена и вы вошли в мир.");
+            return false;
+        }
+    };
+
+    logger.info("Режим остановки: снимаем хуки с Engine.dll...");
+    let pid_str = client_pid.to_string();
+    let stop_args = vec!["stop", "--pid", &pid_str, "--json"];
+    let (stop_code, stop_out, stop_err) = match run_hidden(exe_dir, "ghostline-ctl.exe", &stop_args, logger) {
+        Ok(r) => r,
+        Err(e) => {
+            logger.error(&format!("ERR-GL-024 — stop failed: {}", e));
+            return false;
+        }
+    };
+    for line in stop_out.lines() { logger.info(&format!("stop: {}", line)); }
+    for line in stop_err.lines() { logger.error(&format!("stop err: {}", line)); }
+
+    if stop_code == 0 {
+        logger.info("");
+        logger.info("=== ИТОГ ===");
+        logger.info("Хуки сняты с Engine.dll. Клиент продолжает работу.");
+        true
+    } else {
+        logger.error(&format!("ERR-GL-024 — stop exited with code {}", stop_code));
+        false
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -281,7 +340,59 @@ fn main() -> ExitCode {
         }
     };
 
-    // Шаг 1: Найти клиент l2.exe
+    // Режим только очистки клиента (из аргументов командной строки --stop)
+    if opts.stop {
+        let ok = run_cleanup(&mut logger, &exe_dir);
+        if ok {
+            return pause_and_exit(&mut logger, 0)
+        } else {
+            return pause_and_exit(&mut logger, 4)
+        }
+    }
+
+    // Интерактивный вопрос при запуске без аргументов командной строки.
+    // Показывается ПОСЛЕ проверки UAC и определения PID клиента.
+    if args.is_empty() {
+        // Сначала находим клиента, чтобы знать его PID для отображения в меню
+        let client_pid = match find_client_pid(&exe_dir, "l2.exe", &mut logger) {
+            Ok(pid) => pid,
+            Err(e) => {
+                logger.error(&format!("ERR-GL-005 — {}", e));
+                logger.info("Убедитесь, что игра запущена и вы вошли в мир.");
+                return pause_and_exit(&mut logger, 2);
+            }
+        };
+        logger.info(&format!("Клиент найден: pid={}", client_pid));
+
+        // Спрашиваем, нужно ли очистить клиента перед обычным запуском
+        if ask_cleanup() {
+            logger.info("Пользователь выбрал очистку клиента...");
+            let pid_str = client_pid.to_string();
+            let stop_args = vec!["stop", "--pid", &pid_str, "--json"];
+            let (stop_code, stop_out, stop_err) = match run_hidden(&exe_dir, "ghostline-ctl.exe", &stop_args, &mut logger) {
+                Ok(r) => r,
+                Err(e) => {
+                    logger.error(&format!("ERR-GL-024 — stop failed: {}", e));
+                    return pause_and_exit(&mut logger, 3);
+                }
+            };
+            for line in stop_out.lines() { logger.info(&format!("stop: {}", line)); }
+            for line in stop_err.lines() { logger.error(&format!("stop err: {}", line)); }
+
+            if stop_code == 0 {
+                logger.info("");
+                logger.info("=== ИТОГ ОЧИСТКИ ===");
+                logger.info("Хуки сняты с Engine.dll. Продолжаем обычный запуск...");
+            } else {
+                logger.error(&format!("ERR-GL-024 — stop exited with code {}", stop_code));
+                logger.info("Продолжаем обычный запуск despite ошибки очистки...");
+            }
+        } else {
+            logger.info("Очистка пропущена, начинаем обычный запуск...");
+        }
+    }
+
+    // Шаг 1: Найти клиент l2.exe (для не-интерактивного запуска)
     logger.info(&format!("Поиск клиента {}...", opts.process_name));
     let client_pid = match find_client_pid(&exe_dir, &opts.process_name, &mut logger) {
         Ok(pid) => {
@@ -328,6 +439,24 @@ fn main() -> ExitCode {
         return pause_and_exit(&mut logger, 4);
     }
     logger.info("Канал готов");
+
+    // Ждём завершения сканирования адаптером (создаёт scan_complete.flag)
+    logger.info("Ожидание завершения сканирования адаптером...");
+    let scan_complete_flag = exe_dir.join("logs").join("scan_complete.flag");
+    let scan_timeout = Duration::from_secs(3600); // 60 минут
+    let scan_start = Instant::now();
+    while !scan_complete_flag.exists() {
+        if scan_start.elapsed() > scan_timeout {
+            logger.error("Таймаут ожидания завершения сканирования адаптером");
+            return pause_and_exit(&mut logger, 7);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let scan_duration = scan_start.elapsed();
+    logger.info(&format!("Сканирование завершено за {:.1} сек", scan_duration.as_secs_f64()));
+    
+    // Удаляем флаг
+    let _ = std::fs::remove_file(&scan_complete_flag);
 
     // Шаг 4: Наблюдение (probe скрытый)
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -403,6 +532,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         process_name: "l2.exe".to_owned(),
         json: false,
         no_wait: true,
+        stop: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -433,6 +563,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--json" => opts.json = true,
             "--no-wait" => opts.no_wait = true,
             "--wait" => opts.no_wait = false,
+            "--stop" => opts.stop = true,
             "--elevated" => {},
             "-h" | "--help" => {
                 print_usage();
@@ -455,6 +586,7 @@ fn print_usage() {
     println!("  --process <name>     Имя процесса (default: l2.exe)");
     println!("  --wait               Ждать Enter перед наблюдением");
     println!("  --no-wait            Не ждать Enter (default)");
+    println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
     println!("  --json               JSON вывод");
 }
 
@@ -552,5 +684,6 @@ mod tests {
         assert_eq!(opts.process_name, "l2.exe");
         assert!(!opts.json);
         assert!(opts.no_wait);
+        assert!(!opts.stop);
     }
 }

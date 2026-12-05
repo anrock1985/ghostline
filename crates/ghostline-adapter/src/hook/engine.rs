@@ -85,7 +85,11 @@ pub struct BodyProbe {
 /// — найдены через IAT send stack walk (dev19-send-stack): OUT цепочка
 /// `0x102a4f 0x3efbf6 0x382079 0x25417e...`. 0x3EFBF6 — внутри функции,
 /// 0x382079 — первый валидный кадр (точка входа), 0x25417E — второй кадр.
-pub const BODY_PROBES: [BodyProbe; 8] = [
+///
+/// tickflush/tickdispatch ОТКЛЮЧЕНЫ — они выполняются в главном игровом цикле
+/// (рендеринг) и вызывают General Protection Fault при любом вмешательстве.
+/// OUT пакеты захватываются через hook_send (SendRawBunch) и body probes send_cand*.
+pub const BODY_PROBES: [BodyProbe; 7] = [
     BodyProbe {
         label: "flushnet",
         rva: EngineRvas::FLUSH_NET,
@@ -95,16 +99,12 @@ pub const BODY_PROBES: [BodyProbe; 8] = [
         rva: EngineRvas::SEND_BUNCH,
     },
     BodyProbe {
+        label: "sendrawbunch",
+        rva: EngineRvas::SEND_RAW_BUNCH,
+    },
+    BodyProbe {
         label: "readinput",
         rva: EngineRvas::READ_INPUT,
-    },
-    BodyProbe {
-        label: "tickflush",
-        rva: EngineRvas::TICK_FLUSH,
-    },
-    BodyProbe {
-        label: "tickdispatch",
-        rva: EngineRvas::TICK_DISPATCH,
     },
     BodyProbe {
         label: "send_cand1",
