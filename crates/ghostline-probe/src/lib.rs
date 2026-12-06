@@ -77,10 +77,9 @@ pub struct Options {
     pub run_id: Option<String>,
     /// Включать сырые байты (`hex=`) в дамп и префиксы в сводку.
     ///
-    /// По умолчанию в стандартных результатах остаются только метаданные —
-    /// время, направление, счётчик и длина, — а полезная нагрузка маскируется
-    /// (`REQUIREMENT-DIAG-02`, шаг 4.1 плана 12). Сырые байты нужны лишь для
-    /// доказательства границы plaintext и потому включаются явным флагом.
+    /// **По умолчанию сырые байты пишутся** (решение владельца: прежний запрет
+    /// из `REQUIREMENT-DIAG-02` снят). Отключается флагом `--no-raw` — тогда
+    /// остаются только метаданные: время, направление, флаг и длина.
     pub raw: bool,
 }
 
@@ -109,7 +108,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut max_packets: Option<u64> = None;
     let mut ping_ms: u64 = 1000;
     let mut json = false;
-    let mut raw = false;
+    let mut raw = true;
     let mut run_id: Option<String> = None;
 
     let rest: Vec<&String> = iter.collect();
@@ -118,6 +117,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match rest[i].as_str() {
             "--json" => json = true,
             "--raw" => raw = true,
+            "--no-raw" => raw = false,
             "--run-id" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--run-id requires a value")?;
@@ -424,9 +424,8 @@ impl WatchStats {
         dump: Option<&mut dyn Write>,
         include_raw: bool,
     ) -> io::Result<()> {
-        // Сырые байты — только по явному флагу (`REQUIREMENT-DIAG-02`, шаг 4.1).
-        // В стандартном режиме пишем лишь метаданные: время, направление, флаг,
-        // длину. Так полезная нагрузка не попадает ни в дамп, ни в сводку.
+        // Сырые байты пишутся по умолчанию. `--no-raw` оставляет только
+        // метаданные: время, направление, флаг и длину.
         if let Some(writer) = dump {
             if include_raw {
                 writeln!(
@@ -1273,11 +1272,9 @@ mod tests {
     }
 
     #[test]
-    fn default_watch_masks_payload_marker_in_all_outputs() {
-        // Секрет-маркер: при стандартном режиме он не должен попасть ни в дамп,
-        // ни в сводку, ни в JSON — ни как строка, ни как байты, ни в hex
-        // (`REQUIREMENT-DIAG-02`, шаг 4.2). Сохраняются направление, длина и
-        // количество событий.
+    fn no_raw_masks_payload_marker_in_all_outputs() {
+        // `--no-raw`: маркер не должен попасть ни в дамп, ни в сводку, ни в JSON.
+        // Сохраняются направление, длина и количество событий.
         let marker = b"GHOSTLINE-SECRET-MARKER";
         let mut packet = vec![0x14, 0x00];
         packet.extend_from_slice(marker);
@@ -1330,8 +1327,8 @@ mod tests {
     }
 
     #[test]
-    fn raw_flag_restores_full_bytes_in_dump_and_summary() {
-        // Явный флаг `--raw` возвращает hex-байты — цель проверки plaintext-приёма.
+    fn default_watch_includes_full_bytes_in_dump_and_summary() {
+        // По умолчанию сырые байты пишутся: hex в дампе и prefix в сводке.
         let packet = vec![0x03, 0x00, 0x38];
         let mut transport = MockTransport::default();
         transport.incoming.push_back(valid_ack_frame());
@@ -1349,13 +1346,21 @@ mod tests {
         let mut opts = opts_example();
         opts.ping_ms = 0;
         opts.max_packets = Some(1);
-        opts.raw = true;
 
         let mut dump = Vec::new();
         let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
         let dump_text = String::from_utf8(dump).unwrap();
         assert!(dump_text.contains("len=3 hex=030038"));
         assert!(stats.format_summary(&opts).contains("prefix=030038"));
+    }
+
+    #[test]
+    fn no_raw_flag_disables_bytes() {
+        let args = ["watch", "--pid", "77", "--no-raw"]
+            .map(String::from)
+            .to_vec();
+        let opts = parse_args(&args).unwrap();
+        assert!(!opts.raw);
     }
 
     #[test]

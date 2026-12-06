@@ -152,6 +152,9 @@ bundle_root="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
 trap 'rm -rf "$bundle_root"' EXIT
 dist="$bundle_root/$kit_name"
 mkdir -p "$dist"
+# Инструменты собираются отдельно и ВСТРАИВАЮТСЯ в лаунчер; в комплекте их нет.
+tools="$bundle_root/tools"
+mkdir -p "$tools"
 
 # 1. Автопроба _Unwind_Resume для MinGW GCC (совместимость с GCC <16 и 16.2.0+).
 rust_x86_rustflags="-C linker=$cc32 -C panic=abort"
@@ -177,11 +180,11 @@ echo "Building ghostline-adapter (i686-pc-windows-gnu)..."
     cargo build --release -p ghostline-adapter --target i686-pc-windows-gnu
 )
 cp "$root_dir/target/i686-pc-windows-gnu/release/ghostline_adapter.dll" \
-   "$dist/ghostline_adapter_x86.dll"
+   "$tools/ghostline_adapter_x86.dll"
 
 # 3. Нативный x86-загрузчик.
 echo "Building ghostline-loader-x86.exe..."
-"$cc32" -O2 -s -municode "$root_dir/native/loader_x86.c" -o "$dist/ghostline-loader-x86.exe"
+"$cc32" -O2 -s -municode "$root_dir/native/loader_x86.c" -o "$tools/ghostline-loader-x86.exe"
 
 # 4. CLI и probe. На Windows собираем родным тулчейном, иначе — кросс-сборкой
 #    под x86_64-pc-windows-gnu (нужен x86_64-w64-mingw32-gcc).
@@ -207,22 +210,27 @@ esac
 
 echo "Building ghostline-ctl..."
 ( cd "$root_dir" && cargo build --release -p ghostline-ctl $cli_target )
-cp "$cli_dir/ghostline-ctl.exe" "$dist/ghostline-ctl.exe"
+cp "$cli_dir/ghostline-ctl.exe" "$tools/ghostline-ctl.exe"
 
 echo "Building ghostline-probe..."
 ( cd "$root_dir" && cargo build --release -p ghostline-probe $cli_target )
-cp "$cli_dir/ghostline-probe.exe" "$dist/ghostline-probe.exe"
+cp "$cli_dir/ghostline-probe.exe" "$tools/ghostline-probe.exe"
 
-echo "Building ghostline-launcher..."
+echo "Building ghostline-launcher (встраивает ctl/probe/loader/adapter)..."
 (
     cd "$root_dir"
     CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER="$cc32" \
     RUSTFLAGS="$rust_x86_rustflags" \
+    GHOSTLINE_EMBED_CTL="$tools/ghostline-ctl.exe" \
+    GHOSTLINE_EMBED_PROBE="$tools/ghostline-probe.exe" \
+    GHOSTLINE_EMBED_LOADER="$tools/ghostline-loader-x86.exe" \
+    GHOSTLINE_EMBED_ADAPTER="$tools/ghostline_adapter_x86.dll" \
     cargo build --release -p ghostline-launcher $launcher_target
 )
 cp "$launcher_dir/ghostline-launcher.exe" "$dist/ghostline-launcher.exe"
 
 cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
+cp "$root_dir/packaging/ghostline.ini" "$dist/ghostline.ini"
 
 # --- Контрольные суммы и проверка манифеста --------------------------------
 sha256_of() {
@@ -237,8 +245,7 @@ echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline_adapter_x86.dll ghostline-loader-x86.exe ghostline-ctl.exe \
-                ghostline-probe.exe ghostline-launcher.exe INSTRUCTIONS.md; do
+    for file in ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
         else
@@ -287,7 +294,8 @@ rust_target_launcher=${launcher_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
-files=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe,ghostline-launcher.exe,INSTRUCTIONS.md,README.md,BUILD-INFO.txt,SHA256SUMS.txt
+files=ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
+embedded=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe
 EOF
 
 cat > "$dist/README.md" <<EOF
@@ -308,20 +316,26 @@ cat > "$dist/README.md" <<EOF
 
 | Файл | Назначение |
 |---|---|
-| \`ghostline-ctl.exe\` | Управление подключением (\`version\`, \`status\`, \`attach\`) |
-| \`ghostline-loader-x86.exe\` | Нативный x86-загрузчик (вызывается \`attach\`) |
-| \`ghostline_adapter_x86.dll\` | Адаптер: канал и хуки \`Engine.dll\` |
-| \`ghostline-probe.exe\` | Тестовый клиент канала (\`watch\`) |
-| \`ghostline-launcher.exe\` | Единый лаунчер прогона Stage 1 |
+| \`ghostline-launcher.exe\` | **Единственный запускаемый файл.** Само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
+| \`ghostline.ini\` | Путь к игре для автозапуска (по умолчанию \`C:\\L2CAT\\system\`) |
 | \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
 | \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
 | \`SHA256SUMS.txt\` | Контрольные суммы файлов |
 
+Вспомогательные компоненты (\`ghostline-ctl.exe\`, \`ghostline-probe.exe\`,
+\`ghostline-loader-x86.exe\`, \`ghostline_adapter_x86.dll\`) **встроены внутрь**
+\`ghostline-launcher.exe\` и раскладываются в приватный временный каталог при запуске —
+отдельно их класть и запускать не нужно.
+
 ## Запуск
 
-Двойной щелчок по \`ghostline-launcher.exe\` от администратора. Лаунчер сам находит
-клиент, инжектирует DLL, запускает наблюдение и пишет журналы в \`logs\\\`.
-Подробности и разбор проблем — в \`INSTRUCTIONS.md\`.
+Двойной щелчок по \`ghostline-launcher.exe\` (UAC запрашивается автоматически).
+При необходимости лаунчер сам запускает \`l2.exe\` (**с правами администратора** —
+требование сервера) и ждёт, пока вы войдёте в мир. Затем — меню: стандартный запуск;
+очистка клиента (снять хуки) и затем стандартный запуск; режим «Расшифровать»
+(криптоанализ снятого дампа). Без выбора через 5 секунд выполняется стандартный
+запуск. Путь к игре задаётся файлом \`ghostline.ini\`, флагом \`--game <path>\` или
+переменной \`GHOSTLINE_L2_PATH\`. Журналы пишутся в \`logs\\\`. Подробности — в \`INSTRUCTIONS.md\`.
 
 ## Сборка
 
