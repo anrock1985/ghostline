@@ -57,6 +57,13 @@ impl EngineRvas {
     /// Кандидат на отправку: второй кадр в OUT-цепочке над 0x3EFBF6.
     /// Альтернативная точка входа отправки.
     pub const SEND_CANDIDATE_3: u32 = 0x25417E;
+    /// `Engine.dll::WSASend` — найдено сканером сигнатур (sub esp, 28 паттерн).
+    /// Это внутренняя функция-враппер, через которую движок вызывает ws2_32!WSASend.
+    /// Хукание этого тела даст доступ к OUT пакетам ДО шифрования.
+    pub const WSASend: u32 = 0x427950;
+    /// `UNetConnection::SendPacket(FOutBunch&)` — отправка пакета (plaintext перед шифрованием).
+    /// В некоторых билдах это отдельная функция от SendRawBunch. RVA требует сканирования.
+    pub const SEND_PACKET: u32 = 0x464800;
 }
 
 /// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
@@ -89,7 +96,7 @@ pub struct BodyProbe {
 /// tickflush/tickdispatch ОТКЛЮЧЕНЫ — они выполняются в главном игровом цикле
 /// (рендеринг) и вызывают General Protection Fault при любом вмешательстве.
 /// OUT пакеты захватываются через hook_send (SendRawBunch) и body probes send_cand*.
-pub const BODY_PROBES: [BodyProbe; 7] = [
+pub const BODY_PROBES: [BodyProbe; 9] = [
     BodyProbe {
         label: "flushnet",
         rva: EngineRvas::FLUSH_NET,
@@ -117,6 +124,14 @@ pub const BODY_PROBES: [BodyProbe; 7] = [
     BodyProbe {
         label: "send_cand3",
         rva: EngineRvas::SEND_CANDIDATE_3,
+    },
+    BodyProbe {
+        label: "wsasend",
+        rva: EngineRvas::WSASend,
+    },
+    BodyProbe {
+        label: "sendpacket",
+        rva: EngineRvas::SEND_PACKET,
     },
 ];
 

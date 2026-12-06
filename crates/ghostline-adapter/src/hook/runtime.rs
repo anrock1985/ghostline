@@ -34,9 +34,9 @@ use super::scanner::{ScanResult, learn_signature_from_backward_scan};
 use super::signature_cache::SignatureCache;
 use super::signature_debug::find_function_entry_backward_default;
 use super::events::{ObservedPacket, PacketRing};
-use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value};
+use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value, import_slots};
 use super::packet;
-use super::{InlineHook, HookError, PROLOGUE_LEN};
+use super::{InlineHook, HookError, PROLOGUE_LEN, encode_jmp_rel32};
 use crate::backend;
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
@@ -404,6 +404,66 @@ extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
     // в engine_hook::install, чтобы избежать создания потока из контекста хука.
 }
 
+/// Кастомный обработчик для WSASend body probe (index 7).
+/// WSASend(stdcall, 7 args): s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine
+/// lpBuffers -> WSABUF { len (u32), buf (char*) }
+#[cfg(target_arch = "x86")]
+extern "C" fn record_body_probe_wsasend(index: usize, orig_esp: *const u32) {
+    debug().record_body_hit(index);
+    
+    if orig_esp.is_null() {
+        return;
+    }
+    
+    // orig_esp указывает на область pushad (32 байта).
+    // После pushad стек вызова WSASend(stdcall):
+    //   [orig_esp + 36] = return address
+    //   [orig_esp + 40] = s (socket)
+    //   [orig_esp + 44] = lpBuffers (LPWSABUF)
+    //   [orig_esp + 48] = dwBufferCount
+    //   ...
+    // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
+    // WSABUF: len (u32), buf (u8*)
+    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32;  // +44 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(12) } as u32;         // +48 байт (dwBufferCount)
+    
+    if lp_buffers.is_null() || buf_count == 0 {
+        return;
+    }
+    
+    // Читаем первый WSABUF: len (4 байта), buf (4 байта)
+    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
+    
+    if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
+        diag::log_line(&format!(
+            "body_probe_wsasend: hit! buf=0x{:08x} len={} count={}",
+            first_buf_ptr as usize, first_buf_len, buf_count
+        ));
+        
+        // Валидация L2 пакета по объявленной длине
+        if first_buf_len >= 2 {
+            let declared_len = unsafe {
+                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
+            };
+            if declared_len == first_buf_len {
+                if let Some(ring) = RING_OUT.get() {
+                    let tick = crate::hook::debug_logger::now_ms();
+                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
+                    diag::log_line(&format!(
+                        "body_probe_wsasend: published OUT len={}", first_buf_len
+                    ));
+                }
+            } else {
+                diag::log_line(&format!(
+                    "body_probe_wsasend: length mismatch declared={} actual={}", declared_len, first_buf_len
+                ));
+            }
+        }
+    }
+}
+
 /// Генерирует naked-детур зонда: сохраняет регистры и флаги, учитывает
 /// попадание, захватывает OUT пакет (для send_cand*), переходит в трамплин.
 ///
@@ -451,6 +511,28 @@ body_probe_detour!(body_probe5, 5);
 body_probe_detour!(body_probe6, 6);
 #[cfg(target_arch = "x86")]
 body_probe_detour!(body_probe7, 7);
+#[cfg(target_arch = "x86")]
+body_probe_detour!(body_probe8, 8);
+
+/// Кастомный детур для WSASend body probe (index 7) — извлекает WSABUF параметры и публикует OUT пакеты.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+extern "C" fn body_probe_wsasend() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",              // orig_esp для извлечения аргументов
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{tramps} + {offset}]",
+        record = sym record_body_probe_wsasend,
+        tramps = sym BODY_TRAMPS,
+        offset = const 28,  // index 7 * 4 = 28
+    );
+}
 
 /// Адрес naked-детура зонда по индексу в [`BODY_PROBES`] (`0` — вне диапазона).
 #[cfg(target_arch = "x86")]
@@ -463,7 +545,8 @@ fn body_probe_detour(index: usize) -> usize {
         4 => body_probe4 as *const () as usize,
         5 => body_probe5 as *const () as usize,
         6 => body_probe6 as *const () as usize,
-        7 => body_probe7 as *const () as usize,
+        7 => body_probe_wsasend as *const () as usize,  // WSASend custom detour
+        8 => body_probe8 as *const () as usize,       // SendPacket custom detour
         _ => 0,
     }
 }
@@ -481,7 +564,8 @@ fn body_probe_detour(_index: usize) -> usize {
 /// (`jmp dword ptr [IAT_TRAMPS + 4*i]`). Индексы совпадают с `IAT_KIND_*`.
 /// Отдельная линия диагностики: работает, даже если тела `Engine.dll`
 /// окажутся не на живом пути.
-static IAT_TRAMPS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+/// Размер 6: recv(0), send(1), select(2), async_select(3), WSASend(4), l2.exe WSASend(5).
+static IAT_TRAMPS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// База `Engine.dll` — для фильтрации кадров живой цепочки приёма/отправки.
 pub static ENGINE_BASE: AtomicU32 = AtomicU32::new(0);
@@ -491,6 +575,9 @@ const IAT_KIND_RECV: u32 = 0;
 const IAT_KIND_SEND: u32 = 1;
 const IAT_KIND_SELECT: u32 = 2;
 const IAT_KIND_ASYNC_SELECT: u32 = 3;
+const IAT_KIND_WSASEND: u32 = 4;       // WSASend в Engine.dll
+const IAT_KIND_L2_WSASEND: u32 = 5;    // WSASend в l2.exe
+const IAT_KIND_L2_SEND: u32 = 6;       // send в l2.exe
 
 /// Сколько слов стека просматривать при снятии цепочки возвратов.
 const CHAIN_SCAN_WORDS: usize = 128;
@@ -939,6 +1026,316 @@ unsafe extern "system" fn iat_async_select_detour() {
     );
 }
 
+/// Naked-детур `ws2_32!WSASend` — простой паттерн pushad/popad + jmp trampoline.
+/// Аналогичен iat_send_detour, но для WSASend (7 аргументов, stdcall).
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_wsasend_simple_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",              // orig_esp для логирования
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{tramp}]",
+        record = sym iat_wsasend_simple_record,
+        tramp = sym IAT_WSASEND_TRAMP,
+    );
+}
+
+/// Простой обработчик WSASend (Engine.dll): логирует hit и захватывает параметры для OUT пакета.
+/// WSASend имеет больше аргументов, но buf/len находятся в первом WSABUF.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_wsasend_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    
+    // orig_esp указывает на область pushad (32 байта).
+    // После pushad стек вызова WSASend(stdcall):
+    //   [orig_esp + 32] = return address
+    //   [orig_esp + 36] = s (socket)
+    //   [orig_esp + 40] = lpBuffers
+    //   [orig_esp + 44] = dwBufferCount
+    //   ...
+    // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
+    // WSABUF: len (u32), buf (u8*)
+    let lp_buffers = unsafe { *orig_esp.add(10) } as *const u32;  // +40 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(11) } as u32;         // +44 байт (dwBufferCount)
+    
+    if lp_buffers.is_null() || buf_count == 0 {
+        return;
+    }
+    
+    // Читаем первый WSABUF: len (4 байта), buf (4 байта)
+    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
+    
+    if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
+        diag::log_line(&format!(
+            "iat_wsasend_simple: hit! buf=0x{:08x} len={} count={}",
+            first_buf_ptr as usize, first_buf_len, buf_count
+        ));
+        
+        // Валидация L2 пакета по объявленной длине
+        if first_buf_len >= 2 {
+            let declared_len = unsafe {
+                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
+            };
+            if declared_len == first_buf_len {
+                if let Some(ring) = RING_OUT.get() {
+                    let tick = crate::hook::debug_logger::now_ms();
+                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
+                    diag::log_line(&format!(
+                        "iat_wsasend_simple: published OUT len={}", first_buf_len
+                    ));
+                }
+            } else {
+                diag::log_line(&format!(
+                    "iat_wsasend_simple: length mismatch declared={} actual={}", declared_len, first_buf_len
+                ));
+            }
+        }
+    }
+}
+
+/// Trampoline для WSASend (Engine.dll) — хранит адрес оригинального WSASend.
+static IAT_WSASEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Trampoline для send (Engine.dll) — хранит адрес оригинального send.
+static IAT_SEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Простой, безопасный детур для Engine.dll send — паттерн pushfd/pushad/call/popad/popfd/jmp.
+/// send(int s, const char* buf, int len, int flags) — stdcall, 4 аргумента = 16 байт + return address.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn iat_send_simple_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",              // orig_esp для логирования
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{tramp}]",
+        record = sym iat_send_simple_record,
+        tramp = sym IAT_SEND_TRAMP,
+    );
+}
+
+/// Простой обработчик Engine.dll send: логирует hit и захватывает параметры для OUT пакета.
+/// send(int s, const char* buf, int len, int flags) — stdcall, 4 аргумента.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_send_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    
+    // orig_esp указывает на область pushad (32 байта).
+    // После pushad стек вызова send(stdcall):
+    //   [orig_esp + 32] = return address
+    //   [orig_esp + 36] = s (socket)
+    //   [orig_esp + 40] = buf (const char*)
+    //   [orig_esp + 44] = len (int)
+    //   [orig_esp + 48] = flags (int)
+    let buf_ptr = unsafe { *orig_esp.add(10) } as *const u8;   // +40 байт (buf)
+    let len = unsafe { *orig_esp.add(11) } as u32;             // +44 байт (len)
+    
+    if buf_ptr.is_null() || len == 0 || len > 0xFFFF {
+        return;
+    }
+    
+    diag::log_line(&format!(
+        "iat_send_simple: hit! buf=0x{:08x} len={}",
+        buf_ptr as usize, len
+    ));
+    
+    // Валидация L2 пакета по объявленной длине
+    if len >= 2 {
+        let declared_len = unsafe {
+            u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u32
+        };
+        if declared_len == len {
+            if let Some(ring) = RING_OUT.get() {
+                let tick = crate::hook::debug_logger::now_ms();
+                let packet = unsafe { std::slice::from_raw_parts(buf_ptr, len as usize) }.to_vec();
+                let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
+                diag::log_line(&format!(
+                    "iat_send_simple: published OUT len={}", len
+                ));
+            }
+        } else {
+            diag::log_line(&format!(
+                "iat_send_simple: length mismatch declared={} actual={}", declared_len, len
+            ));
+        }
+    }
+}
+
+/// Простой, безопасный детур для l2.exe WSASend — тот же паттерн, что для send/WSASend.
+/// Сохраняет регистры, логирует hit, прыгает в оригинал через трамплин.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn l2_wsasend_simple_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",              // orig_esp для логирования
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{tramp}]",
+        record = sym l2_wsasend_simple_record,
+        tramp = sym L2_WSASEND_TRAMP,
+    );
+}
+
+/// Простой обработчик l2.exe WSASend: логирует hit и захватывает параметры для OUT пакета.
+/// WSASend имеет больше аргументов, но buf/len находятся в первом WSABUF.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn l2_wsasend_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    
+    // orig_esp указывает на область pushad (32 байта).
+    // После pushad стек вызова WSASend(stdcall):
+    //   [orig_esp + 32] = return address
+    //   [orig_esp + 36] = s (socket)
+    //   [orig_esp + 40] = lpBuffers
+    //   [orig_esp + 44] = dwBufferCount
+    //   ...
+    // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
+    // WSABUF: len (u32), buf (u8*)
+    let lp_buffers = unsafe { *orig_esp.add(10) } as *const u32;  // +40 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(11) } as u32;         // +44 байт (dwBufferCount)
+    
+    if lp_buffers.is_null() || buf_count == 0 {
+        return;
+    }
+    
+    // Читаем первый WSABUF: len (4 байта), buf (4 байта)
+    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
+    
+    if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
+        diag::log_line(&format!(
+            "l2_wsasend_simple: hit! buf=0x{:08x} len={} count={}",
+            first_buf_ptr as usize, first_buf_len, buf_count
+        ));
+        
+        // Валидация L2 пакета по объявленной длине
+        if first_buf_len >= 2 {
+            let declared_len = unsafe {
+                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
+            };
+            if declared_len == first_buf_len {
+                if let Some(ring) = RING_OUT.get() {
+                    let tick = crate::hook::debug_logger::now_ms();
+                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
+                    diag::log_line(&format!(
+                        "l2_wsasend_simple: published OUT len={}", first_buf_len
+                    ));
+                }
+            } else {
+                diag::log_line(&format!(
+                    "l2_wsasend_simple: length mismatch declared={} actual={}", declared_len, first_buf_len
+                ));
+            }
+        }
+    }
+}
+
+/// Trampoline для l2.exe WSASend — хранит адрес оригинального WSASend.
+static L2_WSASEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Trampoline для l2.exe send — хранит адрес оригинального send.
+static L2_SEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Критические хуки, которые защита может восстанавливать — параметры для периодического переприменения.
+static SEND_RAW_BUNCH_HOOK: OnceLock<(usize, usize)> = OnceLock::new(); // (target, detour)
+static WSASend_BODY_PROBE_HOOK: OnceLock<(usize, usize)> = OnceLock::new(); // (target, detour)
+
+/// Фоновый поток для периодической проверки и восстановления критических хуков.
+static HOOK_GUARDIAN_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Простой, безопасный детур для l2.exe send — паттерн pushfd/pushad/call/popad/popfd/jmp.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe extern "system" fn l2_send_simple_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",              // orig_esp для логирования
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{tramp}]",
+        record = sym l2_send_simple_record,
+        tramp = sym L2_SEND_TRAMP,
+    );
+}
+
+/// Простой обработчик l2.exe send: логирует hit и захватывает параметры для OUT пакета.
+/// send(int s, const char* buf, int len, int flags) — stdcall, 4 аргумента = 16 байт + return address.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn l2_send_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    
+    // orig_esp указывает на область pushad (32 байта).
+    // После pushad стек вызова send(stdcall):
+    //   [orig_esp + 32] = return address
+    //   [orig_esp + 36] = s (socket)
+    //   [orig_esp + 40] = buf (const char*)
+    //   [orig_esp + 44] = len (int)
+    //   [orig_esp + 48] = flags (int)
+    let buf_ptr = unsafe { *orig_esp.add(10) } as *const u8;   // +40 байт (buf)
+    let len = unsafe { *orig_esp.add(11) } as u32;             // +44 байт (len)
+    
+    if buf_ptr.is_null() || len == 0 || len > 0xFFFF {
+        return;
+    }
+    
+    diag::log_line(&format!(
+        "l2_send_simple: hit! buf=0x{:08x} len={}",
+        buf_ptr as usize, len
+    ));
+    
+    // Валидация L2 пакета по объявленной длине
+    if len >= 2 {
+        let declared_len = unsafe {
+            u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u32
+        };
+        if declared_len == len {
+            if let Some(ring) = RING_OUT.get() {
+                let tick = crate::hook::debug_logger::now_ms();
+                let packet = unsafe { std::slice::from_raw_parts(buf_ptr, len as usize) }.to_vec();
+                let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
+                diag::log_line(&format!(
+                    "l2_send_simple: published OUT len={}", len
+                ));
+            }
+        } else {
+            diag::log_line(&format!(
+                "l2_send_simple: length mismatch declared={} actual={}", declared_len, len
+            ));
+        }
+    }
+}
+
 /// Адрес naked-детура сокетной функции по идентификатору `IAT_KIND_*`.
 ///
 /// На `x86_64` нативные детуры не собираются (в проекте целевой платформы
@@ -947,9 +1344,12 @@ unsafe extern "system" fn iat_async_select_detour() {
 fn iat_detour(kind: u32) -> usize {
     match kind {
         IAT_KIND_RECV => iat_recv_detour as *const () as usize,
-        IAT_KIND_SEND => iat_send_detour as *const () as usize,
+        IAT_KIND_SEND => iat_send_simple_detour as *const () as usize,  // Simple trampoline (v0.1.153)
         IAT_KIND_SELECT => iat_select_detour as *const () as usize,
         IAT_KIND_ASYNC_SELECT => iat_async_select_detour as *const () as usize,
+        IAT_KIND_WSASEND => iat_wsasend_simple_detour as *const () as usize,
+        IAT_KIND_L2_WSASEND => l2_wsasend_simple_detour as *const () as usize,
+        IAT_KIND_L2_SEND => l2_send_simple_detour as *const () as usize,
         _ => 0,
     }
 }
@@ -960,44 +1360,212 @@ fn iat_detour(_kind: u32) -> usize {
     0
 }
 
-/// Ставит диагностические хуки на сокетные импорты `Engine.dll`.
+/// Ставит диагностические хуки на сокетные импорты `Engine.dll` и `l2.exe`.
 ///
 /// Это независимая от тел линия наблюдения: если сокетный слой считает
 /// вызовы, а тела `ReceivedRawPacket`/`SendRawBunch` молчат, значит адреса
 /// тел не на живом пути. Ошибка отдельного слота не фатальна — остальные
 /// продолжают работать, а в лог попадает причина.
 ///
-/// IAT hooks: только recv. send хук ОТКЛЮЧЁН — вызывает краш в UInput::Exec (input processing).
-/// OUT пакеты пытаемся снять через Engine.dll body hooks (SendRawBunch).
+/// IAT hooks: recv (Engine.dll), WSASend (Engine.dll), WSASend (l2.exe).
 fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
-    [
-        ("recv", IAT_KIND_RECV),
-        // ("send", IAT_KIND_SEND),  // DISABLED - causes crash in UInput::Exec
-    ]
-    .into_iter()
-    .filter_map(|(function, kind)| {
-        let detour = iat_detour(kind);
-        if detour == 0 {
-            return None;
+    let mut hooks = Vec::new();
+    
+    // Engine.dll imports
+    // Enumerate Engine.dll ws2_32 imports for diagnostics
+    let engine_image = ProcessImage { base: engine_base };
+    let engine_ws2_imports: Vec<_> = import_slots(&engine_image)
+        .into_iter()
+        .filter(|slot| slot.module.eq_ignore_ascii_case("ws2_32.dll"))
+        .collect();
+    diag::log_line(&format!("engine_hook: Engine.dll ws2_32.dll imports count = {}", engine_ws2_imports.len()));
+    for slot in &engine_ws2_imports {
+        let fn_name = slot.function.as_deref().unwrap_or("ORDINAL");
+        diag::log_line(&format!("  Engine.dll IAT: ws2_32.dll!{} @ RVA 0x{:08x}", fn_name, slot.slot_rva));
+    }
+
+    // recv — uses IAT_TRAMPS[0] (complex detour with pre/post)
+    let detour = iat_detour(IAT_KIND_RECV);
+    if detour != 0 {
+        if let Some(orig_slot) = IAT_TRAMPS.get(IAT_KIND_RECV as usize) {
+            if let Some(hook) = IatHook::install(engine_base, "recv", detour, orig_slot) {
+                diag::log_line(&format!(
+                    "engine_hook: IAT recv hooked slot=0x{:08x} orig=0x{:08x}",
+                    hook.slot_addr, hook.original
+                ));
+                debug().note(&format!(
+                    "IAT recv slot=0x{:08x} orig=0x{:08x}",
+                    hook.slot_addr, hook.original
+                ));
+                hooks.push(hook);
+            } else {
+                diag::log_line("engine_hook: IAT recv slot not found — слой recv отключён");
+            }
         }
-        let orig_slot = IAT_TRAMPS.get(kind as usize)?;
-        let Some(hook) = IatHook::install(engine_base, function, detour, orig_slot) else {
-            diag::log_line(&format!(
-                "engine_hook: IAT {function} slot not found — слой {function} отключён"
-            ));
-            return None;
-        };
-        diag::log_line(&format!(
-            "engine_hook: IAT {function} hooked slot=0x{:08x} orig=0x{:08x}",
-            hook.slot_addr, hook.original
-        ));
-        debug().note(&format!(
-            "IAT {function} slot=0x{:08x} orig=0x{:08x}",
-            hook.slot_addr, hook.original
-        ));
-        Some(hook)
-    })
-    .collect()
+    }
+
+    // send — uses IAT_SEND_TRAMP (simple trampoline pattern, re-enabled v0.1.153)
+    let detour = iat_detour(IAT_KIND_SEND);  // iat_send_simple_detour
+    if detour != 0 {
+        let image = ProcessImage { base: engine_base };
+        let slot_rva = ws2_export_address("send")
+            .and_then(|target| find_import_slot_by_value(&image, "ws2_32.dll", target))
+            .or_else(|| find_import_slot(&image, "ws2_32.dll", "send"));
+        if let Some(slot_rva) = slot_rva {
+            let slot_addr = engine_base.wrapping_add(slot_rva);
+            let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
+            if original != 0 && original != detour {
+                IAT_SEND_TRAMP.store(original, Ordering::SeqCst);
+                let installed = write_u32(slot_addr, detour as u32)
+                    && read_u32(slot_addr).map(|v| v as usize) == Ok(detour);
+                if installed {
+                    diag::log_line(&format!(
+                        "engine_hook: IAT send hooked slot=0x{:08x} orig=0x{:08x}",
+                        slot_addr, original
+                    ));
+                    debug().note(&format!(
+                        "IAT send slot=0x{:08x} orig=0x{:08x}",
+                        slot_addr, original
+                    ));
+                    hooks.push(IatHook { slot_addr, original, detour });
+                } else {
+                    diag::log_line("engine_hook: IAT send slot not found — слой send отключён");
+                    IAT_SEND_TRAMP.store(0, Ordering::SeqCst);
+                    write_u32(slot_addr, original as u32);
+                }
+            }
+        } else {
+            diag::log_line("engine_hook: IAT send slot not found — слой send отключён");
+        }
+    }
+
+    // WSASend — uses IAT_WSASEND_TRAMP (simple trampoline pattern)
+    let detour = iat_detour(IAT_KIND_WSASEND);  // iat_wsasend_simple_detour
+    if detour != 0 {
+        let image = ProcessImage { base: engine_base };
+        let slot_rva = ws2_export_address("WSASend")
+            .and_then(|target| find_import_slot_by_value(&image, "ws2_32.dll", target))
+            .or_else(|| find_import_slot(&image, "ws2_32.dll", "WSASend"));
+        if let Some(slot_rva) = slot_rva {
+            let slot_addr = engine_base.wrapping_add(slot_rva);
+            let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
+            if original != 0 && original != detour {
+                IAT_WSASEND_TRAMP.store(original, Ordering::SeqCst);
+                let installed = write_u32(slot_addr, detour as u32)
+                    && read_u32(slot_addr).map(|v| v as usize) == Ok(detour);
+                if installed {
+                    diag::log_line(&format!(
+                        "engine_hook: IAT WSASend hooked slot=0x{:08x} orig=0x{:08x}",
+                        slot_addr, original
+                    ));
+                    debug().note(&format!(
+                        "IAT WSASend slot=0x{:08x} orig=0x{:08x}",
+                        slot_addr, original
+                    ));
+                    hooks.push(IatHook { slot_addr, original, detour });
+                } else {
+                    diag::log_line("engine_hook: IAT WSASend slot not found — слой WSASend отключён");
+                    IAT_WSASEND_TRAMP.store(0, Ordering::SeqCst);
+                    write_u32(slot_addr, original as u32);
+                }
+            }
+        } else {
+            diag::log_line("engine_hook: IAT WSASend slot not found — слой WSASend отключён");
+        }
+    }
+    
+    // l2.exe WSASend — критично для OUT пакетов
+    diag::log_line("engine_hook: attempting l2.exe WSASend hook installation...");
+    let l2_base = l2_exe_base();
+    let l2_image = ProcessImage { base: l2_base };
+    let wsasend_addr = ws2_export_address("WSASend");
+    diag::log_line(&format!("engine_hook: ws2_export_address(WSASend) = {:?}", wsasend_addr));
+    
+    // Enumerate all ws2_32.dll imports in l2.exe for diagnostics
+    let ws2_imports: Vec<_> = import_slots(&l2_image)
+        .into_iter()
+        .filter(|slot| slot.module.eq_ignore_ascii_case("ws2_32.dll"))
+        .collect();
+    diag::log_line(&format!("engine_hook: l2.exe ws2_32.dll imports count = {}", ws2_imports.len()));
+    for slot in &ws2_imports {
+        let fn_name = slot.function.as_deref().unwrap_or("ORDINAL");
+        diag::log_line(&format!("  l2.exe IAT: ws2_32.dll!{} @ RVA 0x{:08x}", fn_name, slot.slot_rva));
+    }
+    
+    let slot_rva = ws2_export_address("WSASend")
+        .and_then(|target| find_import_slot_by_value(&l2_image, "ws2_32.dll", target))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@20"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@24"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@28"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@32"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@36"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@40"));
+    diag::log_line(&format!("engine_hook: l2.exe WSASend slot_rva = {:?}", slot_rva));
+    
+    if let Some(slot_rva) = slot_rva {
+        let slot_addr = l2_base.wrapping_add(slot_rva);
+        let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
+        if original != 0 {
+            let detour = l2_wsasend_simple_detour as *const () as usize;
+            let orig_slot = AtomicUsize::new(original);
+            if let Some(hook) = IatHook::install(l2_base, "WSASend", detour, &orig_slot) {
+                L2_WSASEND_TRAMP.store(original, Ordering::SeqCst);
+                diag::log_line(&format!(
+                    "engine_hook: l2.exe WSASend hooked slot=0x{:08x} orig=0x{:08x}",
+                    slot_addr, original
+                ));
+                debug().note(&format!(
+                    "IAT l2.exe WSASend slot=0x{:08x} orig=0x{:08x}",
+                    slot_addr, original
+                ));
+                hooks.push(hook);
+            } else {
+                diag::log_line(&format!(
+                    "engine_hook: IAT l2.exe WSASend slot not found — слой WSASend отключён"
+                ));
+                write_u32(slot_addr, original as u32);
+            }
+        }
+    }
+    
+    // l2.exe send — альтернативный путь для OUT пакетов (BSD send)
+    diag::log_line("engine_hook: attempting l2.exe send hook installation...");
+    let send_addr = ws2_export_address("send");
+    diag::log_line(&format!("engine_hook: ws2_export_address(send) = {:?}", send_addr));
+    let slot_rva = ws2_export_address("send")
+        .and_then(|target| find_import_slot_by_value(&l2_image, "ws2_32.dll", target))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "send"))
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "send@12"));  // stdcall: SOCKET, const char*, int = 12 bytes
+    diag::log_line(&format!("engine_hook: l2.exe send slot_rva = {:?}", slot_rva));
+    
+    if let Some(slot_rva) = slot_rva {
+        let slot_addr = l2_base.wrapping_add(slot_rva);
+        let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
+        if original != 0 {
+            let detour = l2_send_simple_detour as *const () as usize;
+            let orig_slot = AtomicUsize::new(original);
+            if let Some(hook) = IatHook::install(l2_base, "send", detour, &orig_slot) {
+                L2_SEND_TRAMP.store(original, Ordering::SeqCst);
+                diag::log_line(&format!(
+                    "engine_hook: l2.exe send hooked slot=0x{:08x} orig=0x{:08x}",
+                    slot_addr, original
+                ));
+                debug().note(&format!(
+                    "IAT l2.exe send slot=0x{:08x} orig=0x{:08x}",
+                    slot_addr, original
+                ));
+                hooks.push(hook);
+            } else {
+                diag::log_line(&format!(
+                    "engine_hook: IAT l2.exe send slot not found — слой send отключён"
+                ));
+                write_u32(slot_addr, original as u32);
+            }
+        }
+    }
+    
+    hooks
 }
 
 /// Маппинг метки body probe -> имя сигнатуры в сканере.
@@ -1012,6 +1580,8 @@ fn probe_to_sig_name(label: &str) -> Option<&'static str> {
         "send_cand1" => Some("SendCandidate1"),
         "send_cand2" => Some("SendCandidate2"),
         "send_cand3" => Some("SendCandidate3"),
+        "wsasend" => Some("WSASend"),
+        "sendpacket" => Some("SendPacket"),
         _ => None,
     }
 }
@@ -1104,12 +1674,16 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
             continue;
         }
         
-        // ПРОПУСК: send_cand* body probes используют fallback адреса и backward scanner
-        // может найти любую функцию, включая вызываемые из render thread.
-        // OUT пакеты перехватываем через hook_send (SendRawBunch) и IAT send.
+        // send_cand1, send_cand2, send_cand3 — fallback адреса из профиля или backward scanner.
+        // send_cand2 (0x382079) — backward scanner находит SEH prologue, а не стандартный MSVC.
+        // Любой body probe на этом пути вызывает GPF в render thread (UCanvas::DrawNormalText).
+        // OUT пакеты перехватываем ТОЛЬКО через:
+        //   - hook_send (SendRawBunch, thiscall)
+        //   - IAT send (Engine.dll, iat_send_simple_detour)
+        //   - WSASend body probe (scanner found, thiscall)
         if matches!(probe.label, "send_cand1" | "send_cand2" | "send_cand3") {
             diag::log_line(&format!(
-                "engine_hook: body probe {} SKIPPED — fallback address, unsafe for render thread",
+                "engine_hook: body probe {} SKIPPED — fallback/SEH address, unsafe for render thread",
                 probe.label
             ));
             continue;
@@ -1762,17 +2336,7 @@ impl EngineBridge {
         let _ = out_packet_ring();
         start_out_publisher();
 
-        diag::log_line("engine_hook: suspending all threads for patching");
-        diag::flush();
-        let freezer = ThreadFreezer::suspend_all();
-        diag::log_line(&format!(
-            "engine_hook: {} threads suspended for patching",
-            freezer.suspended()
-        ));
-        debug().note(&format!("suspended_threads={}", freezer.suspended()));
-        diag::flush();
-
-        diag::log_line("engine_hook: installing recv hook");
+        diag::log_line("engine_hook: installing recv hook (no thread freeze)");
         diag::flush();
         let recv_hook =
             unsafe { InlineHook::install(recv_addr as usize, hook_recv as *const () as usize) }
@@ -1813,13 +2377,102 @@ impl EngineBridge {
             send_hook.trampoline() as usize
         ));
 
-        // Диагностические зонды остальных тел ставятся тем же замороженным
-        // проходом, что и функциональные хуки. Они только считают попадания и
+        // Диагностические зонды остальных тел ставятся тем же проходом,
+        // что и функциональные хуки. Они только считают попадания и
         // не читают данные (`INV-GL-40`).
         // Передаём send_addr, чтобы пропустить sendbunch body probe если hook_send уже стоит на SEND_BUNCH.
         let body_hooks = install_body_probes(&layout, &scan_results, &signature_cache, send_addr);
 
-        drop(freezer); // возобновляем потоки после обоих патчей
+        // Сохраняем параметры критических хуков для периодического восстановления
+        // SendRawBunch (hook_send) — основной путь перехвата OUT пакетов (plaintext до шифрования)
+        let send_effective_detour = send_hook.effective_detour() as usize;
+        let _ = SEND_RAW_BUNCH_HOOK.set((send_addr as usize, send_effective_detour));
+        diag::log_line(&format!(
+            "engine_hook: SendRawBunch hook registered for guardian target=0x{:08x} effective_detour=0x{:08x}",
+            send_addr, send_effective_detour
+        ));
+        
+        // WSASend body probe — запасной путь через Engine.dll WSASend wrapper
+        // Ищем WSASend body probe в установленных body_hooks
+        for (label, hook) in &body_hooks {
+            if *label == "wsasend" {
+                let target = hook.target() as usize;
+                let effective_detour = hook.effective_detour() as usize;
+                let _ = WSASend_BODY_PROBE_HOOK.set((target, effective_detour));
+                diag::log_line(&format!(
+                    "engine_hook: WSASend body probe registered for guardian target=0x{:08x} effective_detour=0x{:08x}",
+                    target, effective_detour
+                ));
+                break;
+            }
+        }
+
+        // Запускаем фоновый страж критических хуков (проверка каждые 2 сек)
+        let _ = HOOK_GUARDIAN_THREAD.lock().unwrap().insert(std::thread::spawn(|| {
+            diag::log_line("hook_guardian: started (interval=2s)");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                
+                // Проверяем и восстанавливаем SendRawBunch хук
+                if let Some(&(target, effective_detour)) = SEND_RAW_BUNCH_HOOK.get() {
+                    let mut current = [0_u8; PROLOGUE_LEN];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), PROLOGUE_LEN);
+                    }
+                    let hook_ok = if current[0] == 0xE9 {
+                        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
+                        let dest = (target as i64 + 5 + rel as i64) as usize;
+                        dest == effective_detour
+                    } else {
+                        false
+                    };
+                    
+                    if !hook_ok {
+                        diag::log_line(&format!(
+                            "hook_guardian: SendRawBunch hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
+                            target, effective_detour
+                        ));
+                        if let Ok(new_hook) = unsafe { InlineHook::install(target, effective_detour) } {
+                            ORIG_SEND.store(new_hook.trampoline() as usize, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "hook_guardian: SendRawBunch hook RESTORED trampoline=0x{:08x}",
+                                new_hook.trampoline() as usize
+                            ));
+                        }
+                    }
+                }
+                
+                // Проверяем и восстанавливаем WSASend body probe хук
+                if let Some(&(target, effective_detour)) = WSASend_BODY_PROBE_HOOK.get() {
+                    let mut current = [0_u8; PROLOGUE_LEN];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), PROLOGUE_LEN);
+                    }
+                    let hook_ok = if current[0] == 0xE9 {
+                        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
+                        let dest = (target as i64 + 5 + rel as i64) as usize;
+                        dest == effective_detour
+                    } else {
+                        false
+                    };
+                    
+                    if !hook_ok {
+                        diag::log_line(&format!(
+                            "hook_guardian: WSASend body probe hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
+                            target, effective_detour
+                        ));
+                        if let Ok(new_hook) = unsafe { InlineHook::install(target, effective_detour) } {
+                            // Обновляем трамплин в BODY_TRAMPS для индекса 7 (wsasend)
+                            BODY_TRAMPS[7].store(new_hook.trampoline() as usize, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "hook_guardian: WSASend body probe RESTORED trampoline=0x{:08x}",
+                                new_hook.trampoline() as usize
+                            ));
+                        }
+                    }
+                }
+            }
+        }));
 
         // Само-проверка: перечитываем оба пролога и убеждаемся, что по адресам
         // тел стоит `jmp` именно на наши детуры. Ловит и промах базы, и
@@ -2035,15 +2688,13 @@ impl EngineBridge {
 
         ORIG_SEND.store(0, Ordering::SeqCst);
         ORIG_RECV.store(0, Ordering::SeqCst);
-        let freezer = ThreadFreezer::suspend_all();
         for hook in &mut self.hooks {
             hook.uninstall();
         }
         for (_, hook) in &mut self.body_hooks {
             hook.uninstall();
         }
-        drop(freezer);
-        diag::log_line("engine_hook: shutdown done (hooks removed, threads resumed)");
+        diag::log_line("engine_hook: shutdown done (hooks removed)");
     }
 }
 

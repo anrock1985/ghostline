@@ -36,9 +36,27 @@ pub enum HookError {
 pub struct InlineHook {
     target: *mut u8,
     detour: *mut u8,
+    effective_detour: *mut u8,  // реальный адрес прыжка (near stub или оригинальный detour)
     trampoline: *mut u8,
     original: [u8; PROLOGUE_LEN],
     active: bool,
+}
+
+impl InlineHook {
+    /// Адрес цели хука (куда был записан jmp).
+    pub fn target(&self) -> *mut u8 {
+        self.target
+    }
+    
+    /// Адрес оригинального детура.
+    pub fn detour(&self) -> *mut u8 {
+        self.detour
+    }
+    
+    /// Эффективный адрес прыжка (near stub или detour).
+    pub fn effective_detour(&self) -> *mut u8 {
+        self.effective_detour
+    }
 }
 
 // Указатели живут в адресном пространстве процесса-клиента на протяжении
@@ -239,6 +257,7 @@ impl InlineHook {
         Ok(Self {
             target: target_ptr,
             detour: detour as *mut u8,
+            effective_detour: effective_detour as *mut u8,
             trampoline,
             original,
             active: true,
@@ -266,7 +285,7 @@ impl InlineHook {
         }
         let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
         let dest = (self.target as usize as i64 + 5 + rel as i64) as usize;
-        dest == self.detour as usize
+        dest == self.effective_detour as usize
     }
 
     /// Снимает хук, восстанавливая оригинальный пролог.
