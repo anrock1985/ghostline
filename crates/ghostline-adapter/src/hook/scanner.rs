@@ -899,8 +899,29 @@ fn matches_at(addr: u32, sig: &Signature) -> bool {
     true
 }
 
+/// Образ `Engine.dll` для разбора PE-таблиц (импортов, экспортов) по RVA через
+/// безопасное чтение памяти.
+struct EngineImage {
+    base: u32,
+}
+
+impl crate::hook::imports::ImageMemory for EngineImage {
+    fn read(&self, rva: u32, out: &mut [u8]) -> bool {
+        crate::hook::runtime::read_bytes(self.base.wrapping_add(rva), out)
+    }
+}
+
+/// Похожи ли первые байты на точку входа x86-функции: `push ebp; mov ebp,esp`
+/// (SEH/standard) либо `sub esp, imm` (StackAlloc без frame pointer, как
+/// `UNetConnection::ReadInput`).
+fn plausible_entry(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && ((bytes[0] == 0x55 && bytes[1] == 0x8B && bytes[2] == 0xEC)
+            || ((bytes[0] == 0x83 || bytes[0] == 0x81) && bytes[1] == 0xEC))
+}
+
 /// Разрешает адрес тела: SignatureCache (выученные) -> сканер (кэш/хардкод) -> fallback на профиль.
-/// Возвращает (адрес, источник: "cache" | "scan" | "fallback" | "none").
+/// Возвращает (адрес, источник: "export" | "cache" | "scan" | "fallback" | "none").
 pub fn resolve_body_addr(
     layout: &EngineLayout,
     scan_results: &ScanResult,
@@ -908,6 +929,33 @@ pub fn resolve_body_addr(
     fallback_rva: u32,
     signature_cache: Option<&crate::hook::signature_cache::SignatureCache>,
 ) -> (Option<u32>, &'static str) {
+    // 0. Таблица экспортов — самый устойчивый якорь: имена стабильны, а RVA и
+    //    байтовые прологи при пересборке меняются. Разворачиваем thunk к телу и
+    //    принимаем адрес только если он похож на точку входа функции.
+    if let Some(marker) = crate::hook::engine::export_marker(name) {
+        let image = EngineImage { base: layout.base() };
+        if let Some(body_rva) =
+            crate::hook::exports::resolve_export_body(&image, marker, ENGINE_IMAGE_SIZE)
+        {
+            let mut entry = [0_u8; 4];
+            let addr = layout.body(body_rva);
+            let plausible = crate::hook::runtime::read_bytes(addr, &mut entry)
+                && plausible_entry(&entry);
+            if plausible {
+                crate::diag::log_line(&format!(
+                    "scanner: resolve_body_addr name={name} EXPORT HIT entry_rva=0x{body_rva:x} (marker='{marker}')"
+                ));
+                return (Some(addr), "export");
+            }
+            crate::diag::log_line(&format!(
+                "scanner: resolve_body_addr name={name} EXPORT WEAK entry_rva=0x{body_rva:x} (marker='{marker}') — пролог не похож на точку входа, продолжаем поиск"
+            ));
+        } else {
+            crate::diag::log_line(&format!(
+                "scanner: resolve_body_addr name={name} EXPORT MISS (marker='{marker}')"
+            ));
+        }
+    }
     // 1. Сначала SignatureCache (выученные сигнатуры) — максимальный приоритет для send-кандидатов
     if let Some(cache) = signature_cache {
         crate::diag::log_line(&format!(

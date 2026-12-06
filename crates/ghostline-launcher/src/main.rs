@@ -463,10 +463,10 @@ fn main() -> ExitCode {
     let probe_dump = exe_dir.join("logs").join(format!("watch-{}.log", stamp));
     let run_id = stamp.clone();
 
-    // Включаем RECON MODE для захвата OUT пакетов (SendBunch/SendRawBunch)
-    let recon_flag = exe_dir.join("logs").join("send_recon.flag");
-    let _ = std::fs::File::create(&recon_flag);
-    logger.info("RECON MODE включен (send_recon.flag создан)");
+    // Исходящие (OUT) снимаются на сокетном слое через IAT send/sendto.
+    // Inline-зонды тел Engine.dll по умолчанию выключены (нестабильны без
+    // заморозки потоков); включаются вручную файлом body_probes_enable.flag.
+    logger.info("Захват OUT: IAT send/sendto активен (inline body probes выключены по умолчанию)");
 
     logger.info(&format!("Начинаю наблюдение на {} мс.", opts.duration_ms));
     logger.info("Выполняйте действия в игре: шаг, таргет NPC, скилл, чат...");
@@ -516,13 +516,63 @@ fn main() -> ExitCode {
         logger.info("");
         logger.info("=== ИТОГ ===");
         logger.info("Дамп probe создан.");
-        logger.info("[+] ПРИЁМКА ПРОЙДЕНА");
-        logger.info("Оба направления (IN/OUT) подтверждены, пакеты получены.");
-        pause_and_exit(&mut logger, 0)
+
+        // Приёмка доверяет фактической строке traffic, а не только коду probe:
+        // успешное завершение наблюдения ещё не значит, что оба направления
+        // принесли события. При `engine_packet` нужны пакеты в обе стороны.
+        let engine_packet = opts.backend.unwrap_or(1) != 0;
+        match parse_traffic(&probe_out) {
+            _ if !engine_packet => {
+                logger.info("[+] ПРИЁМКА ПРОЙДЕНА (диагностический режим)");
+                pause_and_exit(&mut logger, 0)
+            }
+            Some((packet_in, packet_out)) if packet_in > 0 && packet_out > 0 => {
+                logger.info(&format!(
+                    "Оба направления подтверждены: packet_in={} packet_out={}.",
+                    packet_in, packet_out
+                ));
+                logger.info("[+] ПРИЁМКА ПРОЙДЕНА");
+                pause_and_exit(&mut logger, 0)
+            }
+            Some((packet_in, packet_out)) => {
+                if packet_in == 0 {
+                    logger.error("Приёмка НЕ пройдена: входящее направление пусто (packet_in=0).");
+                }
+                if packet_out == 0 {
+                    logger.error("Приёмка НЕ пройдена: исходящее направление пусто (packet_out=0).");
+                }
+                logger.error("Разбор: logs\\ghostline-adapter-<pid-l2>.log рядом с комплектом.");
+                pause_and_exit(&mut logger, 5)
+            }
+            None => {
+                logger.error("Приёмка НЕ пройдена: в выводе probe нет строки traffic.");
+                pause_and_exit(&mut logger, 5)
+            }
+        }
     } else {
         logger.error(&format!("ERR-GL-024 — probe exited with code {}", probe_code));
         pause_and_exit(&mut logger, 5)
     }
+}
+
+/// Разбирает строку `traffic: packet_in=<N> (<B> байт) packet_out=<M> (<C> байт)`
+/// из stdout наблюдателя. Возвращает `(packet_in, packet_out)`; `None`, если
+/// строки нет или счётчики не читаются.
+fn parse_traffic(probe_out: &str) -> Option<(u64, u64)> {
+    let line = probe_out
+        .lines()
+        .find(|line| line.trim_start().starts_with("traffic:"))?;
+    Some((read_counter(line, "packet_in=")?, read_counter(line, "packet_out=")?))
+}
+
+/// Читает целое число сразу после `key` в строке (до первого нецифрового символа).
+fn read_counter(line: &str, key: &str) -> Option<u64> {
+    let start = line.find(key)? + key.len();
+    let digits: String = line[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -685,5 +735,20 @@ mod tests {
         assert!(!opts.json);
         assert!(opts.no_wait);
         assert!(!opts.stop);
+    }
+
+    #[test]
+    fn test_parse_traffic_reads_both_directions() {
+        let out = "hello_ack: protocol=1\ntraffic: packet_in=110 (3258 байт) packet_out=0 (0 байт)\nrun: stop_reason=duration_elapsed";
+        assert_eq!(parse_traffic(out), Some((110, 0)));
+        let both = "traffic: packet_in=12 (34 байт) packet_out=7 (56 байт)";
+        assert_eq!(parse_traffic(both), Some((12, 7)));
+    }
+
+    #[test]
+    fn test_parse_traffic_missing_or_broken_is_none() {
+        assert_eq!(parse_traffic("run: stop_reason=x"), None);
+        assert_eq!(parse_traffic("traffic: packet_in=abc packet_out=1"), None);
+        assert_eq!(parse_traffic("traffic: packet_in=1"), None);
     }
 }

@@ -9,6 +9,7 @@ use crate::hook::engine::EngineRvas;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Путь к файлу кэша сигнатур — в том же каталоге, что и адаптер-лог.
 fn cache_path() -> PathBuf {
@@ -173,10 +174,27 @@ impl SignatureCache {
     }
 }
 
-/// Возвращает SHA-256 текущего Engine.dll (для валидации кэша).
-/// Использует эталонный SHA из профиля ls-x10 (тот же, что в profile.rs).
+/// Фактический SHA-256 `Engine.dll` на диске. Задаётся при установке хуков.
+///
+/// Кэш адресов/сигнатур должен ключеваться по **реальной** сборке клиента:
+/// после обновления игры SHA меняется, старый кэш инвалидируется, новый
+/// наполняется автоматически — без правки хардкодов разработчиком.
+static ACTUAL_ENGINE_SHA256: OnceLock<String> = OnceLock::new();
+
+/// Задаёт фактический SHA-256 `Engine.dll` (вызывается до сканирования/загрузки
+/// кэша). Повторные вызовы игнорируются.
+pub fn set_current_engine_sha256(sha: &str) {
+    let _ = ACTUAL_ENGINE_SHA256.set(sha.to_string());
+}
+
+/// Возвращает SHA-256 текущего `Engine.dll` для валидации кэша.
+/// Если файл ещё не прочитан — эталонный SHA профиля `ls-x10` как безопасное
+/// значение по умолчанию.
 pub fn current_engine_sha256() -> String {
-    crate::hook::profile::ENGINE_SHA256_HEX.to_string()
+    ACTUAL_ENGINE_SHA256
+        .get()
+        .cloned()
+        .unwrap_or_else(|| crate::hook::profile::ENGINE_SHA256_HEX.to_string())
 }
 
 /// Версия профиля (идентификатор профиля ls-x10).

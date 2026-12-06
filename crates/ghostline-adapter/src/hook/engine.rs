@@ -135,6 +135,24 @@ pub const BODY_PROBES: [BodyProbe; 9] = [
     },
 ];
 
+/// Подстрока экспортного имени `Engine.dll` для логического имени тела.
+///
+/// `Engine.dll` экспортирует методы UE2 по декорированным именам; стабильная
+/// часть (`SendRawBunch@UNetConnection`) переживает пересборку, поэтому тело
+/// надёжнее брать из таблицы экспортов, а не из RVA/байтовой сигнатуры.
+/// `WSASend` — внутренний враппер без экспорта: вернётся `None`.
+pub fn export_marker(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ReceivedRawPacket" => "ReceivedRawPacket@UNetConnection",
+        "SendRawBunch" => "SendRawBunch@UNetConnection",
+        "FlushNet" => "FlushNet@UNetConnection",
+        "SendBunch" => "SendBunch@UChannel",
+        "ReadInput" => "ReadInput@UNetConnection",
+        "SendPacket" => "SendPacket@UNetConnection",
+        _ => return None,
+    })
+}
+
 /// RVA первого слота IAT `Engine.dll` внутри `l2.exe` (при базе `l2.exe`
 /// `0x10900000` это VA `0x109A41E8`).
 pub const L2_IAT_SLOT0_RVA: u32 = 0x000A_41E8;

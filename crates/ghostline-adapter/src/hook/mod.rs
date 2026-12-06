@@ -33,6 +33,7 @@ pub mod debug;
 pub mod debug_logger;
 pub mod engine;
 pub mod events;
+pub mod exports;
 pub mod imports;
 pub mod memory_dumper;
 pub mod packet;

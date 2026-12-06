@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Сборка Windows-комплекта ghostline и его ZIP-архива в каталоге
-# builds/<назначение>/<версия>/ (REQUIREMENT-DOC-05).
+# Сборка Windows-комплекта ghostline по принятому процессу прогона Stage 1.
 #
-# Каждый комплект содержит README.md (назначение, причина, дата, версия, состав,
-# запуск, состояние проверки), BUILD-INFO.txt (машиночитаемые сведения),
-# SHA256SUMS.txt (контрольные суммы файлов), подробную INSTRUCTIONS.md и
-# пусковые файлы run-stage1.cmd/.ps1.
+# Процесс (каждый комплект):
+#   0. удалить архив, каталог и временные артефакты текущей сборки;
+#   1. собрать из актуальных версий исходников;
+#   2. разложить комплект в builds/<назначение>/ghostline-<версия>/;
+#   3. упаковать каталог в builds/<назначение>/ghostline-<версия>.zip;
+#   4. запускать лаунчер из builds/<назначение>/ghostline-<версия>/.
+#
+# Версия комплекта — это `version` из Cargo.toml в формате A.B.C. Скрипт не
+# придумывает версию сам: чтобы выпустить следующий комплект, увеличьте C
+# (патч) в Cargo.toml. Так версия в cargo и версия комплекта всегда совпадают.
 #
 # Переменные окружения:
-#   BUNDLE_VERSION=...   версия комплекта; по умолчанию <cargo-version>+<hash>
-#   BUNDLE_PURPOSE=...   назначение комплекта (каталог верхнего уровня)
-#   FORCE=1              разрешить перезапись уже существующей версии
+#   BUNDLE_PURPOSE=...   назначение комплекта (каталог верхнего уровня), по умолчанию stage1-windows
+#
+# Сборка идёт в промежуточный каталог на том же томе, что и `builds`, поэтому
+# недосборка не оставляет наполовину заполненного каталога версии.
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 purpose="${BUNDLE_PURPOSE:-stage1-windows}"
 cc32="${CC32:-i686-w64-mingw32-gcc}"
@@ -24,24 +30,36 @@ for tool in zip unzip; do
     command -v "$tool" >/dev/null || { echo "Для упаковки комплекта требуется $tool." >&2; exit 1; }
 done
 
-# --- Версия комплекта ------------------------------------------------------
-# Функция вынесена, чтобы её можно было проверить на временном репозитории
-# (шаг 10 плана 12): правдивые git_rev и git_dirty в чистом дереве, при
-# незакоммиченных правках и при правке только в индексе.
+# --- Служебные проверки -----------------------------------------------------
 compute_git_rev() {
     git -C "$1" rev-parse --short HEAD 2>/dev/null || echo nogit
 }
 
 is_git_dirty() {
-    # `git diff --quiet` видит только незакоммиченные правки отслеживаемых
-    # файлов и пропускает staged-правку и новый файл. `git status --porcelain`
-    # учитывает и индекс, и рабочий каталог, и неотслеживаемые файлы.
+    # `git status --porcelain` учитывает правки в рабочем каталоге, в индексе
+    # и новые неотслеживаемые файлы — всё, что влияет на сборку.
     [ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]
 }
 
+# Версия комплекта — строго A.B.C (ни pre-release, ни суффиксов, ни git-хеша).
+is_semver_a_b_c() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Назначение и версия задают только сегменты внутри builds: без разделителей
+# пути, «..» и абсолютных путей.
+validate_segment() {
+    local label="$1" value="$2"
+    case "$value" in
+        ''|.|..|*/*|*\\*)
+            echo "Недопустимое значение $label: '$value'. Разрешён только один сегмент пути внутри builds." >&2
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 version_selftest() {
-    # Проверяет определение версии и грязного состояния на временном
-    # репозитории. Возвращает 0 при успехе.
     local tmp repo rc=0
     tmp="$(mktemp -d)"
     repo="$tmp/repo"
@@ -79,11 +97,21 @@ version_selftest() {
         echo "selftest: новый файл не помечен" >&2; rc=1
     fi
 
-    # 5. Версия содержит непустую ревизию.
+    # 5. Ревизия читается.
     local rev; rev="$(compute_git_rev "$repo")"
     if [ -z "$rev" ] || [ "$rev" = "nogit" ]; then
         echo "selftest: пустая ревизия" >&2; rc=1
     fi
+
+    # 6. Формат версии A.B.C.
+    if ! is_semver_a_b_c "0.1.160"; then
+        echo "selftest: валидная A.B.C отвергнута" >&2; rc=1
+    fi
+    for bad in "0.1" "0.1.2+abc" "v0.1.2" "0.1.2-dirty"; do
+        if is_semver_a_b_c "$bad"; then
+            echo "selftest: невалидная версия '$bad' принята" >&2; rc=1
+        fi
+    done
 
     rm -rf "$tmp"
     return "$rc"
@@ -98,62 +126,49 @@ if [ "${1:-}" = "--self-test" ]; then
     exit 1
 fi
 
+# --- Версия и пути ----------------------------------------------------------
 pkg_version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$root_dir/Cargo.toml" | head -1)"
-git_rev="$(compute_git_rev "$root_dir")"
-git_dirty=""
-if is_git_dirty "$root_dir"; then git_dirty="-dirty"; fi
-version="${BUNDLE_VERSION:-${pkg_version}+${git_rev}${git_dirty}}"
-
-# Назначение и версия задают только сегменты внутри builds: без разделителей
-# пути, «..» и абсолютных путей (шаг 10.2 плана 12).
-validate_segment() {
-    local label="$1" value="$2"
-    case "$value" in
-        ''|.|..|*/*|*\\*)
-            echo "Недопустимое значение $label: '$value'. Разрешён только один сегмент пути внутри builds." >&2
-            return 1
-            ;;
-    esac
-    return 0
-}
-validate_segment purpose "$purpose"
-validate_segment version "$version"
-
-builds_dir="$root_dir/builds/$purpose"
-# Чистое имя архива без git-хеша: ghostline-0.1.1.zip
-archive_name="ghostline-${pkg_version}.zip"
-archive_path="$builds_dir/$archive_name"
-
-if [ -e "$archive_path" ] && [ "${FORCE:-0}" != "1" ]; then
-    echo "Архив $purpose/$archive_name уже существует: $archive_path" >&2
-    echo "При изменении состава или бинарников выпустите новую версию (обновите version в Cargo.toml):" >&2
-    echo "Для осознанной перезаписи: FORCE=1 $0" >&2
+if ! is_semver_a_b_c "$pkg_version"; then
+    echo "Версия в Cargo.toml должна быть в формате A.B.C, получено: '$pkg_version'" >&2
     exit 1
 fi
 
+validate_segment purpose "$purpose"
+validate_segment version "$pkg_version"
+
+builds_dir="$root_dir/builds/$purpose"
+kit_name="ghostline-$pkg_version"
+dest_dir="$builds_dir/$kit_name"
+archive_path="$builds_dir/$kit_name.zip"
+
+# --- Шаг 0. Очистка текущей сборки -----------------------------------------
+rm -rf "$dest_dir" "$archive_path"
+# Остатки прерванных сборок (промежуточные каталоги публикации).
+rm -rf "$builds_dir"/.bundle.* 2>/dev/null || true
 mkdir -p "$builds_dir"
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-publish_stage="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
-trap 'rm -rf "$stage" "$publish_stage"' EXIT
-dist="$publish_stage/dist"
+
+# --- Шаг 1. Сборка во временном каталоге на том же томе --------------------
+bundle_root="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
+trap 'rm -rf "$bundle_root"' EXIT
+dist="$bundle_root/$kit_name"
 mkdir -p "$dist"
 
-# 1. Автопроба _Unwind_Resume для MinGW GCC (совместимость с GCC <16 и 16.2.0+)
+# 1. Автопроба _Unwind_Resume для MinGW GCC (совместимость с GCC <16 и 16.2.0+).
 rust_x86_rustflags="-C linker=$cc32 -C panic=abort"
-cat > "$stage/unwind_probe.c" <<'EOF'
+probe_c="$bundle_root/unwind_probe.c"
+cat > "$probe_c" <<'EOF'
 extern void _Unwind_Resume(void *exc);
 int main(void) { return (int)(long long)&_Unwind_Resume; }
 EOF
-if ! "$cc32" -O2 "$stage/unwind_probe.c" -lgcc_eh -o "$stage/unwind_probe.exe" >/dev/null 2>&1; then
-    cat > "$stage/unwind_stub.c" <<'EOF'
+if ! "$cc32" -O2 "$probe_c" -lgcc_eh -o "$bundle_root/unwind_probe.exe" >/dev/null 2>&1; then
+    cat > "$bundle_root/unwind_stub.c" <<'EOF'
 void _Unwind_Resume(void *exc) { (void)exc; __builtin_trap(); }
 EOF
-    "$cc32" -c -O2 "$stage/unwind_stub.c" -o "$stage/unwind_stub.o"
-    rust_x86_rustflags="$rust_x86_rustflags -C link-arg=$stage/unwind_stub.o"
+    "$cc32" -c -O2 "$bundle_root/unwind_stub.c" -o "$bundle_root/unwind_stub.o"
+    rust_x86_rustflags="$rust_x86_rustflags -C link-arg=$bundle_root/unwind_stub.o"
 fi
 
-# 2. Сборка x86 DLL-адаптера на Rust
+# 2. Адаптер (x86 DLL) — i686-pc-windows-gnu.
 echo "Building ghostline-adapter (i686-pc-windows-gnu)..."
 (
     cd "$root_dir"
@@ -164,16 +179,18 @@ echo "Building ghostline-adapter (i686-pc-windows-gnu)..."
 cp "$root_dir/target/i686-pc-windows-gnu/release/ghostline_adapter.dll" \
    "$dist/ghostline_adapter_x86.dll"
 
-# 3. Сборка нативного x86-загрузчика
+# 3. Нативный x86-загрузчик.
 echo "Building ghostline-loader-x86.exe..."
 "$cc32" -O2 -s -municode "$root_dir/native/loader_x86.c" -o "$dist/ghostline-loader-x86.exe"
 
-# 4. Сборка CLI ghostline-ctl (x64)
-# 5. Сборка тестового клиента ghostline-probe (x64)
-# 6. Сборка лаунчера ghostline-launcher (x86, для совместимости с x86 loader)
-# На Windows собираем родным тулчейном (получаем .exe без внешнего линкера).
-# На других хостах (macOS/Linux) — кросс-сборка под x86_64-pc-windows-gnu,
-# для которой нужен x86_64-w64-mingw32-gcc.
+# 4. CLI и probe. На Windows собираем родным тулчейном, иначе — кросс-сборкой
+#    под x86_64-pc-windows-gnu (нужен x86_64-w64-mingw32-gcc).
+#
+#    Лаунчер всегда собираем под i686-pc-windows-gnu: цель уже нужна адаптеру,
+#    а результат одинаково запускается на Windows x64 и создаёт x64-процессы.
+launcher_target="--target i686-pc-windows-gnu"
+launcher_dir="$root_dir/target/i686-pc-windows-gnu/release"
+launcher_target_name="i686-pc-windows-gnu"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         cli_target=""
@@ -189,32 +206,25 @@ case "$(uname -s)" in
 esac
 
 echo "Building ghostline-ctl..."
-(
-    cd "$root_dir"
-    cargo build --release -p ghostline-ctl $cli_target
-)
+( cd "$root_dir" && cargo build --release -p ghostline-ctl $cli_target )
 cp "$cli_dir/ghostline-ctl.exe" "$dist/ghostline-ctl.exe"
 
 echo "Building ghostline-probe..."
-(
-    cd "$root_dir"
-    cargo build --release -p ghostline-probe $cli_target
-)
+( cd "$root_dir" && cargo build --release -p ghostline-probe $cli_target )
 cp "$cli_dir/ghostline-probe.exe" "$dist/ghostline-probe.exe"
 
-# 6. Сборка лаунчера ghostline-launcher (x86)
-# Используем ту же цель i686-pc-windows-msvc как и для adapter
 echo "Building ghostline-launcher..."
 (
     cd "$root_dir"
-    cargo build --release -p ghostline-launcher --target i686-pc-windows-msvc
+    CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER="$cc32" \
+    RUSTFLAGS="$rust_x86_rustflags" \
+    cargo build --release -p ghostline-launcher $launcher_target
 )
-cp "$root_dir/target/i686-pc-windows-msvc/release/ghostline-launcher.exe" "$dist/ghostline-launcher.exe"
+cp "$launcher_dir/ghostline-launcher.exe" "$dist/ghostline-launcher.exe"
 
-# 6. Инструкция и README комплекта.
 cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
 
-# --- Контрольные суммы -----------------------------------------------------
+# --- Контрольные суммы и проверка манифеста --------------------------------
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -227,8 +237,8 @@ echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline_adapter_x86.dll ghostline-loader-x86.exe ghostline-ctl.exe ghostline-probe.exe ghostline-launcher.exe \
-                INSTRUCTIONS.md; do
+    for file in ghostline_adapter_x86.dll ghostline-loader-x86.exe ghostline-ctl.exe \
+                ghostline-probe.exe ghostline-launcher.exe INSTRUCTIONS.md; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
         else
@@ -238,10 +248,6 @@ echo "Writing SHA256SUMS.txt..."
 )
 manifest_sha="$(sha256_of "$dist/SHA256SUMS.txt")"
 
-# --- Проверка манифеста ----------------------------------------------------
-# Каждый файл из манифеста должен существовать и совпадать по SHA-256 до
-# публикации. Частичный или расходящийся комплект дальше не проходит
-# (шаг 10.2 плана 12).
 echo "Verifying manifest..."
 (
     cd "$dist"
@@ -262,38 +268,41 @@ echo "Verifying manifest..."
     exit "$verify_failed"
 )
 
-# --- BUILD-INFO.txt --------------------------------------------------------
+# --- Метаданные комплекта ---------------------------------------------------
 now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+git_rev="$(compute_git_rev "$root_dir")"
+git_dirty=0
+if is_git_dirty "$root_dir"; then git_dirty=1; fi
+
 cat > "$dist/BUILD-INFO.txt" <<EOF
 name=ghostline ${purpose}
 purpose=Этап 1: инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
 version=${pkg_version}
 date=${now}
-git_rev=$(git -C "$root_dir" rev-parse HEAD 2>/dev/null || echo unknown)
-git_dirty=$([ -n "$git_dirty" ] && echo 1 || echo 0)
+git_rev=${git_rev}
+git_dirty=${git_dirty}
 rust_target_adapter=i686-pc-windows-gnu
 rust_target_cli=${cli_target_name}
+rust_target_launcher=${launcher_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
 files=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe,ghostline-launcher.exe,INSTRUCTIONS.md,README.md,BUILD-INFO.txt,SHA256SUMS.txt
 EOF
 
-# --- README.md комплекта ---------------------------------------------------
 cat > "$dist/README.md" <<EOF
 # Комплект ghostline: этап 1 (${purpose}) ${pkg_version}
 
-Готовый Windows-комплект. Он описывает, что это за комплект, зачем он собран,
-что в него входит, как запустить и в каком состоянии проверен. Подробная
-пошаговая инструкция по прогону — в \`INSTRUCTIONS.md\`.
+Готовый Windows-комплект для пассивного наблюдения игрового трафика \`l2.exe\`.
+Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
 
 | Поле | Значение |
 |---|---|
 | Назначение | Этап 1: инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
-| Причина создания | Проверка, что in-process хук \`Engine.dll\` снимает plaintext L2, до реализации отправки \`SendPacket\` |
+| Причина создания | Проверка снятия plaintext L2 и захвата входящих (IN) и исходящих (OUT) пакетов |
 | Дата подготовки | ${now} |
 | Версия комплекта | ${pkg_version} |
-| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта по \`INSTRUCTIONS.md\` |
+| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта |
 
 ## Состав комплекта
 
@@ -301,49 +310,37 @@ cat > "$dist/README.md" <<EOF
 |---|---|
 | \`ghostline-ctl.exe\` | Управление подключением (\`version\`, \`status\`, \`attach\`) |
 | \`ghostline-loader-x86.exe\` | Нативный x86-загрузчик (вызывается \`attach\`) |
-| \`ghostline_adapter_x86.dll\` | Адаптер: канал и хук \`Engine.dll\` |
+| \`ghostline_adapter_x86.dll\` | Адаптер: канал и хуки \`Engine.dll\` |
 | \`ghostline-probe.exe\` | Тестовый клиент канала (\`watch\`) |
-| \`ghostline-launcher.exe\` | **Единый лаунчер** для прогона Stage 1 |
+| \`ghostline-launcher.exe\` | Единый лаунчер прогона Stage 1 |
 | \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
 | \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
-| \`SHA256SUMS.txt\` | Контрольные суммы исполняемых файлов, библиотеки и \`INSTRUCTIONS.md\` |
-
-Все файлы должны лежать в одной папке: \`ghostline-ctl\` ищет загрузчик и
-адаптер строго рядом с собой.
+| \`SHA256SUMS.txt\` | Контрольные суммы файлов |
 
 ## Запуск
 
-Двойной щелчок по \`run-stage1.cmd\` (права администратора запрашиваются сами).
-Пусковой файл сам определяет рабочий каталог, пишет журнал прогона в \`logs\\\`
-рядом с собой, а по завершении оставляет окно открытым, чтобы прочитать итог.
+Двойной щелчок по \`ghostline-launcher.exe\` от администратора. Лаунчер сам находит
+клиент, инжектирует DLL, запускает наблюдение и пишет журналы в \`logs\\\`.
 Подробности и разбор проблем — в \`INSTRUCTIONS.md\`.
-
-## Проверка целостности
-
-Контрольные суммы перечисленных файлов приведены в \`SHA256SUMS.txt\`. Для проверки исполняемых файлов и библиотеки после переноса
-в PowerShell из папки комплекта выполните
-\`Get-FileHash .\\ghostline-*.exe, .\\ghostline_adapter_x86.dll -Algorithm SHA256\`
-и сравните результат (регистр букв не важен).
 
 ## Сборка
 
-Собрано из ревизии \`${git_rev}${git_dirty:-}\`, rustc \`$(rustc --version 2>/dev/null | awk '{print $2}')\`,
-цель адаптера \`i686-pc-windows-gnu\`, цель CLI — \`${cli_target_name}\`.
+Собрано из ревизии \`${git_rev}\` (dirty=${git_dirty}). Адаптер — \`i686-pc-windows-gnu\`,
+CLI — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
 EOF
 
-# --- Публикация ------------------------------------------------------------
+# --- Шаги 2-3. Публикация каталога и архива --------------------------------
+# Переносим готовый каталог на место версии (в пределах одного тома — атомарно).
+mv "$dist" "$dest_dir"
+rmdir "$bundle_root" 2>/dev/null || true
+
+echo "Packaging $kit_name.zip..."
 (
-    cd "$dist"
-    zip -qr "$publish_stage/$archive_name" .
-    unzip -tq "$publish_stage/$archive_name"
+    cd "$builds_dir"
+    zip -qr "$archive_path" "$kit_name"
+    unzip -tq "$archive_path"
 )
 
-# Перемещаем архив в builds/stage1-windows/ghostline-0.1.1.zip
-mv -f "$publish_stage/$archive_name" "$archive_path"
-
-# Очищаем временные каталоги
-rm -rf "$stage" "$publish_stage"
-
-echo "Комплект собран: $builds_dir"
+echo "Комплект собран: $dest_dir"
 echo "ZIP-архив: $archive_path"
-ls -la "$archive_path"
+ls -la "$dest_dir" "$archive_path"

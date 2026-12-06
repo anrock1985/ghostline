@@ -86,6 +86,12 @@ pub fn verify_file(path: &str, expected_hex: &str) -> Result<(), ProfileError> {
     }
 }
 
+/// SHA-256 файла в виде hex (нижний регистр). Нужен, чтобы ключевать кэш
+/// адресов/сигнатур по **фактической** сборке клиента, а не по эталону профиля.
+pub fn sha256_file_hex(path: &str) -> io::Result<String> {
+    Ok(to_hex(&sha256_file(path)?))
+}
+
 /// Нижний регистр hex без разделителей — как хранятся эталоны профиля.
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
