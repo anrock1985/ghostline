@@ -22,7 +22,6 @@ mod win {
     const PIPE_ACCESS_DUPLEX: u32 = 3;
     const PIPE_TYPE_MESSAGE: u32 = 4;
     const PIPE_READMODE_MESSAGE: u32 = 2;
-    const PIPE_NOWAIT: u32 = 1;
     const PIPE_WAIT: u32 = 0;
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_PIPE_CONNECTED: u32 = 535;

@@ -18,14 +18,14 @@
 
 | Область | ID и определения |
 |---|---|
-| [Кодек IPC v1](crates/ghostline-proto/src/INVARIANTS.md) | [INV-GL-01](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01) |
+| [Кодек IPC v1](crates/ghostline-proto/src/INVARIANTS.md) | [INV-GL-01](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01), [INV-GL-41](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-41) |
 | [Сессия адаптера](crates/ghostline-adapter/src/INVARIANTS.md) | [INV-GL-02](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-02), [INV-GL-03](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03), [INV-GL-28](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-28), [INV-GL-31](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-31), [INV-GL-38](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-38), [INV-GL-39](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-39), [INV-GL-40](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-40) |
 | [Очередь наблюдений](crates/ghostline-adapter/src/hook/INVARIANTS.md) | [INV-GL-32](crates/ghostline-adapter/src/hook/INVARIANTS.md#inv-gl-32), [INV-GL-37](crates/ghostline-adapter/src/hook/INVARIANTS.md#inv-gl-37) |
 | [Командная строка](crates/ghostline-ctl/src/INVARIANTS.md) | [INV-GL-05](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05), [INV-GL-23](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-23) |
 | [Тестовый клиент probe](crates/ghostline-probe/src/INVARIANTS.md) | [INV-GL-24](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-24), [INV-GL-27](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-27), [INV-GL-29](crates/ghostline-probe/src/INVARIANTS.md#inv-gl-29) |
 | [Сборка комплекта](scripts/INVARIANTS.md) | [INV-GL-06](scripts/INVARIANTS.md#inv-gl-06), [INV-GL-26](scripts/INVARIANTS.md#inv-gl-26), [INV-GL-36](scripts/INVARIANTS.md#inv-gl-36) |
 | [Проверка архитектуры](native/INVARIANTS.md) | [INV-GL-13](native/INVARIANTS.md#inv-gl-13) |
-| [Пусковой файл комплекта](packaging/INVARIANTS.md) | [INV-GL-25](packaging/INVARIANTS.md#inv-gl-25), [INV-GL-30](packaging/INVARIANTS.md#inv-gl-30) |
+| [Лаунчер комплекта](crates/ghostline-launcher/src/INVARIANTS.md) | [INV-GL-25](crates/ghostline-launcher/src/INVARIANTS.md#inv-gl-25), [INV-GL-30](crates/ghostline-launcher/src/INVARIANTS.md#inv-gl-30) |
 | [Проверка таймаута CLI](crates/ghostline-ctl/tests/INVARIANTS.md) | [INV-GL-14](crates/ghostline-ctl/tests/INVARIANTS.md#inv-gl-14) |
 | [Хранение результатов](tools/collect/automate/INVARIANTS.md) | [INV-GL-15](tools/collect/automate/INVARIANTS.md#inv-gl-15), [INV-GL-35](tools/collect/automate/INVARIANTS.md#inv-gl-35) |
 | [Завершение запуска CDB](tools/collect/cdb/INVARIANTS.md) | [INV-GL-16](tools/collect/cdb/INVARIANTS.md#inv-gl-16) |

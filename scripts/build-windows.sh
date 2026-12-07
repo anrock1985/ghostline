@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Сборка Windows-комплекта ghostline по принятому процессу прогона Stage 1.
+# Сборка Windows-комплекта ghostline по принятому процессу выпуска.
 #
 # Процесс (каждый комплект):
-#   0. удалить архив, каталог и временные артефакты текущей сборки;
+#   0. удалить прежние выпуски этой цели, временные файлы и артефакты cargo;
 #   1. собрать из актуальных версий исходников;
-#   2. разложить комплект в builds/<назначение>/ghostline-<версия>/;
-#   3. упаковать каталог в builds/<назначение>/ghostline-<версия>.zip;
-#   4. запускать лаунчер из builds/<назначение>/ghostline-<версия>/.
+#   2. разложить комплект в builds/ghostline-<версия>/;
+#   3. упаковать каталог в builds/ghostline-<версия>.zip;
+#   4. перенести zip на Windows-компьютер, распаковать и запустить
+#      ghostline-launcher.exe из распакованного каталога;
+#   5. журналы прогона — в logs/ распакованного каталога на том компьютере;
+#   6. вернуть logs/ архивом, прочитать журналы, выдать отчёт и дальнейшие действия;
+#   7. следующий запуск оформлять новым комплектом с увеличенным C.
+#
+# Шаги 0-3 выполняет этот скрипт; шаги 4-7 — на Windows, см.
+# docs/development/windows-environment.md#цикл-выпуска-комплекта.
 #
 # Версия комплекта — это `version` из Cargo.toml в формате A.B.C. Скрипт не
 # придумывает версию сам: чтобы выпустить следующий комплект, увеличьте C
 # (патч) в Cargo.toml. Так версия в cargo и версия комплекта всегда совпадают.
 #
-# Переменные окружения:
-#   BUNDLE_PURPOSE=...   назначение комплекта (каталог верхнего уровня), по умолчанию stage1-windows
-#
 # Сборка идёт в промежуточный каталог на том же томе, что и `builds`, поэтому
 # недосборка не оставляет наполовину заполненного каталога версии.
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-purpose="${BUNDLE_PURPOSE:-stage1-windows}"
 cc32="${CC32:-i686-w64-mingw32-gcc}"
 cc64="${CC64:-x86_64-w64-mingw32-gcc}"
 
@@ -133,19 +136,20 @@ if ! is_semver_a_b_c "$pkg_version"; then
     exit 1
 fi
 
-validate_segment purpose "$purpose"
 validate_segment version "$pkg_version"
 
-builds_dir="$root_dir/builds/$purpose"
+builds_dir="$root_dir/builds"
 kit_name="ghostline-$pkg_version"
 dest_dir="$builds_dir/$kit_name"
 archive_path="$builds_dir/$kit_name.zip"
 
-# --- Шаг 0. Очистка текущей сборки -----------------------------------------
-rm -rf "$dest_dir" "$archive_path"
-# Остатки прерванных сборок (промежуточные каталоги публикации).
-rm -rf "$builds_dir"/.bundle.* 2>/dev/null || true
+# --- Шаг 0. Чистая сборка: прежние выпуски и артефакты удаляются ------------
+# Каталог назначения очищается целиком: прежних комплектов и архивов не остаётся.
+rm -rf "$builds_dir"
 mkdir -p "$builds_dir"
+# Артефакты cargo тоже удаляются: каждая сборка начинается с пустого target,
+# иначе в комплект может попасть бинарник от прежних исходников.
+( cd "$root_dir" && cargo clean )
 
 # --- Шаг 1. Сборка во временном каталоге на том же томе --------------------
 bundle_root="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
@@ -282,8 +286,8 @@ git_dirty=0
 if is_git_dirty "$root_dir"; then git_dirty=1; fi
 
 cat > "$dist/BUILD-INFO.txt" <<EOF
-name=ghostline ${purpose}
-purpose=Этап 1: инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
+name=ghostline
+purpose=Инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
 version=${pkg_version}
 date=${now}
 git_rev=${git_rev}
@@ -299,14 +303,14 @@ embedded=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,gh
 EOF
 
 cat > "$dist/README.md" <<EOF
-# Комплект ghostline: этап 1 (${purpose}) ${pkg_version}
+# Комплект ghostline ${pkg_version}
 
 Готовый Windows-комплект для пассивного наблюдения игрового трафика \`l2.exe\`.
 Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
 
 | Поле | Значение |
 |---|---|
-| Назначение | Этап 1: инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
+| Назначение | Инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
 | Причина создания | Проверка снятия plaintext L2 и захвата входящих (IN) и исходящих (OUT) пакетов |
 | Дата подготовки | ${now} |
 | Версия комплекта | ${pkg_version} |

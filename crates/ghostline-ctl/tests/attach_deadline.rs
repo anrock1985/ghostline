@@ -145,3 +145,34 @@ fn cli_stops_runaway_helper_and_reports_unknown_outcome() {
 fn thread_sleep() {
     std::thread::sleep(Duration::from_millis(200));
 }
+
+/// Автопоиск процесса: `attach` без `--pid` доходит до поиска, а не отвергает
+/// аргументы. На Unix сам поиск недоступен, поэтому ожидается `ERR-GL-005`;
+/// отсутствие сообщения «attach requires --pid» подтверждает новую ветку.
+#[test]
+fn attach_without_pid_searches_for_the_client() {
+    let directory = scratch_dir();
+    let cli = directory.join("ghostline-ctl");
+    fs::copy(env!("CARGO_BIN_EXE_ghostline-ctl"), &cli).unwrap();
+    fs::write(directory.join("ghostline_adapter_x86.dll"), []).unwrap();
+    fs::write(directory.join("ghostline-loader-x86.exe"), []).unwrap();
+
+    let output = Command::new(&cli)
+        .args(["attach", "--timeout-ms", "200", "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ERR-GL-005"), "stdout={stdout}");
+    assert!(
+        stdout.contains("process lookup requires Windows"),
+        "ожидался отказ поиска на Unix: {stdout}"
+    );
+    assert!(
+        !stdout.contains("attach requires --pid"),
+        "автопоиск не должен требовать PID: {stdout}"
+    );
+
+    fs::remove_dir_all(directory).unwrap();
+}

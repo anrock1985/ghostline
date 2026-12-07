@@ -912,6 +912,92 @@ mod tests {
         assert_eq!(pipe_name_for_pid(26592), r"\\.\pipe\ghostline-26592");
     }
 
+    /// Спецификация и кодек не должны расходиться: эталонный документ лежит в
+    /// репозитории, поэтому проверка идёт на хосте без Windows (`S2-IF-10`).
+    #[test]
+    fn contract_doc_covers_codec_constants() {
+        const DOC: &str = include_str!("../../../docs/protocol-v1.md");
+        let doc_lower = DOC.to_lowercase();
+
+        assert!(doc_lower.contains(&format!("0x{MAGIC:04x}")), "magic отсутствует в спецификации");
+        assert!(DOC.contains(&format!("| `{PROTOCOL_VERSION}` |")), "версия протокола");
+        assert!(DOC.contains(&format!("| `{ABI_VERSION}` |")), "версия ABI");
+        assert!(DOC.contains(r"\\.\pipe\ghostline-<pid>"), "имя канала");
+
+        for kind in [
+            FrameKind::Hello,
+            FrameKind::HelloAck,
+            FrameKind::Ping,
+            FrameKind::Pong,
+            FrameKind::Error,
+            FrameKind::SetMarker,
+            FrameKind::SetMarkerAck,
+            FrameKind::Snapshot,
+            FrameKind::SnapshotAck,
+            FrameKind::WindowEvent,
+            FrameKind::SessionState,
+            FrameKind::PacketIn,
+            FrameKind::PacketOut,
+            FrameKind::SendPacket,
+            FrameKind::SendPacketAck,
+            FrameKind::Stop,
+            FrameKind::StopAck,
+        ] {
+            let code = format!("0x{:04x}", kind as u16);
+            assert!(doc_lower.contains(&code), "тип сообщения {kind:?} ({code}) не описан");
+        }
+
+        for (value, name) in [
+            (PKT_DECRYPTED, "PKT_DECRYPTED"),
+            (PKT_SYNTHETIC, "PKT_SYNTHETIC"),
+            (PKT_AUTH_STREAM, "PKT_AUTH_STREAM"),
+        ] {
+            assert!(doc_lower.contains(&format!("`0x{value:02x}`")), "флаг {name} без значения");
+            assert!(DOC.contains(name), "флаг {name} не назван");
+        }
+
+        for (value, name) in [
+            (CAP_WINDOW_EVENTS, "CAP_WINDOW_EVENTS"),
+            (CAP_VISIBLE_MARKER, "CAP_VISIBLE_MARKER"),
+            (CAP_PACKET_IN, "CAP_PACKET_IN"),
+            (CAP_PACKET_OUT, "CAP_PACKET_OUT"),
+            (CAP_SEND_PACKET, "CAP_SEND_PACKET"),
+        ] {
+            assert!(doc_lower.contains(&format!("`0x{value:04x}`")), "способность {name} без значения");
+            assert!(DOC.contains(name), "способность {name} не названа");
+        }
+
+
+        for (phase, text) in [
+            (SessionPhase::Disconnected, "`Disconnected`"),
+            (SessionPhase::Login, "`Login`"),
+            (SessionPhase::CharSelect, "`CharSelect`"),
+            (SessionPhase::InGame, "`InGame`"),
+            (SessionPhase::Closing, "`Closing`"),
+        ] {
+            let value = phase as u8;
+            assert!(DOC.contains(&format!("`{value}={}`", text.trim_matches('`'))), "стадия {text}");
+        }
+
+        for code in [
+            ErrorCode::InvalidMagicOrVersion,
+            ErrorCode::FrameTooLarge,
+            ErrorCode::ShortFrame,
+            ErrorCode::UnsupportedKind,
+            ErrorCode::InvalidPayload,
+            ErrorCode::CapabilityNotSupported,
+            ErrorCode::SessionNotReady,
+            ErrorCode::SendQueueFull,
+            ErrorCode::AccessDenied,
+            ErrorCode::ArchMismatch,
+            ErrorCode::ConflictingModule,
+            ErrorCode::WindowNotFound,
+            ErrorCode::Timeout,
+        ] {
+            assert!(DOC.contains(code.as_str()), "код {} не описан", code.as_str());
+        }
+    }
+
     #[test]
     fn backend_mode_names_map_to_codes() {
         assert_eq!(backend_mode_code("none"), Some(BACKEND_MODE_NONE));

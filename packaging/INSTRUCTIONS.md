@@ -56,7 +56,7 @@
 В PowerShell из папки комплекта:
 
 ```powershell
-Get-FileHash .\ghostline-ctl.exe, .\ghostline-loader-x86.exe, .\ghostline_adapter_x86.dll, .\ghostline-probe.exe, .\ghostline-launcher.exe -Algorithm SHA256
+Get-FileHash .\ghostline-launcher.exe, .\INSTRUCTIONS.md, .\ghostline.ini -Algorithm SHA256
 ```
 
 Сравните полученные значения с `SHA256SUMS.txt`. Регистр букв не важен
@@ -232,16 +232,7 @@ recv_probe client: live body 0x02520e60 prologue=83 ec 08 55 8b 6c …
 содержит 4 КБ таблиц Blowfish для auth-пути — это ключевой материал текущей
 сессии, не публикуйте его.
 
-### 3B. Legacy способ: `run-stage1.cmd`
-
-В текущем комплекте **не поставляется** (лаунчер заменяет его). Описан как историческая справка.
-
-Историческая справка: `run-stage1.cmd` и `run-stage1.ps1` остаются в репозитории
-(`packaging/`) для совместимости, но в поставляемом комплекте их нет — их роль
-полностью выполняет `ghostline-launcher.exe`. Описанные ниже ручные шаги через
-`ghostline-ctl`/`ghostline-probe` — для разработчика и ручной диагностики.
-
-### 3C. Вручную, по шагам (через `ghostline-ctl` + `ghostline-probe`)
+### 3B. Вручную, по шагам (через `ghostline-ctl` + `ghostline-probe`)
 
 Все команды выполняются **из папки комплекта** в `cmd.exe` или PowerShell,
 запущенном **от имени администратора**.
@@ -389,7 +380,7 @@ dump=watch.log
 
 ## 4. Артефакты для разбора
 
-После прогона через `ghostline-launcher.exe` **или** `run-stage1.cmd` в папке `logs\` рядом с комплектом лежат
+После прогона через `ghostline-launcher.exe` из каталога комплекта в папке `logs\` рядом с ним лежат
 файлы текущего и предыдущих запусков:
 
 1. **Дамп probe** — `logs\watch-<дата-время>.log`. Первая строка — заголовок с

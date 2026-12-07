@@ -176,6 +176,33 @@ fn status_pid_by_name(_: &str) -> Result<u32, (&'static str, &'static str)> {
     Err(("ERR-GL-005", "process lookup requires Windows"))
 }
 
+/// Имя процесса для `attach` без `--pid`: явный `--process` или `l2.exe`.
+fn attach_process_name(opts: &Options) -> &str {
+    opts.process.as_deref().unwrap_or("l2.exe")
+}
+
+/// PID для инъекции без `--pid`: ждёт появления единственного процесса.
+///
+/// `ERR-GL-007` (несколько совпадений) и ошибки перечисления возвращаются
+/// сразу. Отсутствие процесса опрашивается до дедлайна и даёт `ERR-GL-006`.
+#[cfg(windows)]
+fn find_attach_pid(name: &str, deadline: Instant) -> Result<u32, (&'static str, &'static str)> {
+    loop {
+        match status_pid_by_name(name) {
+            Ok(pid) => return Ok(pid),
+            Err(("ERR-GL-006", _)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn find_attach_pid(_: &str, _: Instant) -> Result<u32, (&'static str, &'static str)> {
+    Err(("ERR-GL-005", "process lookup requires Windows"))
+}
+
 #[cfg(windows)]
 fn pipe_ready(name: &str) -> bool {
     #[link(name = "kernel32")]
@@ -441,10 +468,12 @@ fn wait_child_until(child: &mut Child, budget: Duration) -> bool {
 }
 
 fn handle_attach(opts: &Options) -> ExitCode {
-    let Some(pid) = opts.pid else {
-        emit_error(opts.json, "ERR-GL-005", "attach requires --pid <PID>");
-        return ExitCode::from(2);
-    };
+    let started = Instant::now();
+    let timeout = Duration::from_millis(opts.timeout_ms);
+    if timeout.is_zero() {
+        emit_error(opts.json, "ERR-GL-024", "attach timed out before launch");
+        return ExitCode::from(1);
+    }
 
     let exe_dir = env::current_exe()
         .ok()
@@ -466,12 +495,19 @@ fn handle_attach(opts: &Options) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let started = Instant::now();
-    let timeout = Duration::from_millis(opts.timeout_ms);
-    if timeout.is_zero() {
-        emit_error(opts.json, "ERR-GL-024", "attach timed out before launch");
-        return ExitCode::from(1);
-    }
+    // Без `--pid` ищем единственный процесс сами: потребителю не нужно
+    // самостоятельно разбирать список процессов и подставлять PID.
+    let pid = match opts.pid {
+        Some(pid) => pid,
+        None => match find_attach_pid(attach_process_name(opts), started + timeout) {
+            Ok(pid) => pid,
+            Err((code, message)) => {
+                emit_error(opts.json, code, message);
+                return ExitCode::from(2);
+            }
+        },
+    };
+
     // Каталог логов: переданный лаунчером (каталог комплекта) или `logs` рядом
     // с ghostline-ctl. Адаптер пишет туда лог и `scan_complete.flag`, поэтому
     // лаунчер и ctl должны использовать один и тот же каталог.
@@ -480,7 +516,7 @@ fn handle_attach(opts: &Options) -> ExitCode {
         None => exe_dir.join("logs"),
     };
     let _ = std::fs::create_dir_all(&log_dir);
-    // Читаем настройки дебага из окружения (наследуются от run-stage1.cmd)
+    // Читаем настройки дебага из окружения (наследуются от процесса-родителя)
     let debug_enabled = std::env::var("GHOSTLINE_DEBUG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false) as u32;
@@ -660,7 +696,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
-    eprintln!("  ghostline-ctl attach --pid <PID> [--backend <none|engine_packet>] [--log-dir <DIR>] [--timeout-ms <MS>] [--json]");
+    eprintln!("  ghostline-ctl attach [--pid <PID> | --process <name>] [--backend <none|engine_packet>] [--log-dir <DIR>] [--timeout-ms <MS>] [--json]");
     eprintln!("  ghostline-ctl stop --pid <PID> [--timeout-ms <MS>] [--json]");
 }
 
@@ -683,6 +719,17 @@ mod tests {
     fn conflicting_selectors_are_rejected() {
         let args = ["--pid", "123", "--process", "app.exe"].map(String::from);
         assert!(parse_options(&args).is_err());
+    }
+
+    #[test]
+    fn attach_defaults_to_single_l2_process() {
+        let empty: [String; 0] = [];
+        let opts = parse_options(&empty).unwrap();
+        assert_eq!(attach_process_name(&opts), "l2.exe");
+
+        let args = ["--process", "client.exe"].map(String::from);
+        let opts = parse_options(&args).unwrap();
+        assert_eq!(attach_process_name(&opts), "client.exe");
     }
 
     #[test]

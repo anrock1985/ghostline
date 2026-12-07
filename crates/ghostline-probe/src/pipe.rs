@@ -44,10 +44,9 @@ pub enum ReadOutcome {
     Fatal,
 }
 
-/// `ERROR_NO_DATA` (232) — «данных нет сейчас». Сервер создаёт пайп в режиме
-/// `PIPE_NOWAIT`, поэтому клиентский `ReadFile` возвращает её вместо ожидания; это
-/// **не** конец канала. EOF — только `ERROR_BROKEN_PIPE` (109) и
-/// `ERROR_PIPE_NOT_CONNECTED` (233).
+/// `ERROR_NO_DATA` (232) при чтении означает «данных нет сейчас», а не конец
+/// канала: клиент повторяет чтение до дедлайна. EOF — только
+/// `ERROR_BROKEN_PIPE` (109) и `ERROR_PIPE_NOT_CONNECTED` (233).
 pub fn classify_read_error(err: u32) -> ReadOutcome {
     match err {
         232 => ReadOutcome::NoData,
