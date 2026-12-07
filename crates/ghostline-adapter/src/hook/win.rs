@@ -327,3 +327,145 @@ impl Drop for InlineHook {
         self.uninstall();
     }
 }
+
+/// Перехват пятибайтового `jmp rel32`-thunk (`E9 xx xx xx xx`).
+///
+/// Такой thunk стоит между vtable-слотом и настоящим телом функции: слот
+/// указывает на thunk, thunk прыгает в тело. Пролога MSVC у тела может не быть
+/// (например, у GameCrypt он начинается с `83 EC 08 55 ...`), а десятибайтовый
+/// [`InlineHook`] копировал бы вместе с первыми пятью байтами ещё и начало
+/// тела — это разрывает относительный переход. Поэтому здесь перезаписываются
+/// только пять байт самого thunk, а оригинальный `jmp` сохраняется, чтобы
+/// [`restore`](Self::restore) вернул клиенту исходный переход.
+///
+/// Детур должен иметь то же соглашение о вызове, что и тело, на которое вёл
+/// thunk: вызов из vtable приходит именно в thunk, а тот лишь переадресует.
+pub struct ThunkHook {
+    target: *mut u8,
+    effective_detour: *mut u8,
+    original: [u8; 5],
+    active: bool,
+}
+
+// Адрес thunk живёт в адресном пространстве процесса-клиента; поля read-only
+// после установки.
+unsafe impl Send for ThunkHook {}
+unsafe impl Sync for ThunkHook {}
+
+impl ThunkHook {
+    /// Ставит `jmp` с thunk-адреса `target` на `detour`, сохранив исходный
+    /// пятибайтовый переход.
+    ///
+    /// Требует, чтобы по `target` стоял `E9 rel32`: иначе это не thunk, и
+    /// установка отклоняется (`UnexpectedPrologue`) без записи в код.
+    ///
+    /// # Safety
+    ///
+    /// `target` должен указывать на исполняемый `jmp rel32`; `detour` — на
+    /// детур с тем же соглашением о вызове. Для дальнего детура выделяется
+    /// near stub (см. [`InlineHook`]).
+    pub unsafe fn install(target: usize, detour: usize) -> Result<Self, HookError> {
+        let target_ptr = target as *mut u8;
+        let mut original = [0_u8; 5];
+        unsafe {
+            std::ptr::copy_nonoverlapping(target_ptr, original.as_mut_ptr(), 5);
+        }
+        if original[0] != 0xE9 {
+            return Err(HookError::UnexpectedPrologue);
+        }
+
+        let effective_detour = if InlineHook::rel32_fits(target, detour) {
+            detour
+        } else {
+            diag::log_line(&format!(
+                "ThunkHook: detour too far (target=0x{:08x}, detour=0x{:08x}), allocating near stub",
+                target, detour
+            ));
+            let stub = unsafe { InlineHook::alloc_near_stub(target, detour)? };
+            stub as usize
+        };
+
+        let mut old_protect = 0_u32;
+        let ok = unsafe {
+            VirtualProtect(
+                target_ptr as *mut c_void,
+                5,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_protect,
+            )
+        };
+        if ok == 0 {
+            return Err(HookError::ProtectFailed);
+        }
+
+        unsafe {
+            let jump = encode_jmp_rel32(target, effective_detour);
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), target_ptr, 5);
+            let mut restored = 0_u32;
+            VirtualProtect(target_ptr as *mut c_void, 5, old_protect, &mut restored);
+            FlushInstructionCache(GetCurrentProcess(), target_ptr as *const c_void, 5);
+        }
+
+        Ok(Self {
+            target: target_ptr,
+            effective_detour: effective_detour as *mut u8,
+            original,
+            active: true,
+        })
+    }
+
+    /// Стоит ли по thunk-адресу по-прежнему наш `jmp` на детур.
+    pub fn verify_patched(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        let mut current = [0_u8; 5];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.target, current.as_mut_ptr(), 5);
+        }
+        if current[0] != 0xE9 {
+            return false;
+        }
+        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
+        let dest = (self.target as usize as i64 + 5 + rel as i64) as usize;
+        dest == self.effective_detour as usize
+    }
+
+    /// Возвращает исходный пятибайтовый переход по адресу thunk.
+    pub fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        unsafe {
+            let mut old_protect = 0_u32;
+            if VirtualProtect(
+                self.target as *mut c_void,
+                5,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_protect,
+            ) != 0
+            {
+                std::ptr::copy_nonoverlapping(self.original.as_ptr(), self.target, 5);
+                let mut restored = 0_u32;
+                VirtualProtect(
+                    self.target as *mut c_void,
+                    5,
+                    old_protect,
+                    &mut restored,
+                );
+                FlushInstructionCache(
+                    GetCurrentProcess(),
+                    self.target as *const c_void,
+                    5,
+                );
+            }
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for ThunkHook {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}

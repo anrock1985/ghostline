@@ -4,7 +4,7 @@
 //! запускает probe — всё в **одном окне**, без лишних консолей.
 //! Все логи в logs\run-<timestamp>.log.
 
-use ghostline_proto::{backend_mode_code, pipe_name_for_pid};
+use ghostline_proto::{backend_mode_code, pipe_name_for_pid, PKT_DECRYPTED};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
@@ -73,6 +73,12 @@ struct Options {
     game: Option<String>,
     /// Запускать игру без прав администратора (`--no-elevate`). По умолчанию — с правами.
     no_elevate: bool,
+    /// Таймаут ожидания `scan_complete.flag`, секунды.
+    scan_timeout_secs: u64,
+    /// Таймаут меню (автовыбор стандартного запуска), секунды.
+    menu_timeout_secs: u64,
+    /// Каталог логов (иначе `logs` рядом с лаунчером).
+    log_dir: Option<String>,
 }
 
 struct Logger {
@@ -81,9 +87,8 @@ struct Logger {
 }
 
 impl Logger {
-    fn new(exe_dir: &Path, json: bool) -> Self {
-        let log_dir = exe_dir.join("logs");
-        let _ = fs::create_dir_all(&log_dir);
+    fn new(log_dir: &Path, json: bool) -> Self {
+        let _ = fs::create_dir_all(log_dir);
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let log_path = log_dir.join(format!("run-{}.log", stamp));
         let mut file = File::create(&log_path).ok();
@@ -247,17 +252,24 @@ fn pause_and_exit_code(code: i32) {
 
 /// Меню выбора режима. Цифры `1`/`2`/`3` выбираются сразу; Enter или таймаут
 /// (5 секунд) — обычный запуск.
-fn choose_action() -> Action {
+fn choose_action(timeout: Duration) -> Action {
     println!();
     println!("==============================================");
     println!("  ghostline-launcher");
     println!("==============================================");
-    println!("  1) Стандартный запуск (по умолчанию, 5 c)");
+    println!("  1) Стандартный запуск (по умолчанию, {} c)", timeout.as_secs());
     println!("  2) Очистить клиент, затем стандартный запуск");
     println!("  3) Расшифровать (только криптоанализ дампа)");
     print!("Выбор [1]: ");
     let _ = io::stdout().flush();
-    match read_menu_key(Duration::from_secs(5)) {
+    let key = read_menu_key(timeout);
+    // `ReadConsoleInputW` не эхоит символ — печатаем выбор явно, чтобы было
+    // видно, какой вариант сработал.
+    match key {
+        Some(c) => println!("{c}"),
+        None => println!("1 (по умолчанию)"),
+    }
+    match key {
         Some('2') => Action::CleanThenRun,
         Some('3') => Action::Decrypt,
         _ => Action::Run,
@@ -348,6 +360,22 @@ fn unique_suffix() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+/// Каталог логов: из `log_dir` в конфиге (относительный путь — от каталога
+/// лаунчера) либо `logs` рядом с лаунчером.
+fn resolve_log_dir(exe_dir: &Path, value: Option<&str>) -> PathBuf {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => {
+            let path = Path::new(v);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                exe_dir.join(path)
+            }
+        }
+        _ => exe_dir.join("logs"),
+    }
 }
 
 /// Путь к `l2.exe`: из `--game`, `GHOSTLINE_L2_PATH`, `ghostline.ini`
@@ -484,6 +512,25 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
             "json" => {
                 if let Some(flag) = parse_bool(&value) {
                     opts.json = flag;
+                }
+            }
+            "scan_timeout_secs" => {
+                if let Ok(secs) = value.parse::<u64>() {
+                    if secs > 0 {
+                        opts.scan_timeout_secs = secs;
+                    }
+                }
+            }
+            "menu_timeout_secs" => {
+                if let Ok(secs) = value.parse::<u64>() {
+                    if secs > 0 {
+                        opts.menu_timeout_secs = secs;
+                    }
+                }
+            }
+            "log_dir" => {
+                if !value.trim().is_empty() {
+                    opts.log_dir = Some(value.trim().to_string());
                 }
             }
             _ => {}
@@ -709,9 +756,17 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Флаги кадра из строки дампа (`flags=0x01`). `None`, если поля нет.
+fn parse_pkt_flags(line: &str) -> Option<u8> {
+    let pos = line.find("flags=0x")?;
+    let rest = &line[pos + "flags=0x".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    u8::from_str_radix(&digits, 16).ok()
+}
+
 /// Ключ потокового XOR: `GHOSTLINE_CRYPT_KEY` (32 hex) или `logs/crypt_key.bin`
 /// (16 байт). `None` — ключ не задан.
-fn load_crypt_key(exe_dir: &Path) -> Option<[u8; 16]> {
+fn load_crypt_key(logs_dir: &Path) -> Option<[u8; 16]> {
     if let Ok(value) = env::var("GHOSTLINE_CRYPT_KEY") {
         if let Some(bytes) = decode_hex(value.trim()) {
             if bytes.len() == 16 {
@@ -721,7 +776,7 @@ fn load_crypt_key(exe_dir: &Path) -> Option<[u8; 16]> {
             }
         }
     }
-    let bytes = fs::read(exe_dir.join("logs").join("crypt_key.bin")).ok()?;
+    let bytes = fs::read(logs_dir.join("crypt_key.bin")).ok()?;
     if bytes.len() == 16 {
         let mut key = [0_u8; 16];
         key.copy_from_slice(&bytes);
@@ -731,9 +786,83 @@ fn load_crypt_key(exe_dir: &Path) -> Option<[u8; 16]> {
     }
 }
 
-/// Криптоанализ снятого дампа: сколько тел уже похожи на plaintext, помогает ли
-/// заданный ключ. Пишет отчёт в журнал прогона.
-fn run_decrypt_report(dump_path: &Path, exe_dir: &Path, logger: &mut Logger) {
+/// Разобранный дамп: тела шифртекста по направлениям и статистика по кадрам,
+/// которые хук уже расшифровал.
+#[derive(Debug, Default)]
+pub struct DumpStreams {
+    /// Тела `IN` с сокетного слоя (ещё зашифрованы), в порядке дампа.
+    pub cipher_in: Vec<Vec<u8>>,
+    /// То же для `OUT`.
+    pub cipher_out: Vec<Vec<u8>>,
+    pub total: u64,
+    pub with_len: u64,
+    /// Тела, которые уже похожи на plaintext (без учёта флагов).
+    pub plain_like: u64,
+    pub decrypted_in: u64,
+    pub decrypted_out: u64,
+    pub decrypted_plausible: u64,
+}
+
+/// Разбирает текст дампа в потоки тел.
+///
+/// Ключевое правило: кадры с флагом [`PKT_DECRYPTED`] (`flags=0x01`) — это
+/// результат хука, тело в них уже открыто; в криптоанализ они не идут, а
+/// проверяются отдельно. Иначе после включения хука шифртекст и plaintext
+/// смешались бы в одном списке, и любая оценка доли читаемых тел или
+/// восстановление ключа стали бы бессмысленными.
+pub fn parse_dump_streams(content: &str) -> DumpStreams {
+    let mut parsed = DumpStreams::default();
+    for line in content.lines() {
+        let Some(pos) = line.find("hex=") else {
+            continue;
+        };
+        let Some(bytes) = decode_hex(line[pos + 4..].trim()) else {
+            continue;
+        };
+        parsed.total += 1;
+        if bytes.len() < 3 {
+            continue;
+        }
+        let declared = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        if declared == bytes.len() {
+            parsed.with_len += 1;
+        }
+        let body = bytes[2..].to_vec();
+        let is_out = line.contains(" OUT ");
+        let is_decrypted = parse_pkt_flags(line).is_some_and(|flags| flags & PKT_DECRYPTED != 0);
+        if is_decrypted {
+            if ghostline_proto::l2crypt::looks_like_plaintext_body(&body) {
+                parsed.decrypted_plausible += 1;
+            }
+            if is_out {
+                parsed.decrypted_out += 1;
+            } else if line.contains(" IN ") {
+                parsed.decrypted_in += 1;
+            }
+            continue;
+        }
+        if ghostline_proto::l2crypt::looks_like_plaintext_body(&body) {
+            parsed.plain_like += 1;
+        }
+        if is_out {
+            parsed.cipher_out.push(body);
+        } else if line.contains(" IN ") {
+            parsed.cipher_in.push(body);
+        }
+    }
+    parsed
+}
+
+/// Криптоанализ снятого дампа: сколько тел уже похожи на plaintext и можно ли
+/// расшифровать поток моделью GameCrypt (см. `docs/stage1/15-gamecrypt-decoded.md`).
+///
+/// Порядок шагов повторяет то, как это делается вручную:
+/// 1. если задан 16-байтный ключ — применить его к началу каждого направления
+///    (годится, когда дамп начинается с первого пакета сессии);
+/// 2. если задан известный текст — восстановить состояние потока по нему
+///    ([`recover_stream_state`]); так ключ находится из `Say2`, отправленного в
+///    чат, даже если до него ушли другие пакеты.
+fn run_decrypt_report(dump_path: &Path, logs_dir: &Path, logger: &mut Logger) {
     logger.info("=== РАСШИФРОВКА ===");
     let content = match fs::read_to_string(dump_path) {
         Ok(content) => content,
@@ -742,76 +871,148 @@ fn run_decrypt_report(dump_path: &Path, exe_dir: &Path, logger: &mut Logger) {
             return;
         }
     };
-    let key = load_crypt_key(exe_dir);
+
+    // Разбор дампа: кадры хука (`flags=0x01`) отделяются от шифртекста
+    // сокетного слоя (`flags=0x00`) — см. [`parse_dump_streams`].
+    let parsed = parse_dump_streams(&content);
+    let bodies_in = &parsed.cipher_in;
+    let bodies_out = &parsed.cipher_out;
+    let total = parsed.total;
+    let with_len = parsed.with_len;
+    let plain_like = parsed.plain_like;
+    let decrypted_in = parsed.decrypted_in;
+    let decrypted_out = parsed.decrypted_out;
+    let decrypted_plausible = parsed.decrypted_plausible;
+
     logger.info(&format!(
-        "Ключ: {}",
-        if key.is_some() {
-            "задан (16 байт)"
-        } else {
-            "не задан — только эвристика plaintext"
-        }
+        "Пакетов с hex: {total}; длина совпала: {with_len}; уже похожи на plaintext: {plain_like}; тел IN={}, OUT={}",
+        bodies_in.len(),
+        bodies_out.len()
     ));
 
-    let mut total = 0_u64;
-    let mut with_len = 0_u64;
-    let mut plain_like = 0_u64;
-    let mut decrypted_plain = 0_u64;
-    let mut shown = 0;
-    for line in content.lines() {
-        let Some(pos) = line.find("hex=") else {
-            continue;
-        };
-        let Some(bytes) = decode_hex(line[pos + 4..].trim()) else {
-            continue;
-        };
-        total += 1;
-        if bytes.len() < 3 {
-            continue;
+    if decrypted_in + decrypted_out > 0 {
+        logger.info(&format!(
+            "Кадры хука GameCrypt (flags=0x01): IN={decrypted_in}, OUT={decrypted_out}, \
+             правдоподобных опкодов {decrypted_plausible}"
+        ));
+        if decrypted_plausible * 2 >= decrypted_in + decrypted_out {
+            logger.info("Вывод: хук уже даёт читаемый plaintext — восстановление ключа не требуется.");
+            return;
         }
-        let declared = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-        if declared == bytes.len() {
-            with_len += 1;
-        }
-        let body = &bytes[2..];
-        if ghostline_proto::l2crypt::looks_like_plaintext_body(body) {
-            plain_like += 1;
-        }
-        if let Some(key) = key.as_ref() {
-            let decrypted = ghostline_proto::l2crypt::xor_chain(body, key);
-            if ghostline_proto::l2crypt::looks_like_plaintext_body(&decrypted) {
-                decrypted_plain += 1;
+        logger.info("Хук дал кадры, но опкоды не подтвердились — проверьте лог адаптера.");
+    }
+
+    if total == 0 {
+        logger.info("В дампе нет hex-байтов (запуск был с --no-raw).");
+        return;
+    }
+    if plain_like * 2 >= total {
+        logger.info("Вывод: поток уже читаем — шифрование, вероятно, выключено на сервере.");
+        return;
+    }
+
+    // Шаг 1: готовый ключ (16 байт) от начала сессии.
+    if let Some(key) = load_crypt_key(logs_dir) {
+        logger.info(&format!(
+            "Ключ из crypt_key.bin/GHOSTLINE_CRYPT_KEY: {}",
+            hex_key(&key)
+        ));
+        report_fixed_key("IN", &bodies_in, &key, logger);
+        report_fixed_key("OUT", &bodies_out, &key, logger);
+    } else {
+        logger.info("Готовый ключ не задан (logs/crypt_key.bin или GHOSTLINE_CRYPT_KEY).");
+    }
+
+    // Шаг 2: восстановление по известному тексту.
+    match load_known_plaintext(logs_dir) {
+        Some(known) => {
+            logger.info(&format!(
+                "Известный текст: {} байт — ищу его в потоке и восстанавливаю состояние",
+                known.len()
+            ));
+            for (label, bodies) in [("IN", &bodies_in), ("OUT", &bodies_out)] {
+                match ghostline_proto::l2crypt::recover_stream_state(bodies, &known) {
+                    Some(state) => {
+                        logger.info(&format!(
+                            "  {label}: состояние найдено; статический ключ={}, счётчик на начале потока={}",
+                            hex_key(&state.static_key),
+                            state.counter
+                        ));
+                        report_fixed_key_stream(label, bodies, state, logger);
+                    }
+                    None => logger.info(&format!(
+                        "  {label}: известный текст не найден в потоке (или совпадение не подтвердилось)"
+                    )),
+                }
             }
         }
-        if shown < 8 {
+        None => logger.info(
+            "Известный текст не задан: положите его в logs/known_plain.txt (или GHOSTLINE_KNOWN_PLAIN), \
+             чтобы восстановить ключ по Say2.",
+        ),
+    }
+}
+
+/// Печатает шестнадцатеричное представление ключа через пробелы.
+fn hex_key(key: &[u8]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Применяет готовый 16-байтный ключ к началу потока и печатает, сколько тел
+/// после этого начинаются с правдоподобного опкода.
+fn report_fixed_key(direction: &str, bodies: &[Vec<u8>], key: &[u8; 16], logger: &mut Logger) {
+    if bodies.is_empty() {
+        return;
+    }
+    let state = ghostline_proto::l2crypt::GameCrypt::from_effective_key(key);
+    report_fixed_key_stream(direction, bodies, state, logger);
+}
+
+/// Применяет состояние к потоку тел и печатает долю правдоподобных опкодов и
+/// первые расшифрованные тела.
+fn report_fixed_key_stream(
+    direction: &str,
+    bodies: &[Vec<u8>],
+    mut state: ghostline_proto::l2crypt::GameCrypt,
+    logger: &mut Logger,
+) {
+    let mut plausible = 0_usize;
+    let mut shown = 0_usize;
+    for body in bodies {
+        let mut plain = body.clone();
+        state.decrypt_in_place(&mut plain);
+        if ghostline_proto::l2crypt::looks_like_plaintext_body(&plain) {
+            plausible += 1;
+        }
+        if shown < 5 {
             shown += 1;
-            let direction = line.split_whitespace().nth(1).unwrap_or("?");
-            let preview: Vec<String> = body
-                .iter()
-                .take(16)
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let preview: Vec<String> = plain.iter().take(20).map(|b| format!("{b:02x}")).collect();
             logger.info(&format!(
-                "  {direction} len={} body={}",
-                bytes.len(),
+                "  {direction} plain len={} body={}",
+                body.len(),
                 preview.join(" ")
             ));
         }
     }
-
     logger.info(&format!(
-        "Пакетов с hex: {total}; длина совпала: {with_len}; похожи на plaintext: {plain_like}; с ключом: {decrypted_plain}"
+        "  {direction}: правдоподобных опкодов {plausible} из {} ({:.0}%)",
+        bodies.len(),
+        100.0 * plausible as f64 / bodies.len() as f64
     ));
-    if total == 0 {
-        logger.info("В дампе нет hex-байтов (запуск был с --no-raw).");
-    } else if plain_like * 2 >= total {
-        logger.info("Вывод: поток уже читаем — шифрование, вероятно, выключено на сервере.");
-    } else if key.is_some() && decrypted_plain > 0 {
-        logger.info("Вывод: кандидат-алгоритм XOR с заданным ключом даёт правдоподобные опкоды.");
-    } else {
-        logger.info(
-            "Вывод: тело зашифровано; нужен ключ (logs/crypt_key.bin / GHOSTLINE_CRYPT_KEY) или хук decrypt клиента.",
-        );
+}
+
+/// Известный текст для восстановления ключа: `GHOSTLINE_KNOWN_PLAIN` (строка)
+/// или `logs/known_plain.txt`. `None` — не задан.
+fn load_known_plaintext(logs_dir: &Path) -> Option<Vec<u8>> {
+    if let Ok(value) = env::var("GHOSTLINE_KNOWN_PLAIN") {
+        let trimmed = value.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.len() >= 16 {
+            return Some(trimmed.into_bytes());
+        }
     }
+    let text = fs::read_to_string(logs_dir.join("known_plain.txt")).ok()?;
+    let trimmed = text.trim_end_matches(['\r', '\n']).to_string();
+    (trimmed.len() >= 16).then(|| trimmed.into_bytes())
 }
 
 /// Режим только очистки клиента: находит l2.exe, вызывает ghostline-ctl stop,
@@ -871,12 +1072,14 @@ fn main() -> ExitCode {
     let mut opts = default_options();
     apply_ini(&mut opts, &exe_dir);
     if let Err(msg) = apply_args(&mut opts, &args) {
-        let mut logger = Logger::new(&exe_dir, false);
+        let mut logger = Logger::new(&exe_dir.join("logs"), false);
         logger.error(&format!("ERR-GL-005 — {}", msg));
         return pause_and_exit(&mut logger, 2);
     }
 
-    let mut logger = Logger::new(&exe_dir, opts.json);
+    // Каталог логов: из конфига (по умолчанию `logs` рядом с лаунчером).
+    let logs_dir = resolve_log_dir(&exe_dir, opts.log_dir.as_deref());
+    let mut logger = Logger::new(&logs_dir, opts.json);
 
     // Разложить встроенные артефакты (или взять файлы рядом с лаунчером).
     let tools_dir = match materialize_tools(&exe_dir) {
@@ -949,7 +1152,7 @@ fn main() -> ExitCode {
         wait_for_world(&mut logger);
     }
     let action = if interactive {
-        choose_action()
+        choose_action(Duration::from_secs(opts.menu_timeout_secs))
     } else {
         Action::Run
     };
@@ -985,7 +1188,15 @@ fn main() -> ExitCode {
     };
     let pid_str = client_pid.to_string();
     logger.info(&format!("Инжект адаптера (backend={})....", backend_str));
-    let attach_args = vec!["attach", "--pid", &pid_str, "--backend", backend_str, "--json"];
+    // Каталог логов (из конфига) ctl передаёт загрузчику/адаптеру, чтобы
+    // адаптер-лог и scan_complete.flag попали туда же, где их ждёт лаунчер.
+    let _ = std::fs::create_dir_all(&logs_dir);
+    // Убираем возможный флаг прошлого прогона, чтобы не «пройти» ожидание преждевременно.
+    let _ = std::fs::remove_file(logs_dir.join("scan_complete.flag"));
+    let logs_str = logs_dir.to_string_lossy().to_string();
+    let attach_args = vec![
+        "attach", "--pid", &pid_str, "--backend", backend_str, "--log-dir", &logs_str, "--json",
+    ];
     let (attach_code, attach_out, attach_err) = match run_hidden(&tools_dir, "ghostline-ctl.exe", &attach_args, &mut logger) {
         Ok(r) => r,
         Err(e) => {
@@ -1011,14 +1222,23 @@ fn main() -> ExitCode {
     }
     logger.info("Канал готов");
 
-    // Ждём завершения сканирования адаптером (создаёт scan_complete.flag)
-    logger.info("Ожидание завершения сканирования адаптером...");
-    let scan_complete_flag = exe_dir.join("logs").join("scan_complete.flag");
-    let scan_timeout = Duration::from_secs(3600); // 60 минут
+    // Ждём завершения сканирования адаптером (создаёт scan_complete.flag в том же
+    // каталоге логов, что передан ctl через --log-dir).
+    let scan_complete_flag = logs_dir.join("scan_complete.flag");
+    logger.info(&format!(
+        "Ожидание завершения сканирования адаптером (флаг: {})...",
+        scan_complete_flag.display()
+    ));
+    let scan_timeout = Duration::from_secs(opts.scan_timeout_secs);
     let scan_start = Instant::now();
     while !scan_complete_flag.exists() {
         if scan_start.elapsed() > scan_timeout {
-            logger.error("Таймаут ожидания завершения сканирования адаптером");
+            logger.error(&format!(
+                "Таймаут ожидания сканирования: флаг {} не появился за {} с.",
+                scan_complete_flag.display(),
+                scan_timeout.as_secs()
+            ));
+            logger.error("Проверьте лог адаптера в том же каталоге logs.");
             return pause_and_exit(&mut logger, 7);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -1031,7 +1251,7 @@ fn main() -> ExitCode {
 
     // Шаг 4: Наблюдение (probe скрытый)
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let probe_dump = exe_dir.join("logs").join(format!("watch-{}.log", stamp));
+    let probe_dump = logs_dir.join(format!("watch-{}.log", stamp));
     let run_id = stamp.clone();
 
     // Исходящие (OUT) снимаются на сокетном слое через IAT send/sendto.
@@ -1091,7 +1311,7 @@ fn main() -> ExitCode {
     if decrypt_only {
         logger.info("");
         logger.info("=== ИТОГ: РАСШИФРОВКА ===");
-        run_decrypt_report(&probe_dump, &exe_dir, &mut logger);
+        run_decrypt_report(&probe_dump, &logs_dir, &mut logger);
         return pause_and_exit(&mut logger, 0);
     }
 
@@ -1171,6 +1391,9 @@ fn default_options() -> Options {
         no_raw: false,
         game: None,
         no_elevate: false,
+        scan_timeout_secs: 30,
+        menu_timeout_secs: 5,
+        log_dir: None,
     }
 }
 
@@ -1214,6 +1437,34 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
                 opts.game = Some(val.clone());
             }
             "--no-elevate" => opts.no_elevate = true,
+            "--scan-timeout-secs" => {
+                i += 1;
+                let val = args.get(i).ok_or("--scan-timeout-secs requires a value")?;
+                opts.scan_timeout_secs = val
+                    .parse()
+                    .map_err(|_| format!("invalid --scan-timeout-secs: {val}"))?;
+                if opts.scan_timeout_secs == 0 {
+                    return Err("--scan-timeout-secs must be > 0".to_owned());
+                }
+            }
+            "--menu-timeout-secs" => {
+                i += 1;
+                let val = args.get(i).ok_or("--menu-timeout-secs requires a value")?;
+                opts.menu_timeout_secs = val
+                    .parse()
+                    .map_err(|_| format!("invalid --menu-timeout-secs: {val}"))?;
+                if opts.menu_timeout_secs == 0 {
+                    return Err("--menu-timeout-secs must be > 0".to_owned());
+                }
+            }
+            "--log-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or("--log-dir requires a path")?;
+                if val.is_empty() || val.starts_with("--") {
+                    return Err("--log-dir requires a path".to_owned());
+                }
+                opts.log_dir = Some(val.clone());
+            }
             "--no-wait" => opts.no_wait = true,
             "--wait" => opts.no_wait = false,
             "--stop" => opts.stop = true,
@@ -1246,6 +1497,9 @@ fn print_usage() {
     println!("  --process <name>     Имя процесса (default: l2.exe)");
     println!("  --game <path>        Путь к l2.exe или его папке (для автозапуска игры)");
     println!("  --no-elevate         Запустить игру без прав администратора (по умолчанию — с правами)");
+    println!("  --scan-timeout-secs <N>  Таймаут ожидания сканирования (default: 30)");
+    println!("  --menu-timeout-secs <N>  Секунд до автовыбора стандартного запуска (default: 5)");
+    println!("  --log-dir <path>     Каталог логов (default: logs рядом с лаунчером)");
     println!("  --wait               Ждать Enter перед наблюдением");
     println!("  --no-wait            Не ждать Enter (default)");
     println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
@@ -1376,7 +1630,8 @@ mod tests {
     fn test_ini_applies_all_settings() {
         let ini = "[launcher]\ngame_path=C:\\Game\\system\nduration_ms=5000\n\
                    backend=engine_packet\nprocess=game.exe\nno_raw=1\nno_wait=0\n\
-                   no_elevate=1\njson=1\n";
+                   no_elevate=1\njson=1\nscan_timeout_secs=45\n\
+                   menu_timeout_secs=8\nlog_dir=C:\\Game\\logs\n";
         let mut opts = default_options();
         apply_ini_content(&mut opts, ini);
         assert_eq!(opts.game.as_deref(), Some(r"C:\Game\system"));
@@ -1387,6 +1642,17 @@ mod tests {
         assert!(!opts.no_wait);
         assert!(opts.no_elevate);
         assert!(opts.json);
+        assert_eq!(opts.scan_timeout_secs, 45);
+        assert_eq!(opts.menu_timeout_secs, 8);
+        assert_eq!(opts.log_dir.as_deref(), Some(r"C:\Game\logs"));
+    }
+
+    #[test]
+    fn test_resolve_log_dir() {
+        let base = Path::new("kitdir");
+        assert_eq!(resolve_log_dir(base, None), base.join("logs"));
+        assert_eq!(resolve_log_dir(base, Some("")), base.join("logs"));
+        assert_eq!(resolve_log_dir(base, Some("custom")), base.join("custom"));
     }
 
     #[test]
@@ -1398,6 +1664,35 @@ mod tests {
         apply_args(&mut opts, &args).unwrap();
         assert_eq!(opts.duration_ms, 7000);
         assert_eq!(opts.process_name, "game.exe");
+    }
+
+    #[test]
+    fn test_parse_dump_streams_separates_hook_frames_from_ciphertext() {
+        // Две строки шифртекста сокета и одна уже открытая хуком (`flags=0x01`).
+        // Опкод `0x1f` (body начинается с 1f) есть в списке известных.
+        let dump = concat!(
+            "t=1 IN stream=game flags=0x00 len=6 hex=0600aabbccdd\n",
+            "t=2 OUT stream=game flags=0x00 len=5 hex=0500112233\n",
+            "t=3 IN stream=game flags=0x01 len=5 hex=0500030012\n",
+        );
+        let parsed = parse_dump_streams(dump);
+        assert_eq!(parsed.total, 3);
+        assert_eq!(parsed.with_len, 3);
+        assert_eq!(parsed.cipher_in.len(), 1);
+        assert_eq!(parsed.cipher_in[0], vec![0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(parsed.cipher_out.len(), 1);
+        assert_eq!(parsed.cipher_out[0], vec![0x11, 0x22, 0x33]);
+        // Открытый кадр не попал в криптоанализ, но учтён отдельно.
+        assert_eq!(parsed.decrypted_in, 1);
+        assert_eq!(parsed.decrypted_out, 0);
+        assert_eq!(parsed.decrypted_plausible, 1);
+    }
+
+    #[test]
+    fn test_parse_pkt_flags() {
+        assert_eq!(parse_pkt_flags("a IN stream=game flags=0x00 len=3"), Some(0));
+        assert_eq!(parse_pkt_flags("a IN stream=game flags=0x01 len=3"), Some(1));
+        assert_eq!(parse_pkt_flags("a IN stream=game len=3"), None);
     }
 
     #[test]

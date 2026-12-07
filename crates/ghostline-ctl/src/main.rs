@@ -16,6 +16,8 @@ struct Options {
     timeout_ms: u64,
     backend: Option<u32>,
     json: bool,
+    /// Каталог логов адаптера (иначе `logs` рядом с ghostline-ctl).
+    log_dir: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -79,6 +81,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         timeout_ms: 15_000,
         backend: None,
         json: false,
+        log_dir: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -114,6 +117,14 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 let code = backend_mode_code(val)
                     .ok_or_else(|| format!("unknown --backend: {val}"))?;
                 opts.backend = Some(code);
+            }
+            "--log-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or("--log-dir requires a path")?;
+                if val.is_empty() || val.starts_with("--") {
+                    return Err("--log-dir requires a path".to_owned());
+                }
+                opts.log_dir = Some(val.clone());
             }
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -461,10 +472,13 @@ fn handle_attach(opts: &Options) -> ExitCode {
         emit_error(opts.json, "ERR-GL-024", "attach timed out before launch");
         return ExitCode::from(1);
     }
-    // Каталог логов рядом с комплектом: адаптер пишет туда свой лог, чтобы его
-    // не искать в %TEMP%. Создаём заранее, чтобы путь существовал к моменту
-    // первой записи адаптера.
-    let log_dir = exe_dir.join("logs");
+    // Каталог логов: переданный лаунчером (каталог комплекта) или `logs` рядом
+    // с ghostline-ctl. Адаптер пишет туда лог и `scan_complete.flag`, поэтому
+    // лаунчер и ctl должны использовать один и тот же каталог.
+    let log_dir = match &opts.log_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => exe_dir.join("logs"),
+    };
     let _ = std::fs::create_dir_all(&log_dir);
     // Читаем настройки дебага из окружения (наследуются от run-stage1.cmd)
     let debug_enabled = std::env::var("GHOSTLINE_DEBUG")
@@ -646,7 +660,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
-    eprintln!("  ghostline-ctl attach --pid <PID> [--backend <none|engine_packet>] [--timeout-ms <MS>] [--json]");
+    eprintln!("  ghostline-ctl attach --pid <PID> [--backend <none|engine_packet>] [--log-dir <DIR>] [--timeout-ms <MS>] [--json]");
     eprintln!("  ghostline-ctl stop --pid <PID> [--timeout-ms <MS>] [--json]");
 }
 
@@ -687,5 +701,12 @@ mod tests {
 
         let bad = ["--pid", "123", "--backend", "typo"].map(String::from);
         assert!(parse_options(&bad).is_err());
+    }
+
+    #[test]
+    fn log_dir_flag_is_parsed() {
+        let args = ["--pid", "123", "--log-dir", r"C:\kit\logs"].map(String::from);
+        let opts = parse_options(&args).unwrap();
+        assert_eq!(opts.log_dir.as_deref(), Some(r"C:\kit\logs"));
     }
 }

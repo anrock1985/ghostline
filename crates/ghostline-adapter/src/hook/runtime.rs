@@ -25,10 +25,15 @@
 //!   адрес верен и внутренние вызовы идут в тело). Чтение plaintext добавим
 //!   после подтверждения раскладки.
 
-use super::debug::{ChainCapture, DebugState, Direction};
+use super::debug::{
+    ChainCapture, DebugState, Direction, RECV_PROBE_AUTH, RECV_PROBE_CAPTURE_BODY,
+    RECV_PROBE_CLIENT, RECV_PROBE_BLOWFISH_STATE_LEN, RECV_PROBE_KEY_LEN, RecvProbeCapture,
+};
 use super::engine::{
-    BODY_PROBES, ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
-    engine_base_from_iat, looks_like_body,
+    AUTH_CRYPT_STATE_OFFSET, BODY_PROBES, CLIENT_CRYPT_KEY_OFFSET, CRYPTO_ENABLED_OFFSET,
+    ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
+    CryptSlotAction, VTABLE_AUTH_SOCKET, VTABLE_CLIENT_SOCKET, VTABLE_DUMMY_SOCKET, body_address,
+    engine_base_from_iat, looks_like_body, resolve_crypt_slot,
 };
 use super::scanner::{ScanResult, learn_signature_from_backward_scan};
 use super::signature_cache::SignatureCache;
@@ -36,7 +41,7 @@ use super::signature_debug::find_function_entry_backward_default;
 use super::events::{ObservedPacket, PacketRing};
 use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value, import_slots};
 use super::packet;
-use super::{InlineHook, HookError, PROLOGUE_LEN, encode_jmp_rel32};
+use super::{InlineHook, ThunkHook, HookError, PROLOGUE_LEN, encode_jmp_rel32};
 use crate::backend;
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
@@ -341,6 +346,20 @@ fn current_tid() -> u32 {
 /// Оригинальные точки входа, снятые трамплином. `0` — хук не активен.
 static ORIG_SEND: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RECV: AtomicUsize = AtomicUsize::new(0);
+
+/// Адреса тел GameCrypt, на которые переадресуют перехваченные thunk'и.
+/// Тело вызывается напрямую (thunk уже перезаписан на детур), поэтому храним
+/// именно тело, а не thunk.
+static GAMECRYPT_DECRYPT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static GAMECRYPT_ENCRYPT_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Тела обработчиков приёма, на которые переадресуют перехваченные thunk'и
+/// `+0x74` (`CClientSocket`/`CDummySocket` и `CAuthSocket`).
+///
+/// Заполняются **до** установки соответствующего thunk-хука, чтобы первый же
+/// вызов детура уже имел куда перейти.
+static RECV_PROBE_CLIENT_BODY: AtomicUsize = AtomicUsize::new(0);
+static RECV_PROBE_AUTH_BODY: AtomicUsize = AtomicUsize::new(0);
 
 /// Трамплины диагностических зондов тел `Engine.dll` (позиция — индекс в
 /// [`BODY_PROBES`]). Зонд попадает в `jmp dword ptr [BODY_TRAMPS + idx*4]`,
@@ -865,6 +884,461 @@ fn publish_socket_chunk(direction: Direction, chunk: &[u8]) {
     }
 }
 
+/// Публикует уже **расшифрованный** пакет L2 (`u16 length` + тело) в кольцо
+/// направления с флагом `PKT_DECRYPTED`.
+///
+/// В отличие от [`publish_socket_chunk`] поток уже собран в целый пакет
+/// (GameCrypt получает ровно тело одного пакета), поэтому накопитель не нужен.
+/// Длина в префиксе не совпадает с фактической только при рассинхроне — такой
+/// пакет отбрасываем со счётчиком потерь.
+fn publish_decrypted_packet(direction: Direction, packet: Vec<u8>) {
+    if packet.len() < packet::MIN_PACKET_LEN {
+        debug().record_lost(direction);
+        return;
+    }
+    let declared = u16::from_le_bytes([packet[0], packet[1]]) as usize;
+    if declared != packet.len() {
+        debug().record_lost(direction);
+        return;
+    }
+    let Some(ring) = (match direction {
+        Direction::In => RING_IN.get(),
+        Direction::Out => RING_OUT.get(),
+    }) else {
+        debug().record_lost(direction);
+        return;
+    };
+    if !ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet)) {
+        debug().record_lost(direction);
+    }
+}
+
+/// Детур наблюдателя за обработчиком приёма `+0x74`.
+///
+/// Обработчики `CClientSocket`/`CDummySocket` (`0x10420E60`) и `CAuthSocket`
+/// (`0x10402F50`) — это `thiscall`: `this` в `ecx`, аргументы `(buf, len)` на
+/// стеке, возврат `ret 8`. Поэтому детур не может быть обычной Rust-функцией:
+/// он обязан сохранить все регистры и флаги, сходить в наблюдатель, а затем
+/// **прыгнуть в тело**, которое само сделает `ret 8` вызывающему.
+///
+/// Раскладка стека после `pushfd`+`pushad` (по 4 байта на регистр): `[esp]=edi`,
+/// `[esp+4]=esi`, `[esp+8]=ebp`, `[esp+12]=esp`, `[esp+16]=ebx`, `[esp+20]=edx`,
+/// `[esp+24]=ecx` (здесь `this` для `thiscall`), `[esp+28]=eax`,
+/// `[esp+32]=eflags`, `[esp+36]=возврат, `[esp+40]=buf, `[esp+44]=len`.
+///
+/// # Как читать результат
+///
+/// Клиентский путь (`0x10420E60`) сам зовёт слот `+0x7C` — наш GameCrypt-детур.
+/// Поэтому при живом клиентском пути счётчик `gamecrypt: decrypt=` обязан быть
+/// больше нуля. Если зонд `client` растёт, а GameCrypt молчит, значит флаг
+/// `[this+0x50BC]` у живого объекта равен нулю и крипта на этом соединении
+/// выключена — тогда шифртекста в буфере нет вовсе.
+///
+/// Авторизационный путь (`0x10402F50`) GameCrypt не зовёт: он идёт в `+0x84`,
+/// обёртку NewCrypt/Blowfish. Рост `auth` при молчащем GameCrypt — это и есть
+/// подтверждение Blowfish-пути.
+#[cfg(target_arch = "x86")]
+macro_rules! recv_probe_detour {
+    ($name:ident, $path:expr, $body:ident) => {
+        #[unsafe(naked)]
+        #[allow(unsafe_op_in_unsafe_fn)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfd",
+                "pushad",
+                // Аргументы наблюдателя (cdecl, справа налево):
+                // len, buf, this, path.
+                "mov eax, [esp + 44]",   // len
+                "push eax",
+                "mov eax, [esp + 44]",   // buf (стек сдвинут на 4)
+                "push eax",
+                "mov eax, [esp + 32]",   // this (сохранённый ecx)
+                "push eax",
+                "push {path}",
+                "call {observe}",
+                "add esp, 16",
+                "popad",
+                "popfd",
+                // Тело обработчика вызывается напрямую: thunk уже перезаписан.
+                "jmp dword ptr [{body}]",
+                path = const $path,
+                observe = sym observe_recv_path,
+                body = sym $body,
+            );
+        }
+    };
+}
+
+#[cfg(target_arch = "x86")]
+recv_probe_detour!(recv_probe_client_detour, RECV_PROBE_CLIENT, RECV_PROBE_CLIENT_BODY);
+
+#[cfg(target_arch = "x86")]
+recv_probe_detour!(recv_probe_auth_detour, RECV_PROBE_AUTH, RECV_PROBE_AUTH_BODY);
+
+/// Наблюдатель вызова обработчика приёма: счётчики и первый снимок состояния
+/// крипты с шифртекстом.
+///
+/// Исполняется в потоке приёма до крипты, поэтому читает только память
+/// клиента, которую предварительно проверил на читаемость, и не блокируется
+/// (`INV-GL-11`).
+#[cfg(target_arch = "x86")]
+extern "C" fn observe_recv_path(path: u32, this: usize, buf: usize, len: i32) {
+    if this == 0 {
+        return;
+    }
+    let flag_addr = this.wrapping_add(CRYPTO_ENABLED_OFFSET as usize);
+    let flag = read_u32_checked(flag_addr).map_or(-1, i64::from);
+    let vtable = read_u32_checked(this).map_or(0, |value| value as usize);
+
+    debug().record_recv_probe(u64::from(path), this, vtable, flag, i64::from(len));
+
+    // Снимок берётся только на объекте с включённой криптой: без неё в буфере
+    // лежит открытый текст, и как «пара к состоянию» он бесполезен.
+    if flag <= 0 {
+        return;
+    }
+    let (state_offset, state_len) = if path == RECV_PROBE_AUTH as u32 {
+        (AUTH_CRYPT_STATE_OFFSET, RECV_PROBE_BLOWFISH_STATE_LEN)
+    } else {
+        (CLIENT_CRYPT_KEY_OFFSET, RECV_PROBE_KEY_LEN)
+    };
+    let Some(body) = capture_ciphertext_body(buf, len) else {
+        return;
+    };
+    let state_addr = this.wrapping_add(state_offset as usize);
+    let state = if range_is_readable(state_addr, state_len) {
+        unsafe { std::slice::from_raw_parts(state_addr as *const u8, state_len) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    debug().record_recv_probe_capture(RecvProbeCapture {
+        path: u64::from(path),
+        this,
+        vtable,
+        crypto_flag: flag,
+        frame_len: i64::from(len),
+        body,
+        state,
+        state_offset,
+        vtable_slots: capture_vtable_slots(vtable),
+        vtable_targets: capture_vtable_targets(vtable),
+        crypto_window: capture_window(this.wrapping_add(CRYPTO_WINDOW_START as usize), CRYPTO_WINDOW_LEN),
+        body_prologue: capture_body_prologue(path),
+    });
+}
+
+/// Начало окна объекта вокруг флага крипты (`0x50BC - 0x1C`).
+const CRYPTO_WINDOW_START: u32 = 0x50A0;
+/// Длина окна вокруг флага крипты.
+const CRYPTO_WINDOW_LEN: usize = 128;
+/// Сколько байт живого тела `+0x74` снимать.
+const BODY_PROLOGUE_LEN: usize = 24;
+
+/// Снимает слоты `+0x70…+0x84` живой vtable: файл и память могут расходиться.
+///
+/// Возвращает всегда шесть элементов: нечитаемый слот даёт `0`, но **позиция
+/// сохраняется**. Отбрасывать нечитаемые нельзя — тогда `+0x7C` сдвинулся бы на
+/// место `+0x80`, и вердикт по решающему слоту стал бы ложным.
+#[cfg(target_arch = "x86")]
+fn capture_vtable_slots(vtable: usize) -> Vec<u32> {
+    const SLOTS: [usize; 6] = [0x70, 0x74, 0x78, 0x7C, 0x80, 0x84];
+    if vtable == 0 {
+        return Vec::new();
+    }
+    SLOTS
+        .iter()
+        .map(|slot| read_u32_checked(vtable.wrapping_add(*slot)).unwrap_or(0))
+        .collect()
+}
+
+/// Снимает окно памяти объекта (для распознавания флага/указателя крипты).
+#[cfg(target_arch = "x86")]
+fn capture_window(addr: usize, len: usize) -> Vec<u8> {
+    if addr == 0 || !range_is_readable(addr, len) {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
+}
+
+/// Разрешает `E9 rel32` в каждом слоте живой vtable и возвращает адреса тел.
+///
+/// Слот, который не является `E9` или ведёт в нечитаемую память, даёт `0`:
+/// это тоже результат (значит, слот указывает прямо в тело, а не на thunk).
+#[cfg(target_arch = "x86")]
+fn capture_vtable_targets(vtable: usize) -> Vec<u32> {
+    let slots = capture_vtable_slots(vtable);
+    slots
+        .into_iter()
+        .map(|slot| resolve_thunk_target(slot as usize).unwrap_or(0) as u32)
+        .collect()
+}
+
+/// Печатает слоты `+0x70…+0x84` живой vtable и цель каждого `E9` в виде RVA.
+///
+/// Вызывается при установке зондов, до всякого трафика: расхождение памяти с
+/// файлом объясняет молчание GameCrypt-хука без ожидания пакетов. Слот `+0x7C`
+/// у клиентской таблицы обязан вести в `GAMECRYPT_DECRYPT_THUNK`; если он ведёт
+/// прямо в тело или в чужой код, патч thunk'а никогда не сработает.
+#[cfg(target_arch = "x86")]
+fn log_vtable_slots(label: &str, base: u32, vtable: usize) {
+    let slots = capture_vtable_slots(vtable);
+    if slots.is_empty() {
+        diag::log_line(&format!(
+            "recv_probe {label}: vtable 0x{vtable:08x} unreadable — слоты не проверены"
+        ));
+        return;
+    }
+    let targets = capture_vtable_targets(vtable);
+    let as_rva = |value: u32| {
+        if value == 0 {
+            "--------".to_owned()
+        } else {
+            format!("{:08x}", value.wrapping_sub(base))
+        }
+    };
+    let slot_text = slots
+        .iter()
+        .map(|slot| as_rva(*slot))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let target_text = targets.iter().map(|target| as_rva(*target)).collect::<Vec<_>>().join(" ");
+    diag::log_line(&format!(
+        "recv_probe {label}: vtable rva={:08x} slots(+70,+74,+78,+7c,+80,+84)=[{slot_text}] targets=[{target_text}]",
+        (vtable as u32).wrapping_sub(base)
+    ));
+    // Вердикт по решающему слоту `+0x7C`: он обязан указывать на thunk дешифра.
+    //
+    // Сравниваем **сырой слот**, а не разрешённую цель `E9`: GameCrypt-хук
+    // ставится раньше зондов, поэтому у исправного thunk'а разрешённая цель —
+    // уже наш детур, и проверка по цели давала бы ложную тревогу.
+    let decrypt_slot = slots.get(3).copied().unwrap_or(0);
+    let expected_thunk = base.wrapping_add(EngineRvas::GAMECRYPT_DECRYPT_THUNK);
+    let expected_body = base.wrapping_add(EngineRvas::GAMECRYPT_DECRYPT_BODY);
+    let verdict = if decrypt_slot == expected_thunk {
+        "thunk (хук сработает)"
+    } else if decrypt_slot == expected_body {
+        "напрямую в тело — thunk обойдён, нужен хук тела"
+    } else if decrypt_slot == 0 {
+        "слот нечитаем"
+    } else {
+        "ДРУГОЙ адрес — живая таблица подменена"
+    };
+    diag::log_line(&format!(
+        "recv_probe {label}: slot +0x7c -> rva={} (target rva={}) ; ждали thunk={:08x} body={:08x} ; вывод: {verdict}",
+        as_rva(decrypt_slot),
+        as_rva(targets.get(3).copied().unwrap_or(0)),
+        EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+        EngineRvas::GAMECRYPT_DECRYPT_BODY
+    ));
+    // Байты по адресу слота `+0x7C`: если он ведёт не в thunk, именно они
+    // опознают реальную функцию (пролог, `E9`, мусор) без второго прогона.
+    if decrypt_slot != 0 {
+        let bytes = capture_window(decrypt_slot as usize, BODY_PROLOGUE_LEN);
+        diag::log_line(&format!(
+            "recv_probe {label}: slot +0x7c bytes@rva={}: {}",
+            as_rva(decrypt_slot),
+            if bytes.is_empty() {
+                "unreadable".to_owned()
+            } else {
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+            }
+        ));
+    }
+}
+
+/// Читает `E9 rel32` по адресу и возвращает абсолютный адрес перехода.
+#[cfg(target_arch = "x86")]
+fn resolve_thunk_target(addr: usize) -> Option<usize> {
+    if addr == 0 || !range_is_readable(addr, 5) {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, 5) };
+    if bytes[0] != 0xE9 {
+        return None;
+    }
+    let relative = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    Some((addr as i64 + 5 + i64::from(relative)) as usize)
+}
+
+/// Снимает первые байты живого тела обработчика `+0x74`.
+///
+/// Код обработчика читается из памяти, а не из файла: если клиент или патч
+/// подменил его, именно эти байты объяснят расхождение с дизассемблером.
+#[cfg(target_arch = "x86")]
+fn capture_body_prologue(path: u32) -> Vec<u8> {
+    let slot = if path == RECV_PROBE_AUTH as u32 {
+        &RECV_PROBE_AUTH_BODY
+    } else {
+        &RECV_PROBE_CLIENT_BODY
+    };
+    let body = slot.load(Ordering::SeqCst);
+    if body == 0 {
+        return Vec::new();
+    }
+    capture_window(body, BODY_PROLOGUE_LEN)
+}
+
+/// Копирует шифртекст тела кадра (`buf+2`, `len-2`) для офлайн-разбора.
+///
+/// Ограничения те же, что у [`copy_plaintext`]: нечитаемый диапазон не даёт
+/// снимка, но не мешает клиенту продолжить приём.
+#[cfg(target_arch = "x86")]
+fn capture_ciphertext_body(buf: usize, len: i32) -> Option<Vec<u8>> {
+    if buf == 0 || len <= 2 {
+        return None;
+    }
+    let body_addr = buf.checked_add(2)?;
+    let body_len = (len as usize - 2).min(RECV_PROBE_CAPTURE_BODY);
+    if !range_is_readable(body_addr, body_len) {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(body_addr as *const u8, body_len) }.to_vec())
+}
+
+/// Читает `u32` по адресу, если он читаем. `None` — адрес недоступен, что
+/// для наблюдателя равнозначно «нет данных» и не должно ронять поток клиента.
+#[cfg(target_arch = "x86")]
+fn read_u32_checked(addr: usize) -> Option<u32> {
+    if !range_is_readable(addr, 4) {
+        return None;
+    }
+    Some(unsafe { std::ptr::read_unaligned(addr as *const u32) })
+}
+
+/// Детур GameCrypt-дешифра `Engine.dll`: stdcall `(u8* buf, u8* key, int len)`.
+///
+/// Порядок важен: сначала **вызываем оригинал** (он расшифровывает `buf` на
+/// месте и сдвигает счётчик в `key`), затем снимаем уже открытые байты и
+/// публикуем `[u16 len+2][plaintext]`. Так эффективный ключ берётся из
+/// состояния клиента, а не восстанавливается догадками. В горячем пути только
+/// копия байтов и неблокирующий `try_push` (`INV-GL-11`).
+#[cfg(target_arch = "x86")]
+unsafe extern "stdcall" fn gamecrypt_decrypt_detour(buf: *mut u8, key: *mut u8, len: i32) {
+    debug().record_gamecrypt(true);
+    debug().record_gamecrypt_state(true, key);
+    let orig = GAMECRYPT_DECRYPT_ORIG.load(Ordering::SeqCst);
+    if orig != 0 {
+        let call: unsafe extern "stdcall" fn(*mut u8, *mut u8, i32) =
+            unsafe { std::mem::transmute(orig) };
+        unsafe { call(buf, key, len) };
+    }
+    capture_gamecrypt_plaintext(Direction::In, buf, len);
+}
+
+/// Детур GameCrypt-шифра `Engine.dll`: та же сигнатура.
+///
+/// Копируем **plaintext до вызова оригинала**, затем вызываем шифр (он
+/// перезапишет `buf` и сдвинет счётчик). Публикуем снятую копию.
+#[cfg(target_arch = "x86")]
+unsafe extern "stdcall" fn gamecrypt_encrypt_detour(buf: *mut u8, key: *mut u8, len: i32) {
+    debug().record_gamecrypt(false);
+    debug().record_gamecrypt_state(false, key);
+    let plaintext = copy_plaintext(buf, len);
+    let orig = GAMECRYPT_ENCRYPT_ORIG.load(Ordering::SeqCst);
+    if orig != 0 {
+        let call: unsafe extern "stdcall" fn(*mut u8, *mut u8, i32) =
+            unsafe { std::mem::transmute(orig) };
+        unsafe { call(buf, key, len) };
+    }
+    if let Some(plain_body) = plaintext {
+        publish_decrypted_body(Direction::Out, plain_body);
+    }
+}
+
+/// Копирует `len` байт тела в отдельный буфер (приёмный путь: после расшифровки).
+///
+/// Детур исполняется в потоке игры, поэтому перед копированием проверяем, что
+/// весь диапазон реально читаем. `VirtualQuery` даёт точный ответ для любой
+/// базы (включая `LARGEADDRESSAWARE`-адреса выше `0x8000_0000`), но требует
+/// одного вызова на пакет — для низкого трафика L2 это приемлемо, а безопасность
+/// важнее: обращение по нечитаемому адресу уронило бы клиент.
+///
+/// Отказ проверки означает только «не публиковать кадр»: шифрование и
+/// расшифровка клиента выполняются независимо от неё (у шифра копия берётся
+/// до вызова тела, у дешифра — после, и в обоих случаях тело вызывается
+/// всегда).
+#[cfg(target_arch = "x86")]
+fn copy_plaintext(buf: *mut u8, len: i32) -> Option<Vec<u8>> {
+    if buf.is_null() || len <= 0 {
+        return None;
+    }
+    let len = len as usize;
+    if len > packet::MAX_PACKET_LEN || !range_is_readable(buf as usize, len) {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(buf, len) }.to_vec())
+}
+
+/// Читаем ли диапазон `[addr, addr+len)` целиком: память зафиксирована
+/// (`MEM_COMMIT`), это не guard-страница и защита допускает чтение.
+///
+/// Проверяются все регионы, которые покрывает диапазон: он может пересекать
+/// границу выделений.
+#[cfg(target_arch = "x86")]
+fn range_is_readable(addr: usize, len: usize) -> bool {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+    let end = match addr.checked_add(len) {
+        Some(value) => value,
+        None => return false,
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let written = unsafe {
+            VirtualQuery(
+                cursor as *const c_void,
+                &mut info,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if written == 0 {
+            return false;
+        }
+        if info.state != MEM_COMMIT || info.protect & PAGE_GUARD != 0 {
+            return false;
+        }
+        // Бит защиты читаемости: PAGE_READONLY и всё, что включает чтение или
+        // исполнение (0x02, 0x04, 0x20, 0x40, 0x80). PAGE_NOACCESS исключён.
+        let readable = info.protect & 0xFF & !PAGE_NOACCESS != 0;
+        if !readable {
+            return false;
+        }
+        let region_end = info.base_address.saturating_add(info.region_size.max(0x1000));
+        if region_end <= cursor {
+            return false;
+        }
+        cursor = region_end;
+    }
+    true
+}
+
+/// Публикует тело требуемого направления, восстановив открытый `u16 length`.
+#[cfg(target_arch = "x86")]
+fn capture_gamecrypt_plaintext(direction: Direction, buf: *mut u8, len: i32) {
+    if let Some(body) = copy_plaintext(buf, len) {
+        publish_decrypted_body(direction, body);
+    }
+}
+
+/// Собирает `[u16 total_len][body]` и публикует как расшифрованный пакет.
+///
+/// GameCrypt получает тело без префикса длины (он вынесен отдельно в коде
+/// клиента), поэтому префикс восстанавливаем сами: `total_len = len(body) + 2`.
+#[cfg(target_arch = "x86")]
+fn publish_decrypted_body(direction: Direction, body: Vec<u8>) {
+    let total = body.len() + 2;
+    if total > u16::MAX as usize {
+        debug().record_lost(direction);
+        return;
+    }
+    let mut packet = Vec::with_capacity(total);
+    packet.extend_from_slice(&(total as u16).to_le_bytes());
+    packet.extend_from_slice(&body);
+    publish_decrypted_packet(direction, packet);
+}
+
+
 /// Naked-детур `ws2_32!recv`.
 ///
 /// Вход: `[esp]` — возврат в `Engine.dll`, `[esp+4]` — `socket`, `[esp+8]` —
@@ -1383,6 +1857,310 @@ fn iat_detour(kind: u32) -> usize {
 #[cfg(not(target_arch = "x86"))]
 fn iat_detour(_kind: u32) -> usize {
     0
+}
+
+/// Ставит зонды на thunk'и обработчиков приёма `+0x74`.
+///
+/// Зонд отвечает на вопрос, который нельзя решить статически: **какой** из двух
+/// обработчиков (`CClientSocket`/`CDummySocket` — `0x10420E60`, либо
+/// `CAuthSocket` — `0x10402F50`) реально вызывается живым сетевым циклом и
+/// включена ли у его объекта крипта (`[this+0x50BC]`).
+///
+/// Оба thunk'а проверяются тем же способом, что и GameCrypt: `E9 rel32` обязан
+/// вести ровно в ожидаемое тело, иначе сборка не та и хук не ставится.
+/// Отказ не фатален: захват сокетного слоя продолжает работать.
+#[cfg(not(target_arch = "x86"))]
+fn install_recv_probes(_base: u32) -> Vec<ThunkHook> {
+    Vec::new()
+}
+
+#[cfg(target_arch = "x86")]
+fn install_recv_probes(base: u32) -> Vec<ThunkHook> {
+    let mut hooks = Vec::new();
+
+    // Диагностика vtable до трафика: печатаем живое содержимое слотов `+0x70…`
+    // у всех трёх известных сетевых таблиц. Если слот `+0x7C` в памяти ведёт не
+    // в thunk GameCrypt, файл и память расходятся — и никакой хук на thunk не
+    // сработает, сколько бы вызовов ни прошло. Секция `.code` с этими vtable
+    // имеет права на запись, поэтому приватный сервер вправе заменить слот.
+    for (label, rva) in [
+        ("client", VTABLE_CLIENT_SOCKET),
+        ("auth", VTABLE_AUTH_SOCKET),
+        ("dummy", VTABLE_DUMMY_SOCKET),
+    ] {
+        log_vtable_slots(label, base, body_address(base, rva) as usize);
+    }
+    for (label, thunk_rva, body_rva, body_slot, detour) in [
+        (
+            "client",
+            EngineRvas::RECV_CLIENT_THUNK,
+            EngineRvas::RECV_CLIENT_BODY,
+            &RECV_PROBE_CLIENT_BODY,
+            recv_probe_client_detour as *const () as usize,
+        ),
+        (
+            "auth",
+            EngineRvas::RECV_AUTH_THUNK,
+            EngineRvas::RECV_AUTH_BODY,
+            &RECV_PROBE_AUTH_BODY,
+            recv_probe_auth_detour as *const () as usize,
+        ),
+    ] {
+        let thunk = body_address(base, thunk_rva);
+        let body = body_address(base, body_rva);
+
+        // Адрес тела назначается до патча: детур может сработать сразу после
+        // записи `jmp`, и он обязан уже знать, куда переадресовать вызов.
+        match read_thunk_target(thunk) {
+            Some(dest) if dest == body => {}
+            other => {
+                diag::log_line(&format!(
+                    "recv_probe {label}: thunk 0x{thunk:08x} NOT -> 0x{body:08x} (got {other:?}) — probe SKIPPED"
+                ));
+                continue;
+            }
+        }
+
+        body_slot.store(body as usize, Ordering::SeqCst);
+        // Живой код обработчика: сравнение с дизассемблером файла показывает,
+        // подменён ли обработчик патчем клиента или сервера.
+        let prologue = capture_window(body as usize, BODY_PROLOGUE_LEN);
+        diag::log_line(&format!(
+            "recv_probe {label}: live body 0x{body:08x} prologue={}",
+            if prologue.is_empty() {
+                "unreadable".to_owned()
+            } else {
+                prologue
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        ));
+        let freezer = ThreadFreezer::suspend_all();
+        match unsafe { ThunkHook::install(thunk as usize, detour) } {
+            Ok(hook) => {
+                diag::log_line(&format!(
+                    "recv_probe {label}: installed thunk=0x{thunk:08x} body=0x{body:08x} ({} threads suspended)",
+                    freezer.suspended()
+                ));
+                hooks.push(hook);
+            }
+            Err(err) => {
+                body_slot.store(0, Ordering::SeqCst);
+                diag::log_line(&format!(
+                    "recv_probe {label}: install failed at 0x{thunk:08x}: {err:?}"
+                ));
+            }
+        }
+        drop(freezer);
+    }
+
+    hooks
+}
+
+/// Ставит GameCrypt-хуки на пятибайтовые `jmp`-thunk'и дешифра и шифра.
+///
+/// Почему именно thunk, а не тело: у тел (`0x102070`/`0x100fd0`) нет пролога
+/// MSVC, десятибайтовый [`InlineHook`] разорвал бы относительный переход. На
+/// thunk'и (`E9 rel32`) указывают vtable-слоты `+0x7c`/`+0x78` всех трёх
+/// сетевых vtable, поэтому их вызов виден и для приёма, и для отправки.
+///
+/// Адрес назначается в `GAMECRYPT_*_ORIG` **до** установки: детур может
+/// сработать сразу после патча thunk, и он должен уже знать, куда переадресовать.
+/// Возвращает установленные хуки (пустой список, если сигнатура не совпала —
+/// это не фатально, захват сокетного слоя продолжает работать).
+///
+/// На не-x86 сборках GameCrypt не устанавливается: тела и thunk'и — 32-битный
+/// код клиента, а детуры требуют `stdcall`-ABI i686.
+#[cfg(not(target_arch = "x86"))]
+fn install_gamecrypt_hooks(_base: u32) -> Vec<ThunkHook> {
+    diag::log_line("gamecrypt: skipped (адаптер собран не под x86)");
+    Vec::new()
+}
+
+#[cfg(target_arch = "x86")]
+fn install_gamecrypt_hooks(base: u32) -> Vec<ThunkHook> {
+    let mut hooks = Vec::new();
+
+    let decrypt_body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
+    let decrypt_thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
+    let encrypt_body = body_address(base, EngineRvas::GAMECRYPT_ENCRYPT_BODY);
+    let encrypt_thunk = body_address(base, EngineRvas::GAMECRYPT_ENCRYPT_THUNK);
+
+    // Каждый thunk обязан вести в ожидаемое тело: иначе сборка не та, и патчить
+    // её нельзя. Проверка — до записи в код.
+    let decrypt_ok = match read_thunk_target(decrypt_thunk) {
+        Some(dest) if dest == decrypt_body => true,
+        other => {
+            diag::log_line(&format!(
+                "gamecrypt: decrypt thunk 0x{decrypt_thunk:08x} NOT -> 0x{decrypt_body:08x} (got {other:?}) — hook SKIPPED"
+            ));
+            false
+        }
+    };
+    let encrypt_ok = match read_thunk_target(encrypt_thunk) {
+        Some(dest) if dest == encrypt_body => true,
+        other => {
+            diag::log_line(&format!(
+                "gamecrypt: encrypt thunk 0x{encrypt_thunk:08x} NOT -> 0x{encrypt_body:08x} (got {other:?}) — hook SKIPPED"
+            ));
+            false
+        }
+    };
+
+    if decrypt_ok {
+        GAMECRYPT_DECRYPT_ORIG.store(decrypt_body as usize, Ordering::SeqCst);
+        // Патч пяти байт неатомарен: поток игры, исполняющий thunk в этот
+        // момент, увидел бы смесь старого и нового перехода. На время записи
+        // замораживаем остальные потоки процесса (как это делает MinHook).
+        let freezer = ThreadFreezer::suspend_all();
+        diag::log_line(&format!(
+            "gamecrypt: decrypt patch with {} threads suspended",
+            freezer.suspended()
+        ));
+        match unsafe {
+            ThunkHook::install(decrypt_thunk as usize, gamecrypt_decrypt_detour as *const () as usize)
+        } {
+            Ok(hook) => {
+                diag::log_line(&format!(
+                    "gamecrypt: decrypt hook installed thunk=0x{decrypt_thunk:08x} body=0x{decrypt_body:08x}"
+                ));
+                hooks.push(hook);
+            }
+            Err(err) => {
+                GAMECRYPT_DECRYPT_ORIG.store(0, Ordering::SeqCst);
+                diag::log_line(&format!(
+                    "gamecrypt: decrypt hook install failed at 0x{decrypt_thunk:08x}: {err:?}"
+                ));
+            }
+        }
+        drop(freezer);
+    }
+
+    if encrypt_ok {
+        GAMECRYPT_ENCRYPT_ORIG.store(encrypt_body as usize, Ordering::SeqCst);
+        let freezer = ThreadFreezer::suspend_all();
+        diag::log_line(&format!(
+            "gamecrypt: encrypt patch with {} threads suspended",
+            freezer.suspended()
+        ));
+        match unsafe {
+            ThunkHook::install(encrypt_thunk as usize, gamecrypt_encrypt_detour as *const () as usize)
+        } {
+            Ok(hook) => {
+                diag::log_line(&format!(
+                    "gamecrypt: encrypt hook installed thunk=0x{encrypt_thunk:08x} body=0x{encrypt_body:08x}"
+                ));
+                hooks.push(hook);
+            }
+            Err(err) => {
+                GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
+                diag::log_line(&format!(
+                    "gamecrypt: encrypt hook install failed at 0x{encrypt_thunk:08x}: {err:?}"
+                ));
+            }
+        }
+        drop(freezer);
+    }
+
+    hooks
+}
+
+/// Читает цель пятибайтового `jmp rel32` по адресу thunk. `None`, если по
+/// адресу не `E9` или память недоступна.
+#[cfg(target_arch = "x86")]
+fn read_thunk_target(addr: u32) -> Option<u32> {
+    let mut bytes = [0_u8; 5];
+    if !read_bytes(addr, &mut bytes) || bytes[0] != 0xE9 {
+        return None;
+    }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    Some((addr as i64 + 5 + rel as i64) as u32)
+}
+
+/// Возвращает слоты живой vtable крипты на их thunk'и, если они ведут прямо в
+/// тело.
+///
+/// Это исправляет ровно тот случай, когда `+0x74` исполняется (значит, таблица
+/// живая), а GameCrypt-детур на thunk'е молчит: слот `+0x7C` в памяти клиента
+/// указывает на тело в обход thunk'а. Перенаправление на thunk семантически
+/// нейтрально — thunk ведёт ровно в то же тело.
+///
+/// Слот, который ведёт в неизвестный адрес, **не трогается**: там может быть
+/// чужая реализация крипты, и подмена сломала бы клиент.
+///
+/// Возвращает список `(адрес слота, исходное значение)` для восстановления.
+#[cfg(target_arch = "x86")]
+fn align_crypt_vtable_slots(base: u32) -> Vec<(u32, u32, u32)> {
+    let mut fixups = Vec::new();
+
+    for (label, vtable_rva, slot_offset, expected_thunk_rva, expected_body_rva) in [
+        (
+            "client decrypt",
+            VTABLE_CLIENT_SOCKET,
+            0x7C_u32,
+            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            EngineRvas::GAMECRYPT_DECRYPT_BODY,
+        ),
+        (
+            "client encrypt",
+            VTABLE_CLIENT_SOCKET,
+            0x78_u32,
+            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
+            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
+        ),
+        (
+            "dummy decrypt",
+            VTABLE_DUMMY_SOCKET,
+            0x7C_u32,
+            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            EngineRvas::GAMECRYPT_DECRYPT_BODY,
+        ),
+        (
+            "dummy encrypt",
+            VTABLE_DUMMY_SOCKET,
+            0x78_u32,
+            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
+            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
+        ),
+    ] {
+        let slot_addr = body_address(base, vtable_rva).wrapping_add(slot_offset);
+        let expected_thunk = body_address(base, expected_thunk_rva);
+        let expected_body = body_address(base, expected_body_rva);
+
+        let Some(current) = read_u32_checked(slot_addr as usize) else {
+            diag::log_line(&format!(
+                "gamecrypt: {label} slot 0x{slot_addr:08x} unreadable — not aligned"
+            ));
+            continue;
+        };
+        match resolve_crypt_slot(current, expected_thunk, expected_body) {
+            CryptSlotAction::Keep => {}
+            CryptSlotAction::RedirectToThunk => {
+                let freezer = ThreadFreezer::suspend_all();
+                let written = write_u32(slot_addr, expected_thunk);
+                drop(freezer);
+                if written {
+                    fixups.push((slot_addr, current, expected_thunk));
+                    diag::log_line(&format!(
+                        "gamecrypt: {label} slot 0x{slot_addr:08x} pointed to body 0x{current:08x} — redirected to thunk 0x{expected_thunk:08x}"
+                    ));
+                } else {
+                    diag::log_line(&format!(
+                        "gamecrypt: {label} slot 0x{slot_addr:08x} redirect to thunk FAILED"
+                    ));
+                }
+            }
+            CryptSlotAction::LeaveUntouched => {
+                diag::log_line(&format!(
+                    "gamecrypt: {label} slot 0x{slot_addr:08x} points to 0x{current:08x} (not thunk 0x{expected_thunk:08x} / body 0x{expected_body:08x}) — left untouched"
+                ));
+            }
+        }
+    }
+
+    fixups
 }
 
 /// Ставит диагностические хуки на сокетные импорты `Engine.dll` и `l2.exe`.
@@ -2384,6 +3162,19 @@ pub struct EngineBridge {
     body_hooks: Vec<(&'static str, InlineHook)>,
     /// Диагностические хуки сокетного слоя (подмена IAT `Engine.dll`).
     iat_hooks: Vec<IatHook>,
+    /// Хуки GameCrypt на thunk'ах дешифра и шифра: дают открытые пакеты.
+    gamecrypt_hooks: Vec<ThunkHook>,
+    /// Зонды обработчиков приёма `+0x74`: какой путь живой и включена ли крипта.
+    recv_probes: Vec<ThunkHook>,
+    /// Перенаправленные слоты живой vtable: `(адрес слота, исходное значение,
+    /// ожидаемый thunk)`.
+    ///
+    /// Если живая таблица ведёт слот крипты **прямо в тело**, thunk-хук не
+    /// исполняется и пакеты приходят закрытыми. Слот возвращается на thunk —
+    /// семантика вызова не меняется (thunk ведёт ровно в то же тело), но вызов
+    /// снова проходит через наш детур. При снятии восстанавливается исходное
+    /// значение, поэтому клиент остаётся работоспособным без адаптера.
+    slot_fixups: Vec<(u32, u32, u32)>,
     base: u32,
 }
 
@@ -2426,6 +3217,7 @@ impl EngineBridge {
         let base = resolve_engine_base()?;
         let layout = EngineLayout::new(base).ok_or(EngineHookError::BaseUnresolved)?;
         ENGINE_BASE.store(base, Ordering::SeqCst);
+        debug().set_engine_base(base);
         diag::log_line(&format!("engine_hook: engine base = 0x{base:08x}"));
         debug().note(&format!("base=0x{base:08x}"));
 
@@ -2741,11 +3533,26 @@ impl EngineBridge {
         // слота не мешает остальным и не отменяет уже поставленные body-хуки.
         let iat_hooks = install_iat_hooks(base);
 
+        // GameCrypt: точная расшифровка на уровне движка. Хуки на thunk'ах
+        // дают открытые пакеты в обоих направлениях с флагом `PKT_DECRYPTED`.
+        let gamecrypt_hooks = install_gamecrypt_hooks(base);
+
+        // Живая таблица может вести слот крипты прямо в тело, минуя thunk: тогда
+        // детур не исполняется. Возвращаем такие слоты на thunk — семантика
+        // вызова та же, но байты снова проходят через нас.
+        let slot_fixups = align_crypt_vtable_slots(base);
+
+        // Зонды приёма: отвечают, какой `+0x74` живой и включена ли у объекта
+        // крипта. Ставятся последними, потому что они только наблюдают.
+        let recv_probes = install_recv_probes(base);
+
         diag::log_line(&format!(
-            "engine_hook: install done in {}ms (body probes={}, iat hooks={})",
+            "engine_hook: install done in {}ms (body probes={}, iat hooks={}, gamecrypt hooks={}, recv probes={})",
             started.elapsed().as_millis(),
             body_hooks.len(),
-            iat_hooks.len()
+            iat_hooks.len(),
+            gamecrypt_hooks.len(),
+            recv_probes.len()
         ));
 
         // Сигнализируем лаунчеру, что сканирование и установка хуков завершены
@@ -2769,6 +3576,9 @@ impl EngineBridge {
             hooks: inline_hooks,
             body_hooks,
             iat_hooks,
+            gamecrypt_hooks,
+            recv_probes,
+            slot_fixups,
             base,
         })
     }
@@ -2796,6 +3606,16 @@ impl EngineBridge {
     /// Сколько раз сработал детур отправки.
     pub fn send_hits(&self) -> u64 {
         SEND_HITS.load(Ordering::Relaxed)
+    }
+
+    /// Сколько раз сработал GameCrypt-дешифр (открытые IN-пакеты).
+    pub fn gamecrypt_decrypt_hits(&self) -> u64 {
+        debug().counters_gamecrypt_decrypt_hits()
+    }
+
+    /// Сколько раз сработал GameCrypt-шифр (открытые OUT-пакеты).
+    pub fn gamecrypt_encrypt_hits(&self) -> u64 {
+        debug().counters_gamecrypt_encrypt_hits()
     }
 
     /// Отмечает успешную публикацию кадра наблюдения в Pipe (шаг 5).
@@ -2845,6 +3665,16 @@ impl EngineBridge {
             self.iat_hooks.len()
         ));
 
+        // Восстанавливаем слоты vtable, перенаправленные на thunk'и: клиент
+        // должен вернуться к исходным значениям таблицы.
+        for (slot_addr, original, _expected) in &self.slot_fixups {
+            let written = write_u32(*slot_addr, *original);
+            diag::log_line(&format!(
+                "engine_hook: slot 0x{slot_addr:08x} restored to 0x{original:08x} (ok={written})"
+            ));
+        }
+        self.slot_fixups.clear();
+
         // Сбрасываем базу, чтобы повторная инициализация не считала её валидной
         ENGINE_BASE.store(0, Ordering::SeqCst);
 
@@ -2879,8 +3709,53 @@ impl EngineBridge {
         } else {
             body.join(",")
         };
+        let gamecrypt: Vec<String> = if self.gamecrypt_hooks.len() == 2 {
+            // Первым ставится дешифр, вторым — шифр (порядок в
+            // `install_gamecrypt_hooks`).
+            vec![
+                format!("dec={}", self.gamecrypt_hooks[0].verify_patched()),
+                format!("enc={}", self.gamecrypt_hooks[1].verify_patched()),
+            ]
+        } else {
+            self.gamecrypt_hooks
+                .iter()
+                .enumerate()
+                .map(|(index, hook)| format!("{index}={}", hook.verify_patched()))
+                .collect()
+        };
+        let gamecrypt_text = if gamecrypt.is_empty() {
+            "none".to_owned()
+        } else {
+            gamecrypt.join(",")
+        };
+        let recv_probes = if self.recv_probes.is_empty() {
+            "none".to_owned()
+        } else {
+            self.recv_probes
+                .iter()
+                .enumerate()
+                .map(|(index, hook)| format!("{index}={}", hook.verify_patched()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Перенаправленные слоты видны в каждой строке: если слот снова увели
+        // из-под нас, это заметно сразу, а не по молчанию крипты.
+        let slots = if self.slot_fixups.is_empty() {
+            "none".to_owned()
+        } else {
+            self.slot_fixups
+                .iter()
+                .map(|(slot_addr, original, expected)| {
+                    let now = read_u32_checked(*slot_addr as usize).unwrap_or(0);
+                    let aligned = now == *expected;
+                    format!("0x{slot_addr:08x}(was=0x{original:08x},ok={aligned})")
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         format!(
-            "patch now: body recv={recv_ok} send={send_ok} iat={iat_text} probes={body_text}\n{}",
+            "patch now: body recv={recv_ok} send={send_ok} iat={iat_text} \
+             gamecrypt={gamecrypt_text} recv_probes={recv_probes} slots={slots} probes={body_text}\n{}",
             debug().snapshot()
         )
     }
@@ -2893,9 +3768,11 @@ impl EngineBridge {
     /// Снимает хуки и запрещает детурам вызывать трамплин.
     pub fn shutdown(&mut self) {
         diag::log_line(&format!(
-            "engine_hook: shutdown begin recv_hits={} send_hits={}",
+            "engine_hook: shutdown begin recv_hits={} send_hits={} gamecrypt dec={} enc={}",
             self.recv_hits(),
-            self.send_hits()
+            self.send_hits(),
+            self.gamecrypt_decrypt_hits(),
+            self.gamecrypt_encrypt_hits()
         ));
         // Сначала возвращаем слоты IAT, чтобы новые вызовы шли в оригинал, и
         // только потом обнуляем указатели: детур не должен увидеть `orig=0`.
@@ -2908,6 +3785,33 @@ impl EngineBridge {
 
         ORIG_SEND.store(0, Ordering::SeqCst);
         ORIG_RECV.store(0, Ordering::SeqCst);
+        // GameCrypt: сначала возвращаем thunk'и — новые вызовы идут прямо в тело.
+        // Адреса тел (`GAMECRYPT_*_ORIG`) не обнуляем: они указывают в
+        // `Engine.dll` и остаются валидными, а детур после восстановления thunk
+        // уже никогда не исполняется. Обнуление здесь создавало бы окно, в
+        // котором вошедший детур не вызвал бы оригинал и клиент получил бы
+        // пакет без расшифровки.
+        for hook in &mut self.gamecrypt_hooks {
+            hook.restore();
+        }
+        // Перенаправленные слоты возвращаются после восстановления thunk'ов:
+        // сначала код thunk'а снова становится `E9 -> тело`, и только потом слот
+        // указывает на него. Обратный порядок дал бы вызов нашего детура без
+        // оригинала.
+        for (slot_addr, original, _expected) in &self.slot_fixups {
+            let written = write_u32(*slot_addr, *original);
+            diag::log_line(&format!(
+                "gamecrypt: slot 0x{slot_addr:08x} restored to 0x{original:08x} (ok={written})"
+            ));
+        }
+        self.slot_fixups.clear();
+        // Зонды приёма снимаются после GameCrypt: они тоже thunk-хуки и должны
+        // вернуть исходные `E9`, чтобы клиент продолжил работать без адаптера.
+        for hook in &mut self.recv_probes {
+            hook.restore();
+        }
+        RECV_PROBE_CLIENT_BODY.store(0, Ordering::SeqCst);
+        RECV_PROBE_AUTH_BODY.store(0, Ordering::SeqCst);
         for hook in &mut self.hooks {
             hook.uninstall();
         }
@@ -2931,6 +3835,8 @@ impl std::fmt::Debug for EngineBridge {
             .field("hooks", &self.hooks.len())
             .field("recv_hits", &self.recv_hits())
             .field("send_hits", &self.send_hits())
+            .field("gamecrypt_decrypt_hits", &self.gamecrypt_decrypt_hits())
+            .field("gamecrypt_encrypt_hits", &self.gamecrypt_encrypt_hits())
             .finish()
     }
 }

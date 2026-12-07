@@ -64,6 +64,44 @@ impl EngineRvas {
     /// `UNetConnection::SendPacket(FOutBunch&)` — отправка пакета (plaintext перед шифрованием).
     /// В некоторых билдах это отдельная функция от SendRawBunch. RVA требует сканирования.
     pub const SEND_PACKET: u32 = 0x464800;
+
+    /// Тело GameCrypt-дешифра `Engine.dll`: stdcall `(u8* buf, u8* key, int len)`,
+    /// `ret 12`; `buf` — тело пакета без 2-байтовой длины. Расшифровывает на месте
+    /// и сдвигает 64-битный счётчик в `key[9..17]` на `len`. Вызывается из
+    /// приёмного пути (`0x10420e60`) через vtable-слот `+0x7c`.
+    pub const GAMECRYPT_DECRYPT_BODY: u32 = 0x102070;
+    /// Тело GameCrypt-шифра `Engine.dll`: та же сигнатура, обратное преобразование
+    /// (делает из plaintext шифртекст). Вызывается из пути отправки
+    /// (`0x10402a24`) через vtable-слот `+0x78`. `VA 0x10401FD0`.
+    pub const GAMECRYPT_ENCRYPT_BODY: u32 = 0x101FD0;
+    /// Пятибайтовый `jmp rel32`-thunk тела дешифра (`E9 …`); на него указывает
+    /// vtable-слот `+0x7c` всех трёх сетевых vtable (`0x1088b52c`, `0x1088b69c`,
+    /// `0x1088bcf4`). Именно эта точка перехватывается хуком:
+    /// `VA 0x10303116`, содержимое `E9 55 EF 0F 00` → `0x10402070`.
+    pub const GAMECRYPT_DECRYPT_THUNK: u32 = 0x3116;
+    /// Пятибайтовый `jmp rel32`-thunk тела шифра; vtable-слот `+0x78`:
+    /// `VA 0x1030E408`, содержимое `E9 C3 3B 0F 00` → `0x10401FD0`.
+    pub const GAMECRYPT_ENCRYPT_THUNK: u32 = 0xE408;
+
+    /// Thunk обработчика приёма `CClientSocket`/`CDummySocket` (vtable-слот
+    /// `+0x74`): `VA 0x103089E0`, `E9 …` → `0x10420E60`.
+    ///
+    /// Сам по себе GameCrypt не вызывает: обработчик приёма сначала проверяет
+    /// флаг крипты у объекта (`[this+0x50BC]`) и только при ненулевом флаге
+    /// зовёт слот `+0x7C` (наш [`GAMECRYPT_DECRYPT_THUNK`]). Поэтому проба на
+    /// этом thunk'е отвечает сразу на два вопроса: вызывается ли путь и включена
+    /// ли у объекта крипта.
+    pub const RECV_CLIENT_THUNK: u32 = 0x89E0;
+    /// Тело обработчика приёма `CClientSocket`/`CDummySocket`: `VA 0x10420E60`.
+    /// Оригинал пробы — прыжок прямо сюда (thunk уже перезаписан).
+    pub const RECV_CLIENT_BODY: u32 = 0x120E60;
+    /// Thunk обработчика приёма `CAuthSocket` (vtable-слот `+0x74`):
+    /// `VA 0x1030AE93`, `E9 …` → `0x10402F50`. В отличие от клиентского пути
+    /// зовёт слот `+0x84` (`0x104031C0`) — Blowfish-обёртку NewCrypt, а не
+    /// GameCrypt.
+    pub const RECV_AUTH_THUNK: u32 = 0xAE93;
+    /// Тело обработчика приёма `CAuthSocket`: `VA 0x10402F50`.
+    pub const RECV_AUTH_BODY: u32 = 0x102F50;
 }
 
 /// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
@@ -168,6 +206,99 @@ pub const ENGINE_IMPORT1_RVA: u32 = 0x0000_5777;
 /// региона модуля. Адрес тела обязан лежать строго внутри.
 pub const ENGINE_IMAGE_SIZE: u32 = 0x01D7_1000;
 
+/// Что делать со слотом vtable, в котором лежит адрес крипты.
+///
+/// Решение принимается **до** записи в память, поэтому его можно проверить на
+/// хосте: в `runtime.rs` остаётся только исполнение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptSlotAction {
+    /// Слот уже указывает на thunk — вызов проходит через него и хук работает.
+    Keep,
+    /// Слот указывает прямо в тело: thunk обойдён, вызов надо вернуть на него.
+    RedirectToThunk,
+    /// Слот указывает в адрес, который не является ни thunk'ом, ни ожидаемым
+    /// телом. Трогать нельзя: там может быть чужая реализация крипты.
+    LeaveUntouched,
+}
+
+/// Решает судьбу слота vtable по его текущему значению.
+///
+/// Живая таблица в памяти может отличаться от файла: адрес слота лежит в
+/// секции `.code`, у которой есть право записи. Если слот ведёт прямо в тело,
+/// вызов `[vtbl+0x7C]` не проходит через thunk, и поставленный на thunk хук
+/// молчит, хотя клиент исправно расшифровывает трафик.
+///
+/// # Examples
+///
+/// ```
+/// # use ghostline_adapter::hook::engine::{CryptSlotAction, resolve_crypt_slot, EngineRvas, body_address};
+/// let base = 0x0240_0000;
+/// let thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
+/// let body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
+/// assert_eq!(
+///     resolve_crypt_slot(thunk, thunk, body),
+///     CryptSlotAction::Keep
+/// );
+/// assert_eq!(
+///     resolve_crypt_slot(body, thunk, body),
+///     CryptSlotAction::RedirectToThunk
+/// );
+/// ```
+pub fn resolve_crypt_slot(current: u32, expected_thunk: u32, expected_body: u32) -> CryptSlotAction {
+    if current == expected_thunk {
+        CryptSlotAction::Keep
+    } else if current == expected_body {
+        CryptSlotAction::RedirectToThunk
+    } else {
+        CryptSlotAction::LeaveUntouched
+    }
+}
+
+/// Смещение флага включённой крипты в объекте сокета (`this`): байт/дворд
+/// `[this+0x50BC]`.
+///
+/// Пишется `0x1040D067` (после рукопожатия) и обнуляется `0x1040CF8D` при
+/// разрыве соединения. Оба обработчика приёма читают его перед вызовом крипты:
+/// `0x10420E79` (`CClientSocket`/`CDummySocket`, GateCrypt) и `0x10402F51`
+/// (`CAuthSocket`, NewCrypt). Ненулевое значение — единственное условие, при
+/// котором сокетный слой вообще шифрует и расшифровывает трафик.
+pub const CRYPTO_ENABLED_OFFSET: u32 = 0x50BC;
+
+/// Смещение ключевого материала GameCrypt в объекте `CClientSocket`:
+/// `0x10420E94` передаёт в слот `+0x7C` указатель `this+0x50D1`.
+///
+/// Раскладка подтверждена дизассемблером тела дешифра `0x10402070`: байт 0 не
+/// используется, `[1..9]` — статический ключ, `[9..17]` — 64-битный счётчик.
+pub const CLIENT_CRYPT_KEY_OFFSET: u32 = 0x50D1;
+
+/// Смещение состояния NewCrypt/Blowfish в объекте `CAuthSocket`:
+/// `0x104031C0` прибавляет `0x6C3C` к `this` перед вызовом обёртки.
+pub const AUTH_CRYPT_STATE_OFFSET: u32 = 0x6C3C;
+
+/// RVA vtable клиентского сокета `CClientSocket` (VA `0x1088B52C`): слоты
+/// `+0x70`/`+0x74` ведут в `0x1042B410`/`0x10420E60`.
+pub const VTABLE_CLIENT_SOCKET: u32 = 0x58B52C;
+/// RVA vtable сокета авторизации `CAuthSocket` (VA `0x1088B69C`): `+0x74`
+/// ведёт в Blowfish-путь `0x10402F50`, а `+0x80`/`+0x84` — в NewCrypt.
+pub const VTABLE_AUTH_SOCKET: u32 = 0x58B69C;
+/// RVA vtable `CDummySocket` (VA `0x1088BCF4`): как у клиентского сокета, но
+/// без слотов NewCrypt.
+pub const VTABLE_DUMMY_SOCKET: u32 = 0x58BCF4;
+
+/// Название сетевого класса по RVA его vtable.
+///
+/// `None` — база образа ещё неизвестна либо RVA не совпала ни с одним из трёх
+/// сетевых vtable. Это не ошибка: значение печатается в снимке как
+/// «неизвестен», а путь зонда остаётся доступным отдельно.
+pub fn vtable_class_by_rva(rva: Option<u32>) -> &'static str {
+    match rva {
+        Some(VTABLE_CLIENT_SOCKET) => "CClientSocket",
+        Some(VTABLE_AUTH_SOCKET) => "CAuthSocket",
+        Some(VTABLE_DUMMY_SOCKET) => "CDummySocket",
+        _ => "неизвестен",
+    }
+}
+
 /// База `Engine.dll`, выведенная из двух слотов IAT `l2.exe`.
 ///
 /// Возвращает `Some(base)`, только если слоты разрешены (оба значения не нули)
@@ -228,6 +359,14 @@ impl EngineLayout {
             EngineRvas::SEND_CANDIDATE_1,
             EngineRvas::SEND_CANDIDATE_2,
             EngineRvas::SEND_CANDIDATE_3,
+            EngineRvas::GAMECRYPT_DECRYPT_BODY,
+            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
+            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
+            EngineRvas::RECV_CLIENT_THUNK,
+            EngineRvas::RECV_CLIENT_BODY,
+            EngineRvas::RECV_AUTH_THUNK,
+            EngineRvas::RECV_AUTH_BODY,
         ]
         .iter()
         .all(|&rva| rva_in_image(rva));
@@ -327,11 +466,178 @@ mod tests {
             EngineRvas::READ_INPUT,
             EngineRvas::TICK_FLUSH,
             EngineRvas::TICK_DISPATCH,
+            EngineRvas::GAMECRYPT_DECRYPT_BODY,
+            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
+            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
         ] {
             assert!(rva_in_image(rva), "RVA 0x{rva:x} вне образа");
         }
         assert!(!rva_in_image(0));
         assert!(!rva_in_image(ENGINE_IMAGE_SIZE));
+    }
+
+    #[test]
+    fn gamecrypt_rvas_match_documented_absolute_addresses() {
+        // Сверка с дизассемблером `engine.dll` (ImageBase 0x10300000): RVA
+        // получается вычитанием базы из абсолютного адреса. Тест ловит ошибку
+        // «взял старшие байты VA вместо RVA».
+        const IMAGE_BASE: u32 = 0x1030_0000;
+        let pairs = [
+            (EngineRvas::GAMECRYPT_DECRYPT_BODY, 0x1040_2070u32),
+            (EngineRvas::GAMECRYPT_ENCRYPT_BODY, 0x1040_1FD0),
+            (EngineRvas::GAMECRYPT_DECRYPT_THUNK, 0x1030_3116),
+            (EngineRvas::GAMECRYPT_ENCRYPT_THUNK, 0x1030_E408),
+        ];
+        for (rva, absolute) in pairs {
+            assert_eq!(
+                rva,
+                absolute - IMAGE_BASE,
+                "RVA 0x{rva:x} не соответствует VA 0x{absolute:08x}"
+            );
+        }
+    }
+
+    #[test]
+    fn gamecrypt_thunks_and_bodies_are_distinct_and_ordered() {
+        // Тела GameCrypt лежат за пределами jump-таблицы (0x102070/0x101FD0),
+        // thunk'и — в jump-таблице (0x3116/0xE408): совпадать они не должны.
+        let pairs = [
+            (EngineRvas::GAMECRYPT_DECRYPT_BODY, EngineRvas::GAMECRYPT_DECRYPT_THUNK),
+            (EngineRvas::GAMECRYPT_ENCRYPT_BODY, EngineRvas::GAMECRYPT_ENCRYPT_THUNK),
+        ];
+        for (body, thunk) in pairs {
+            assert_ne!(body, thunk);
+            assert!(rva_in_image(body) && rva_in_image(thunk));
+            // Thunk обязан лежать в jump-таблице ниже 0x10000, тело — выше.
+            assert!(thunk < 0x10000, "thunk RVA 0x{thunk:x} вне jump-таблицы");
+            assert!(body > 0x10000, "body RVA 0x{body:x} попал в jump-таблицу");
+        }
+        assert_ne!(
+            EngineRvas::GAMECRYPT_DECRYPT_BODY,
+            EngineRvas::GAMECRYPT_ENCRYPT_BODY
+        );
+        assert_ne!(
+            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            EngineRvas::GAMECRYPT_ENCRYPT_THUNK
+        );
+    }
+
+    #[test]
+    fn recv_probe_rvas_match_documented_absolute_addresses() {
+        // Сверка с дизассемблером `engine.dll` (ImageBase 0x10300000). Каждый
+        // thunk обязан вести ровно в свой обработчик — иначе проба покажет
+        // чужой путь и решение о точке перехвата будет неверным.
+        const IMAGE_BASE: u32 = 0x1030_0000;
+        let pairs = [
+            (EngineRvas::RECV_CLIENT_THUNK, 0x1030_89E0u32),
+            (EngineRvas::RECV_CLIENT_BODY, 0x1042_0E60),
+            (EngineRvas::RECV_AUTH_THUNK, 0x1030_AE93),
+            (EngineRvas::RECV_AUTH_BODY, 0x1040_2F50),
+        ];
+        for (rva, absolute) in pairs {
+            assert_eq!(
+                rva,
+                absolute - IMAGE_BASE,
+                "RVA 0x{rva:x} не соответствует VA 0x{absolute:08x}"
+            );
+        }
+    }
+
+    #[test]
+    fn recv_probe_thunks_precede_their_bodies() {
+        // Thunk'и лежат в jump-таблице ниже 0x10000, тела — выше. Проба ставится
+        // на thunk, а оригиналом служит тело, поэтому адреса обязаны различаться.
+        for (thunk, body) in [
+            (EngineRvas::RECV_CLIENT_THUNK, EngineRvas::RECV_CLIENT_BODY),
+            (EngineRvas::RECV_AUTH_THUNK, EngineRvas::RECV_AUTH_BODY),
+        ] {
+            assert_ne!(thunk, body);
+            assert!(thunk < 0x10000, "thunk RVA 0x{thunk:x} вне jump-таблицы");
+            assert!(body > 0x10000, "body RVA 0x{body:x} попал в jump-таблицу");
+        }
+    }
+
+    #[test]
+    fn crypto_flag_offset_matches_documented_this_field() {
+        // `[this+0x50BC]` — флаг, который читают оба обработчика приёма
+        // (`0x10420E79`, `0x10402F51`) и пишет рукопожатие (`0x1040D067`).
+        assert_eq!(CRYPTO_ENABLED_OFFSET, 0x50BC);
+        // Смещение внутри объекта сокета, а не внутри образа: проверка
+        // `rva_in_image` к нему не применима, поэтому убеждаемся, что значение
+        // заметно больше начала образа и не совпало с размером модуля.
+        assert!(CRYPTO_ENABLED_OFFSET > 0x1000);
+        assert_ne!(CRYPTO_ENABLED_OFFSET, ENGINE_IMAGE_SIZE);
+    }
+
+    #[test]
+    fn socket_vtables_match_documented_slots() {
+        // Сверка с образом: vtable = адрес COL-ссылки + 4, слоты +0x70/+0x74
+        // различают три сетевых класса. Если RVA сместятся, зонд в снимке
+        // назовёт класс неверно — тест обязан это поймать до запуска клиента.
+        const IMAGE_BASE: u32 = 0x1030_0000;
+        let pairs = [
+            (VTABLE_CLIENT_SOCKET, 0x1088_B52Cu32, "CClientSocket"),
+            (VTABLE_AUTH_SOCKET, 0x1088_B69C, "CAuthSocket"),
+            (VTABLE_DUMMY_SOCKET, 0x1088_BCF4, "CDummySocket"),
+        ];
+        for (rva, absolute, class) in pairs {
+            assert_eq!(rva, absolute - IMAGE_BASE, "RVA vtable {class}");
+            assert_eq!(vtable_class_by_rva(Some(rva)), class);
+        }
+        // Три vtable обязаны различаться, иначе класс по ним не определить.
+        for (index, (a, _, _)) in pairs.iter().enumerate() {
+            for (b, _, _) in &pairs[index + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // База неизвестна или RVA чужаой: имя не выдумывается.
+        assert_eq!(vtable_class_by_rva(None), "неизвестен");
+        assert_eq!(vtable_class_by_rva(Some(0x1234)), "неизвестен");
+    }
+
+    #[test]
+    fn crypt_slot_resolution_covers_thunk_body_and_foreign_targets() {
+        let base = 0x0240_0000_u32;
+        let thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
+        let body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
+
+        // Норма: слот ведёт на thunk — вызов проходит через наш хук.
+        assert_eq!(
+            resolve_crypt_slot(thunk, thunk, body),
+            CryptSlotAction::Keep
+        );
+        // Thunk обойдён: слот ведёт прямо в тело — вызов надо вернуть на thunk.
+        assert_eq!(
+            resolve_crypt_slot(body, thunk, body),
+            CryptSlotAction::RedirectToThunk
+        );
+        // Чужой адрес не трогаем: там может быть другая реализация крипты.
+        assert_eq!(
+            resolve_crypt_slot(0x0FFA_0000, thunk, body),
+            CryptSlotAction::LeaveUntouched
+        );
+        // Нулевой слот тоже не трогаем: это не «thunk обойдён».
+        assert_eq!(
+            resolve_crypt_slot(0, thunk, body),
+            CryptSlotAction::LeaveUntouched
+        );
+    }
+
+    #[test]
+    fn crypt_state_offsets_match_call_sites() {
+        // `0x10420E94` в `CClientSocket.+0x74`: `lea 0x50d1(%ebp),%ecx` —
+        // второй аргумент GameCrypt-дешифра.
+        assert_eq!(CLIENT_CRYPT_KEY_OFFSET, 0x50D1);
+        // `0x104031D5`/`0x104031E0` в `CAuthSocket.+0x84`: `add $0x6c3c,%ecx` —
+        // указатель состояния NewCrypt.
+        assert_eq!(AUTH_CRYPT_STATE_OFFSET, 0x6C3C);
+        // Оба смещения лежат внутри объекта сокета и не совпадают с флагом
+        // крипты: иначе наблюдатель снимал бы не то поле.
+        for offset in [CLIENT_CRYPT_KEY_OFFSET, AUTH_CRYPT_STATE_OFFSET] {
+            assert_ne!(offset, CRYPTO_ENABLED_OFFSET);
+            assert!(offset > CRYPTO_ENABLED_OFFSET);
+        }
     }
 
     #[test]

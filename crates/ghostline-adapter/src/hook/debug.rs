@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::engine::BODY_PROBES;
+use super::engine::{BODY_PROBES, vtable_class_by_rva};
 
 /// Сколько последних сэмплов хранить для снимка.
 pub const SAMPLE_CAPACITY: usize = 16;
@@ -26,6 +26,83 @@ pub const SAMPLE_PREFIX_BYTES: usize = 24;
 /// Сколько снятых цепочек возвратов хранить (по одной на первые сокетные
 /// вызовы каждого направления).
 pub const CHAIN_CAPACITY: usize = 4;
+
+/// Путь зонда приёма: ещё не срабатывал.
+pub const RECV_PROBE_NONE: u64 = 0;
+/// Зонд клиентского обработчика `CClientSocket`/`CDummySocket` (`+0x74`).
+pub const RECV_PROBE_CLIENT: u64 = 1;
+/// Зонд обработчика `CAuthSocket` (`+0x74`).
+pub const RECV_PROBE_AUTH: u64 = 2;
+
+/// Сколько байт шифртекста снимать в паре с состоянием крипты.
+///
+/// Хватает на два полных блока GameCrypt (16 байт) и на несколько коротких
+/// пакетов: цель — проверить расшифровку офлайн без нового прогона.
+pub const RECV_PROBE_CAPTURE_BODY: usize = 128;
+
+/// Сколько байт ключевого материала GameCrypt снимать (`this+0x50D1`).
+///
+/// Раскладка: байт 0 не используется, `[1..9]` — статический ключ, `[9..17]` —
+/// 64-битный счётчик. Больше не нужно: этого достаточно для полной
+/// реконструкции шифра.
+pub const RECV_PROBE_KEY_LEN: usize = 17;
+
+/// Полное состояние Blowfish/NewCrypt: `P[18]` и четыре таблицы `S[256]`
+/// по 4 байта — 4168 байт. Снимается целиком, чтобы авторизационный путь
+/// можно было расшифровать офлайн без второго прогона.
+pub const RECV_PROBE_BLOWFISH_STATE_LEN: usize = 18 * 4 + 4 * 256 * 4;
+
+/// Снятая пара «состояние крипты + шифртекст» первого вызова зонда на объекте
+/// с включённой криптой.
+///
+/// Это ответ на вопрос, каким ключом и каким алгоритмом клиент шифрует трафик:
+/// байты сняты **до** вызова тела, поэтому офлайн-расшифровка проверяется на
+/// реальных данных, а не на реконструкции по догадкам.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecvProbeCapture {
+    /// [`RECV_PROBE_CLIENT`] или [`RECV_PROBE_AUTH`].
+    pub path: u64,
+    /// Объект сокета (`this`).
+    pub this: usize,
+    /// Указатель на vtable объекта (`*(u32*)this`).
+    pub vtable: usize,
+    /// Флаг включённой крипты `[this+0x50BC]`.
+    pub crypto_flag: i64,
+    /// Полная длина кадра из аргумента обработчика.
+    pub frame_len: i64,
+    /// Тело кадра (`len-2` байт с `buf+2`), усечённое до
+    /// [`RECV_PROBE_CAPTURE_BODY`].
+    pub body: Vec<u8>,
+    /// Ключевой материал GameCrypt с `this+0x50D1` (клиентский путь) либо
+    /// начало состояния Blowfish с `this+0x6C3C` (авторизационный путь).
+    pub state: Vec<u8>,
+    /// Смещение снятого состояния внутри объекта (для расшифровки офлайн).
+    pub state_offset: u32,
+    /// Шесть слотов **живой** vtable объекта: `+0x70`, `+0x74`, `+0x78`,
+    /// `+0x7C`, `+0x80`, `+0x84` (абсолютные адреса процесса).
+    ///
+    /// Файл и память могут расходиться: секция `.code`, где лежат vtable, имеет
+    /// права на запись, поэтому клиент или серверный патч вправе заменить слот
+    /// крипты. Ровно это объясняет, почему тело `+0x74` при ненулевом флаге
+    /// обязано вызвать `+0x7C`, а наш детур на thunk'е не срабатывает.
+    pub vtable_slots: Vec<u32>,
+    /// Куда ведёт каждый слот из [`Self::vtable_slots`] после разрешения
+    /// `E9 rel32`: абсолютный адрес тела (или `0`, если слот не `E9`/нечитаем).
+    ///
+    /// Это и есть решающий факт: тело `+0x74` зовёт `[vtbl+0x7C]`, поэтому
+    /// цель этого слота обязана быть thunk'ом GameCrypt. Если она другая —
+    /// живая таблица отличается от файла, и хукать надо то, что в памяти.
+    pub vtable_targets: Vec<u32>,
+    /// Окно объекта вокруг флага крипты: 128 байт с `this+0x50A0`.
+    ///
+    /// Нужно, чтобы понять, что реально лежит в `[this+0x50BC]` (флаг или
+    /// указатель на объект крипты) и где начинается ключевой материал.
+    pub crypto_window: Vec<u8>,
+    /// Первые байты **живого** тела обработчика `+0x74`, на которое прыгает
+    /// детур. Если клиент или серверный патч изменил код обработчика, файл и
+    /// память разойдутся — и дамп покажет это раньше, чем догадка.
+    pub body_prologue: Vec<u8>,
+}
 
 /// Направление наблюдения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +187,47 @@ pub struct Counters {
     pub send_published: AtomicU64,
     /// Сколько исходящих наблюдений потеряно.
     pub send_lost: AtomicU64,
+    /// Сколько раз сработал GameCrypt-дешифр (открытые IN-пакеты).
+    pub gamecrypt_decrypt_hits: AtomicU64,
+    /// Сколько раз сработал GameCrypt-шифр (открытые OUT-пакеты).
+    pub gamecrypt_encrypt_hits: AtomicU64,
+    /// Снятое состояние GameCrypt на первом вызове по направлению: 17 байт
+    /// (байт 0 не используется, далее статический ключ и счётчик). Детур только
+    /// **копирует** сюда байты, без блокировок и форматирования (`INV-GL-11`);
+    /// разбирает и печатает их IPC-поток в [`DebugState::snapshot`].
+    pub gamecrypt_decrypt_key17: Mutex<Option<[u8; 17]>>,
+    pub gamecrypt_encrypt_key17: Mutex<Option<[u8; 17]>>,
+    /// Зонды обработчиков приёма по слотам vtable `+0x74`: клиентского
+    /// (`CClientSocket`/`CDummySocket`) и авторизационного (`CAuthSocket`).
+    /// Отвечают на вопрос, какой путь приёма живой и включена ли у объекта
+    /// крипта (`[this+0x50BC]`), не требуя отладчика.
+    pub recv_probe_client_hits: AtomicU64,
+    pub recv_probe_auth_hits: AtomicU64,
+    /// Сколько вызовов зонда пришлось на объект с включённой криптой.
+    pub recv_probe_client_crypto_on: AtomicU64,
+    pub recv_probe_auth_crypto_on: AtomicU64,
+    /// Сколько вызовов пришло с длиной, кратной 8 (признак блочного шифра).
+    pub recv_probe_client_align8: AtomicU64,
+    pub recv_probe_auth_align8: AtomicU64,
+    /// Путь последнего вызова зонда: [`RECV_PROBE_CLIENT`] или
+    /// [`RECV_PROBE_AUTH`]; `NONE` — зонд ещё не срабатывал.
+    pub recv_probe_last_path: AtomicU64,
+    /// Последний вызов зонда: объект, его vtable, флаг крипты и длина.
+    pub recv_probe_last_this: AtomicUsize,
+    pub recv_probe_last_vtable: AtomicUsize,
+    pub recv_probe_last_flag: AtomicI64,
+    pub recv_probe_last_len: AtomicI64,
+    /// Первый вызов зонда на объекте с включённой криптой: состояние крипты и
+    /// шифртекст, снятые **до** вызова тела. Это пара «состояние + байты», по
+    /// которой расшифровка проверяется офлайн без нового прогона.
+    pub recv_probe_capture: Mutex<Option<RecvProbeCapture>>,
+    /// Сколько раз снимок уже выводил содержимое снятой пары. Полное состояние
+    /// Blowfish — 4168 байт, поэтому подробности печатаются один раз, а не в
+    /// каждой секундной строке снимка.
+    pub recv_probe_capture_reported: AtomicU64,
+    /// База `Engine.dll` этого запуска (`0` — ещё не известна). Нужна, чтобы
+    /// перевести `vtable` объекта зонда в RVA и назвать класс.
+    pub engine_base: AtomicU64,
     pub last_recv_data: AtomicUsize,
     pub last_recv_len: AtomicI64,
     pub last_recv_this: AtomicUsize,
@@ -268,6 +386,132 @@ impl DebugState {
             .store(u64::from(thread_id), Ordering::Relaxed);
     }
 
+    /// Учитывает попадание в детур GameCrypt (дешифр или шифр).
+    pub fn record_gamecrypt(&self, decrypt: bool) {
+        let counter = if decrypt {
+            &self.counters.gamecrypt_decrypt_hits
+        } else {
+            &self.counters.gamecrypt_encrypt_hits
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Запоминает состояние GameCrypt (17 байт) при первом вызове направления.
+    ///
+    /// Вызывается из детура, поэтому только `try_lock` + копия 17 байт: ни
+    /// файлового ввода-вывода, ни форматирования (`INV-GL-11`). Если замок
+    /// занят IPC-потоком, состояние не сохраняется — следующая попытка придёт
+    /// со следующим пакетом.
+    pub fn record_gamecrypt_state(&self, decrypt: bool, key: *const u8) {
+        if key.is_null() {
+            return;
+        }
+        let slot = if decrypt {
+            &self.counters.gamecrypt_decrypt_key17
+        } else {
+            &self.counters.gamecrypt_encrypt_key17
+        };
+        let Ok(mut guard) = slot.try_lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let mut state = [0_u8; 17];
+        unsafe {
+            std::ptr::copy_nonoverlapping(key, state.as_mut_ptr(), state.len());
+        }
+        *guard = Some(state);
+    }
+
+    /// Счётчик попаданий GameCrypt-дешифра.
+    pub fn counters_gamecrypt_decrypt_hits(&self) -> u64 {
+        self.counters.gamecrypt_decrypt_hits.load(Ordering::Relaxed)
+    }
+
+    /// Счётчик попаданий GameCrypt-шифра.
+    pub fn counters_gamecrypt_encrypt_hits(&self) -> u64 {
+        self.counters.gamecrypt_encrypt_hits.load(Ordering::Relaxed)
+    }
+
+    /// Запоминает базу `Engine.dll` для перевода vtable объектов в RVA.
+    pub fn set_engine_base(&self, base: u32) {
+        self.counters.engine_base.store(u64::from(base), Ordering::SeqCst);
+    }
+
+    /// Учитывает вызов зонда обработчика приёма.
+    ///
+    /// `path` — [`RECV_PROBE_CLIENT`] или [`RECV_PROBE_AUTH`]. Вызывается из
+    /// детура, поэтому только атомарные операции: ни блокировок, ни
+    /// форматирования (`INV-GL-11`).
+    pub fn record_recv_probe(&self, path: u64, this: usize, vtable: usize, flag: i64, len: i64) {
+        match path {
+            RECV_PROBE_AUTH => {
+                self.counters
+                    .recv_probe_auth_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                if flag != 0 {
+                    self.counters
+                        .recv_probe_auth_crypto_on
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if len > 2 && (len - 2) % 8 == 0 {
+                    self.counters
+                        .recv_probe_auth_align8
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                self.counters
+                    .recv_probe_client_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                if flag != 0 {
+                    self.counters
+                        .recv_probe_client_crypto_on
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if len > 2 && (len - 2) % 8 == 0 {
+                    self.counters
+                        .recv_probe_client_align8
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.counters
+            .recv_probe_last_path
+            .store(path, Ordering::Relaxed);
+        self.counters
+            .recv_probe_last_this
+            .store(this, Ordering::Relaxed);
+        self.counters
+            .recv_probe_last_vtable
+            .store(vtable, Ordering::Relaxed);
+        self.counters
+            .recv_probe_last_flag
+            .store(flag, Ordering::Relaxed);
+        self.counters
+            .recv_probe_last_len
+            .store(len, Ordering::Relaxed);
+    }
+
+    /// Сохраняет состояние крипты и шифртекст первого вызова на объекте с
+    /// включённой криптой.
+    ///
+    /// Не блокируется: `try_lock`, при занятости снимок пропускается, и
+    /// следующая попытка придёт со следующим кадром. Состояние копируется
+    /// из памяти клиента — адреса уже проверены вызывающей стороной
+    /// (`range_is_readable`), потому что детур не должен падать из-за
+    /// нечитаемого поля.
+    pub fn record_recv_probe_capture(&self, capture: RecvProbeCapture) {
+        let Ok(mut guard) = self.counters.recv_probe_capture.try_lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(capture);
+    }
+
     /// Учитывает успешную публикацию кадра наблюдения в Pipe.
     pub fn record_published(&self, direction: Direction) {
         match direction {
@@ -358,6 +602,170 @@ impl DebugState {
         });
     }
 
+    /// Строка снимка о зондах обработчиков приёма.
+    ///
+    /// Отвечает на три вопроса одним прогоном: какой `+0x74` реально
+    /// вызывается (значит, какой класс сокета живой), включена ли у объекта
+    /// крипта (`[this+0x50BC]`) и каким ключом/алгоритмом шифруется тело.
+    fn recv_probe_snapshot(&self) -> String {
+        let client_hits = self
+            .counters
+            .recv_probe_client_hits
+            .load(Ordering::Relaxed);
+        let auth_hits = self.counters.recv_probe_auth_hits.load(Ordering::Relaxed);
+        if client_hits == 0 && auth_hits == 0 {
+            return "recv probe: не срабатывал (ни один +0x74 не вызывался)\n".to_owned();
+        }
+        let mut out = format!(
+            "recv probe: client={client_hits} (crypto_on={} align8={}) \
+             auth={auth_hits} (crypto_on={} align8={})\n",
+            self.counters
+                .recv_probe_client_crypto_on
+                .load(Ordering::Relaxed),
+            self.counters
+                .recv_probe_client_align8
+                .load(Ordering::Relaxed),
+            self.counters.recv_probe_auth_crypto_on.load(Ordering::Relaxed),
+            self.counters.recv_probe_auth_align8.load(Ordering::Relaxed),
+        );
+        let path = self.counters.recv_probe_last_path.load(Ordering::Relaxed);
+        let path_name = match path {
+            RECV_PROBE_AUTH => "CAuthSocket",
+            RECV_PROBE_CLIENT => "CClientSocket",
+            _ => "none",
+        };
+        let this = self.counters.recv_probe_last_this.load(Ordering::Relaxed);
+        let vtable = self.counters.recv_probe_last_vtable.load(Ordering::Relaxed);
+        let flag = self.counters.recv_probe_last_flag.load(Ordering::Relaxed);
+        let len = self.counters.recv_probe_last_len.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "  live path: {path_name} last this=0x{this:08x} vtable=0x{vtable:08x} \
+             crypto_flag={flag} frame_len={len}\n"
+        ));
+        // Vtable получается из `*(u32*)this`, а слоты `+0x70/+0x74` у трёх
+        // сетевых классов разные. Сверка по RVA называет класс без ручной
+        // расшифровки адресов и заодно ловит случай, когда путь и vtable
+        // противоречат друг другу (значит, детур стоит не там).
+        if vtable != 0 {
+            let base = self.counters.engine_base.load(Ordering::Relaxed);
+            let rva = if base != 0 {
+                Some(vtable.wrapping_sub(base as usize) as u32)
+            } else {
+                None
+            };
+            out.push_str(&format!(
+                "  vtable class: {} (base=0x{base:08x} rva={})\n",
+                vtable_class_by_rva(rva),
+                rva.map_or_else(|| "?".to_owned(), |value| format!("0x{value:x}")),
+            ));
+        }
+        let Ok(guard) = self.counters.recv_probe_capture.try_lock() else {
+            out.push_str("  capture: занят\n");
+            return out;
+        };
+        let Some(capture) = guard.as_ref() else {
+            out.push_str("  capture: нет (крипта ни разу не была включена)\n");
+            return out;
+        };
+        let capture_path = match capture.path {
+            RECV_PROBE_AUTH => "CAuthSocket",
+            RECV_PROBE_CLIENT => "CClientSocket",
+            _ => "none",
+        };
+        out.push_str(&format!(
+            "  capture: path={capture_path} this=0x{:08x} vtable=0x{:08x} \
+             crypto_flag={} frame_len={} state_offset=0x{:x}\n",
+            capture.this, capture.vtable, capture.crypto_flag, capture.frame_len, capture.state_offset
+        ));
+        // Слоты живой vtable и цели их `E9` компактны (6 слов) и решают вопрос
+        // «совпадает ли память с файлом», поэтому печатаются в каждой строке.
+        let base = self.counters.engine_base.load(Ordering::Relaxed) as u32;
+        let as_rva = |value: u32| {
+            if value == 0 {
+                "--------".to_owned()
+            } else if base != 0 {
+                format!("{:08x}", value.wrapping_sub(base))
+            } else {
+                format!("{value:08x}")
+            }
+        };
+        if !capture.vtable_slots.is_empty() {
+            out.push_str(&format!(
+                "  live vtable slots rva(+70,+74,+78,+7c,+80,+84): {}\n",
+                capture
+                    .vtable_slots
+                    .iter()
+                    .map(|slot| as_rva(*slot))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if !capture.vtable_targets.is_empty() {
+            out.push_str(&format!(
+                "  live vtable targets rva(+70..+84): {}\n",
+                capture
+                    .vtable_targets
+                    .iter()
+                    .map(|target| as_rva(*target))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+            // Решающий слот: тело `+0x74` при ненулевом флаге всегда зовёт
+            // `[vtbl+0x7C]`. Сравниваем **сырой слот**, а не разрешённую цель:
+            // GameCrypt-хук ставится раньше зондов, поэтому у исправного thunk'а
+            // разрешённая цель — уже наш детур.
+            let decrypt_slot = capture.vtable_slots.get(3).copied().unwrap_or(0);
+            let expected_thunk = base.wrapping_add(0x3116);
+            let expected_body = base.wrapping_add(0x102070);
+            let verdict = if base == 0 {
+                "база неизвестна"
+            } else if decrypt_slot == expected_thunk {
+                "+7c -> thunk дешифра (хук должен работать)"
+            } else if decrypt_slot == expected_body {
+                "+7c -> тело напрямую (thunk обойдён)"
+            } else if decrypt_slot == 0 {
+                "+7c нечитаем"
+            } else {
+                "+7c -> ДРУГОЙ адрес: живая таблица подменена"
+            };
+            out.push_str(&format!("  slot +7c verdict: {verdict}\n"));
+        }
+        // Подробности (байты) печатаются один раз: состояние Blowfish — 4 КБ.
+        if self
+            .counters
+            .recv_probe_capture_reported
+            .fetch_add(1, Ordering::Relaxed)
+            > 0
+        {
+            return out;
+        }
+        out.push_str(&format!(
+            "  capture body({}): {}\n",
+            capture.body.len(),
+            hex_bytes(&capture.body)
+        ));
+        out.push_str(&format!(
+            "  capture state({}): {}\n",
+            capture.state.len(),
+            hex_bytes(&capture.state)
+        ));
+        if !capture.crypto_window.is_empty() {
+            out.push_str(&format!(
+                "  crypto window({}): {}\n",
+                capture.crypto_window.len(),
+                hex_bytes(&capture.crypto_window)
+            ));
+        }
+        if !capture.body_prologue.is_empty() {
+            out.push_str(&format!(
+                "  live body prologue({}): {}\n",
+                capture.body_prologue.len(),
+                hex_bytes(&capture.body_prologue)
+            ));
+        }
+        out
+    }
+
     /// Формирует многострочный снимок: счётчики, темп, последние аргументы,
     /// заметки установки и последние сэмплы. Читается IPC-потоком.
     pub fn snapshot(&self) -> String {
@@ -428,12 +836,39 @@ impl DebugState {
         out.push_str(&format!(
             "published: IN={recv_published} lost={recv_lost} OUT={send_published} lost={send_lost}\n"
         ));
+        let gc_dec = self.counters.gamecrypt_decrypt_hits.load(Ordering::Relaxed);
+        let gc_enc = self.counters.gamecrypt_encrypt_hits.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "gamecrypt: decrypt={gc_dec} encrypt={gc_enc}\n"
+        ));
+        for (label, slot) in [
+            ("IN", &self.counters.gamecrypt_decrypt_key17),
+            ("OUT", &self.counters.gamecrypt_encrypt_key17),
+        ] {
+            let Ok(guard) = slot.try_lock() else {
+                continue;
+            };
+            let Some(state) = guard.as_ref() else {
+                continue;
+            };
+            let counter = u64::from_le_bytes([
+                state[9], state[10], state[11], state[12], state[13], state[14], state[15],
+                state[16],
+            ]);
+            out.push_str(&format!(
+                "gamecrypt state {label}: key17={} static_key={} counter={}\n",
+                hex_bytes(state),
+                hex_bytes(&state[1..9]),
+                counter
+            ));
+        }
         out.push_str(&format!(
             "last recv: this=0x{:08x} data=0x{:08x} len={}\n",
             self.counters.last_recv_this.load(Ordering::Relaxed),
             self.counters.last_recv_data.load(Ordering::Relaxed),
             self.counters.last_recv_len.load(Ordering::Relaxed),
         ));
+        out.push_str(&self.recv_probe_snapshot());
         out.push_str(&format!(
             "last send: this=0x{:08x} bunch=0x{:08x} merge={} tid={}\n",
             self.counters.last_send_this.load(Ordering::Relaxed),
@@ -496,6 +931,15 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Тот же hex, но байты разделены пробелами — читаемее в снимке состояния.
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| hex(&[*byte]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Монотонные миллисекунды от первого обращения — для меток сэмплов.
 /// Платформенно-независимая (не `GetTickCount64`), потому что модуль хостовый.
 fn now_ms() -> u64 {
@@ -534,6 +978,144 @@ mod tests {
         assert!(snapshot.contains("prefix=050001aabb"));
         assert!(snapshot.contains("IN"));
         assert!(snapshot.contains("published: IN=2 lost=1 OUT=1 lost=0"));
+    }
+
+    /// Зонд, который ещё не срабатывал, обязан сообщать об этом прямо: иначе
+    /// «нет строки» неотличимо от «нет попаданий».
+    #[test]
+    fn recv_probe_snapshot_reports_silence_without_hits() {
+        let state = DebugState::new();
+        let text = state.snapshot();
+        assert!(
+            text.contains("recv probe: не срабатывал"),
+            "снимок без попаданий должен явно говорить о молчании: {text}"
+        );
+    }
+
+    /// Счётчики разделяются по путям: клиентский `+0x74` и авторизационный
+    /// различаются флагом крипты и выравниванием длины. Без разделения нельзя
+    /// понять, какой класс сокета живой.
+    #[test]
+    fn recv_probe_separates_client_and_auth_paths() {
+        let state = DebugState::new();
+        // Клиент: крипта включена, тело 8-байтно выровнено (frame_len-2 кратно 8).
+        state.record_recv_probe(RECV_PROBE_CLIENT, 0x1234_5678, 0x1088_B52C, 1, 186);
+        // Авторизация: крипта выключена, тело не выровнено.
+        state.record_recv_probe(RECV_PROBE_AUTH, 0x1000_2000, 0x1088_B69C, 0, 11);
+
+        let text = state.snapshot();
+        assert!(
+            text.contains("client=1 (crypto_on=1 align8=1)"),
+            "клиентский путь должен учитывать крипту и выравнивание: {text}"
+        );
+        assert!(
+            text.contains("auth=1 (crypto_on=0 align8=0)"),
+            "auth-путь не должен наследовать счётчики клиента: {text}"
+        );
+        assert!(
+            text.contains("live path: CAuthSocket last this=0x10002000 vtable=0x1088b69c"),
+            "последним вызывался auth-обработчик: {text}"
+        );
+    }
+
+    /// Снятая пара «состояние + шифртекст» печатается с параметрами объекта,
+    /// по которым офлайн-расшифровка воспроизводится без догадок.
+    #[test]
+    fn recv_probe_capture_is_reported_once_with_state_and_body() {
+        let state = DebugState::new();
+        state.record_recv_probe(RECV_PROBE_CLIENT, 0x2000_0000, 0x1088_B52C, 1, 12);
+        state.record_recv_probe_capture(RecvProbeCapture {
+            path: RECV_PROBE_CLIENT,
+            this: 0x2000_0000,
+            vtable: 0x1088_B52C,
+            crypto_flag: 1,
+            frame_len: 12,
+            body: vec![0xAA, 0xBB],
+            state: vec![0x11, 0x22, 0x33],
+            state_offset: 0x50D1,
+            vtable_slots: vec![0x0241_2AC6, 0x0240_89E0, 0x0240_E408, 0x0240_3116],
+            vtable_targets: vec![0x0252_B410, 0x0252_0E60, 0x0250_1FD0, 0x0240_3116],
+            crypto_window: vec![0x01, 0x00, 0x00, 0x00],
+            body_prologue: vec![0x53, 0x55, 0x8B, 0xE9],
+        });
+
+        state.set_engine_base(0x0240_0000);
+        let first = state.snapshot();
+        assert!(first.contains("capture: path=CClientSocket"));
+        assert!(first.contains("state_offset=0x50d1"));
+        assert!(first.contains("capture body(2): aa bb"));
+        assert!(first.contains("capture state(3): 11 22 33"));
+        // Живые слоты и цели переходов: по ним видно, совпадает ли память с
+        // файлом. Печатаются в RVA от базы образа.
+        assert!(
+            first.contains("live vtable slots rva(+70,+74,+78,+7c,+80,+84): 00012ac6 000089e0 0000e408 00003116"),
+            "слоты живой vtable должны печататься в RVA: {first}"
+        );
+        assert!(
+            first.contains("live vtable targets rva(+70..+84): 0012b410 00120e60 00101fd0 00003116"),
+            "цели переходов должны печататься в RVA: {first}"
+        );
+        assert!(
+            first.contains("slot +7c verdict: +7c -> thunk дешифра (хук должен работать)"),
+            "слот +7c на thunk — норма, вердикт должен это сказать: {first}"
+        );
+        assert!(first.contains("live body prologue(4): 53 55 8b e9"));
+
+        // Второй снимок не повторяет байты: 4 КБ состояния в каждой секундной
+        // строке лога недопустимы.
+        let second = state.snapshot();
+        assert!(second.contains("capture: path=CClientSocket"));
+        assert!(second.contains("live vtable slots rva(+70,+74,+78,+7c,+80,+84)"));
+        assert!(!second.contains("capture body(2)"));
+        assert!(!second.contains("capture state(3)"));
+        assert!(!second.contains("live body prologue(4)"));
+    }
+
+    /// Если слот `+0x7C` ведёт прямо в тело (thunk обойдён) или в чужой адрес,
+    /// вердикт обязан называть это прямым текстом: иначе молчание GameCrypt
+    /// снова придётся объяснять догадками.
+    #[test]
+    fn recv_probe_verdict_flags_bypassed_and_replaced_decrypt_slot() {
+        const BASE: usize = 0x0240_0000;
+        let capture = |slot: u32| RecvProbeCapture {
+            path: RECV_PROBE_CLIENT,
+            this: 0x2000_0000,
+            vtable: 0x1088_B52C,
+            crypto_flag: 1,
+            frame_len: 12,
+            body: vec![],
+            state: vec![],
+            state_offset: 0x50D1,
+            vtable_slots: vec![0, 0, 0, slot],
+            // Цель `E9` после установки хука уже указывает в наш детур — она не
+            // должна влиять на вердикт, иначе исправная конфигурация краснеет.
+            vtable_targets: vec![0, 0, 0, 0x0FFA_0000],
+            crypto_window: vec![],
+            body_prologue: vec![],
+        };
+        let snapshot = |slot: u32| {
+            let state = DebugState::new();
+            state.record_recv_probe(RECV_PROBE_CLIENT, 0x2000_0000, 0x1088_B52C, 1, 12);
+            state.set_engine_base(BASE as u32);
+            state.record_recv_probe_capture(capture(slot));
+            state.snapshot()
+        };
+
+        let normal = snapshot((BASE + 0x3116) as u32);
+        assert!(
+            normal.contains("+7c -> thunk дешифра (хук должен работать)"),
+            "слот на thunk — норма при уже установленном хуке: {normal}"
+        );
+        let body_direct = snapshot((BASE + 0x102070) as u32);
+        assert!(
+            body_direct.contains("+7c -> тело напрямую (thunk обойдён)"),
+            "прямой переход в тело должен распознаваться: {body_direct}"
+        );
+        let replaced = snapshot((BASE + 0x556677) as u32);
+        assert!(
+            replaced.contains("+7c -> ДРУГОЙ адрес: живая таблица подменена"),
+            "чужой адрес должен распознаваться: {replaced}"
+        );
     }
 
     #[test]
