@@ -357,6 +357,7 @@ mod win {
         };
 
         thread::spawn(move || {
+            hook::runtime::register_own_thread();
             serve(pipe, pid, hwnd_val, original_title, mode);
         });
         Ok(())
@@ -401,6 +402,11 @@ mod win {
             let mut buf = vec![0_u8; MAX_FRAME_LEN];
 
             loop {
+                // Окно патча хуков: собственный поток адаптера не должен
+                // аллоцировать, пока игровые потоки остановлены, иначе он может
+                // встать на блокировке кучи, которую держит остановленный поток.
+                hook::runtime::wait_while_frozen();
+
                 // Команда остановки от клиента: снимаем хуки, закрываем канал и
                 // завершаем serve-цикл, чтобы игровой клиент можно было
                 // освободить без перезапуска.
@@ -709,7 +715,13 @@ mod win {
             seq = seq.wrapping_add(1);
             let msg = match direction {
                 hook::debug::Direction::In => {
-                    hook::packet::packet_in(packet.tick_ms, packet.raw, packet.pkt_flags)
+                    let stream = packet.stream();
+                    hook::packet::packet_in_streamed(
+                        packet.tick_ms,
+                        packet.raw,
+                        packet.pkt_flags,
+                        stream,
+                    )
                 }
                 hook::debug::Direction::Out => {
                     hook::packet::packet_out(packet.tick_ms, packet.raw, packet.pkt_flags)

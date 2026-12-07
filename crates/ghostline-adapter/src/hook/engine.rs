@@ -206,51 +206,68 @@ pub const ENGINE_IMPORT1_RVA: u32 = 0x0000_5777;
 /// региона модуля. Адрес тела обязан лежать строго внутри.
 pub const ENGINE_IMAGE_SIZE: u32 = 0x01D7_1000;
 
-/// Что делать со слотом vtable, в котором лежит адрес крипты.
+/// Откуда брать thunk крипты: из файла или из живой таблицы.
 ///
-/// Решение принимается **до** записи в память, поэтому его можно проверить на
-/// хосте: в `runtime.rs` остаётся только исполнение.
+/// Живая таблица — единственный надёжный источник. Прогон `0.1.183` показал,
+/// что у `CClientSocket` слоты `+0x78`/`+0x7C` ведут **в другой модуль**
+/// (`0x0caba1c0`/`0x0caba1e0`), а файловые thunk'и `0x3116`/`0xe408` при этом
+/// не исполняются вовсе. Хук на файловом thunk'е в такой конфигурации молчит,
+/// хотя клиент исправно шифрует и расшифровывает трафик.
+///
+/// Соглашение о вызове при этом гарантировано вызывающим кодом: `0x10420EA1`
+/// делает `call *%edx` и не чистит стек, поэтому **любая** реализация в этом
+/// слоте обязана быть `thiscall (buf, key, len)` с `ret 0xC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CryptSlotAction {
-    /// Слот уже указывает на thunk — вызов проходит через него и хук работает.
-    Keep,
-    /// Слот указывает прямо в тело: thunk обойдён, вызов надо вернуть на него.
-    RedirectToThunk,
-    /// Слот указывает в адрес, который не является ни thunk'ом, ни ожидаемым
-    /// телом. Трогать нельзя: там может быть чужая реализация крипты.
-    LeaveUntouched,
+pub enum CryptThunkSource {
+    /// Слот ведёт на thunk, отличный от файлового — перехватывать надо его.
+    Live { thunk: u32, target: u32 },
+    /// Слот ведёт на файловый thunk (или данные живого слота недоступны) —
+    /// используется файловая реализация.
+    File,
+    /// Ни живой, ни файловый вариант непригоден: хук не ставится.
+    Unavailable,
 }
 
-/// Решает судьбу слота vtable по его текущему значению.
+/// Выбирает источник thunk крипты по данным живого слота и файловой проверке.
 ///
-/// Живая таблица в памяти может отличаться от файла: адрес слота лежит в
-/// секции `.code`, у которой есть право записи. Если слот ведёт прямо в тело,
-/// вызов `[vtbl+0x7C]` не проходит через thunk, и поставленный на thunk хук
-/// молчит, хотя клиент исправно расшифровывает трафик.
+/// `live` — `(thunk, target)` из живого слота vtable, если удалось прочитать и
+/// thunk, и его цель `E9`. `file_thunk` — файловый thunk, `file_ok` — ведёт ли
+/// он в ожидаемое тело.
 ///
 /// # Examples
 ///
 /// ```
-/// # use ghostline_adapter::hook::engine::{CryptSlotAction, resolve_crypt_slot, EngineRvas, body_address};
-/// let base = 0x0240_0000;
-/// let thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
-/// let body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
+/// # use ghostline_adapter::hook::engine::{CryptThunkSource, resolve_crypt_thunk_source};
+/// // Живой слот ведёт в чужой модуль: перехватываем именно его.
 /// assert_eq!(
-///     resolve_crypt_slot(thunk, thunk, body),
-///     CryptSlotAction::Keep
+///     resolve_crypt_thunk_source(Some((0x0caba1e0, 0x0cf45de6)), 0x0247_3116, true),
+///     CryptThunkSource::Live { thunk: 0x0caba1e0, target: 0x0cf45de6 }
 /// );
+/// // Живой слот совпал с файловым: работаем по файлу.
 /// assert_eq!(
-///     resolve_crypt_slot(body, thunk, body),
-///     CryptSlotAction::RedirectToThunk
+///     resolve_crypt_thunk_source(Some((0x0247_3116, 0x0257_2070)), 0x0247_3116, true),
+///     CryptThunkSource::File
+/// );
+/// // Слот нечитаем, но файловый thunk цел.
+/// assert_eq!(
+///     resolve_crypt_thunk_source(None, 0x0247_3116, true),
+///     CryptThunkSource::File
+/// );
+/// // Непригодно всё: хук не ставится.
+/// assert_eq!(
+///     resolve_crypt_thunk_source(None, 0x0247_3116, false),
+///     CryptThunkSource::Unavailable
 /// );
 /// ```
-pub fn resolve_crypt_slot(current: u32, expected_thunk: u32, expected_body: u32) -> CryptSlotAction {
-    if current == expected_thunk {
-        CryptSlotAction::Keep
-    } else if current == expected_body {
-        CryptSlotAction::RedirectToThunk
-    } else {
-        CryptSlotAction::LeaveUntouched
+pub fn resolve_crypt_thunk_source(
+    live: Option<(u32, u32)>,
+    file_thunk: u32,
+    file_ok: bool,
+) -> CryptThunkSource {
+    match live {
+        Some((thunk, target)) if thunk != file_thunk => CryptThunkSource::Live { thunk, target },
+        _ if file_ok => CryptThunkSource::File,
+        _ => CryptThunkSource::Unavailable,
     }
 }
 
@@ -503,8 +520,14 @@ mod tests {
         // Тела GameCrypt лежат за пределами jump-таблицы (0x102070/0x101FD0),
         // thunk'и — в jump-таблице (0x3116/0xE408): совпадать они не должны.
         let pairs = [
-            (EngineRvas::GAMECRYPT_DECRYPT_BODY, EngineRvas::GAMECRYPT_DECRYPT_THUNK),
-            (EngineRvas::GAMECRYPT_ENCRYPT_BODY, EngineRvas::GAMECRYPT_ENCRYPT_THUNK),
+            (
+                EngineRvas::GAMECRYPT_DECRYPT_BODY,
+                EngineRvas::GAMECRYPT_DECRYPT_THUNK,
+            ),
+            (
+                EngineRvas::GAMECRYPT_ENCRYPT_BODY,
+                EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
+            ),
         ];
         for (body, thunk) in pairs {
             assert_ne!(body, thunk);
@@ -597,30 +620,35 @@ mod tests {
     }
 
     #[test]
-    fn crypt_slot_resolution_covers_thunk_body_and_foreign_targets() {
-        let base = 0x0240_0000_u32;
-        let thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
-        let body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
-
-        // Норма: слот ведёт на thunk — вызов проходит через наш хук.
+    fn crypt_thunk_source_prefers_live_slot_and_falls_back_to_file() {
+        // Живой слот в чужом модуле — перехват идёт туда (прогон 0.1.183).
         assert_eq!(
-            resolve_crypt_slot(thunk, thunk, body),
-            CryptSlotAction::Keep
+            resolve_crypt_thunk_source(Some((0x0caba1e0, 0x0cf45de6)), 0x0247_3116, true),
+            CryptThunkSource::Live {
+                thunk: 0x0caba1e0,
+                target: 0x0cf45de6
+            }
         );
-        // Thunk обойдён: слот ведёт прямо в тело — вызов надо вернуть на thunk.
+        // Слот совпал с файловым thunk — файловая реализация и есть живая.
         assert_eq!(
-            resolve_crypt_slot(body, thunk, body),
-            CryptSlotAction::RedirectToThunk
+            resolve_crypt_thunk_source(Some((0x0247_3116, 0x0257_2070)), 0x0247_3116, true),
+            CryptThunkSource::File
         );
-        // Чужой адрес не трогаем: там может быть другая реализация крипты.
+        // Слот нечитаем, файловый thunk цел — работаем по файлу.
         assert_eq!(
-            resolve_crypt_slot(0x0FFA_0000, thunk, body),
-            CryptSlotAction::LeaveUntouched
+            resolve_crypt_thunk_source(None, 0x0247_3116, true),
+            CryptThunkSource::File
         );
-        // Нулевой слот тоже не трогаем: это не «thunk обойдён».
+        // Живого адреса нет и файл не подтвердился — хук не ставится.
         assert_eq!(
-            resolve_crypt_slot(0, thunk, body),
-            CryptSlotAction::LeaveUntouched
+            resolve_crypt_thunk_source(None, 0x0247_3116, false),
+            CryptThunkSource::Unavailable
+        );
+        // Живой слот совпал с файловым, но файл не подтвердился: это не повод
+        // считать слот пригодным — остаётся отказ.
+        assert_eq!(
+            resolve_crypt_thunk_source(Some((0x0247_3116, 0x0257_2070)), 0x0247_3116, false),
+            CryptThunkSource::Unavailable
         );
     }
 
@@ -657,7 +685,9 @@ mod tests {
     #[test]
     fn prologue_recognition_matches_hook_module() {
         assert!(looks_like_body(&[0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xAA]));
-        assert!(!looks_like_body(&[0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x6A, 0xFF]));
+        assert!(!looks_like_body(&[
+            0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x6A, 0xFF
+        ]));
         assert!(!looks_like_body(&[0x55, 0x8B, 0xEC]));
     }
 

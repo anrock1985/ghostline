@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ghostline_proto::StreamKind;
+
 /// Наблюдение за пакетом: время фиксации и сами байты (полный расшифрованный
 /// пакет L2 с `u16 length`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,19 @@ impl ObservedPacket {
             tick_ms,
             pkt_flags,
             raw,
+        }
+    }
+
+    /// Поток, к которому принадлежит кадр.
+    ///
+    /// `RING_IN` общий для игрового и авторизационного соединений, поэтому
+    /// признак берётся из флагов, а не из кольца: иначе login/char-select кадры
+    /// нельзя было бы отличить от игровых и к ним применили бы чужие опкоды.
+    pub fn stream(&self) -> StreamKind {
+        if self.pkt_flags & ghostline_proto::PKT_AUTH_STREAM != 0 {
+            StreamKind::Login
+        } else {
+            StreamKind::Game
         }
     }
 }
@@ -248,6 +263,18 @@ pub fn account_publish(total: usize, delivered: usize, write_failed: bool) -> Pu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_flag_marks_login_stream() {
+        let game = ObservedPacket::new(0, ghostline_proto::PKT_DECRYPTED, vec![3, 0, 1]);
+        assert_eq!(game.stream(), StreamKind::Game);
+        let auth = ObservedPacket::new(
+            0,
+            ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+            vec![3, 0, 1],
+        );
+        assert_eq!(auth.stream(), StreamKind::Login);
+    }
 
     #[test]
     fn ring_preserves_order_and_drains_bounded() {

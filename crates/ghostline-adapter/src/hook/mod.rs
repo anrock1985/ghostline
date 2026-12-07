@@ -78,7 +78,7 @@ pub fn encode_jmp_rel32(from: usize, to: usize) -> [u8; 5] {
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{HookError, InlineHook, ThunkHook};
+pub use win::{HookError, InlineHook, SlotHook, ThunkHook};
 
 #[cfg(test)]
 mod tests {

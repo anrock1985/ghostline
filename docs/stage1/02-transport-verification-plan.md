@@ -73,7 +73,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | P7 | `event_seq` используется только для `WindowEvent`; для пакетных событий не реализован | `adapter/lib.rs:190-203`, `INVARIANTS.md:9` | ! [`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) не покрывает пакетный поток |
 | P8 | Нет обработки `ERROR_MORE_DATA` для чтения больше буфера | `adapter/lib.rs:207-227` | ! |
 | P9 | Нет политики `FLAG_TRUNCATED` для пакета > `65520` | `adapter/lib.rs`, `proto/lib.rs:13-14` | ✘ |
-| P10 | Pipe создаётся без явного ACL, без `PIPE_REJECT_REMOTE_CLIENTS` и `FILE_FLAG_FIRST_PIPE_INSTANCE` | `adapter/lib.rs:131-142` | ! Регрессия относительно проверенного этапа 0 (`archive/stage0/rust/adapter.rs:186-232`) |
+| P10 | Pipe создаётся без явного ACL, без `PIPE_REJECT_REMOTE_CLIENTS` и `FILE_FLAG_FIRST_PIPE_INSTANCE` | `adapter/lib.rs:131-142` | ! Регрессия относительно проверенного этапа 0 (архивный `stage0/rust/adapter.rs`, исключён; исходники — в истории Git) |
 | P11 | `Error` при ошибке декодирования имеет `related_seq=0` | `adapter/lib.rs:237-244` | ! Невозможно сопоставить с запросом |
 | P12 | `SendPacket` всегда `CapabilityNotSupported`, шва для бэкенда нет | `adapter/lib.rs:290-294` | ✘ Ожидаемо для этапа 0, но блокирует проверку |
 
@@ -178,7 +178,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 
 1. **Overlapped I/O вместо `PIPE_NOWAIT`.** `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED`, `PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS`, один экземпляр. Ожидание — `WaitForMultipleObjects` на `ov.hEvent`, `stop_event` и ready-событии. Polling `sleep` убрать.
 2. **Два потока.** Reader: `ConnectNamedPipe` (overlapped), затем цикл `ReadFile` + `GetOverlappedResult`, декодирование, маршрутизация. Writer: приоритетная очередь ответов, затем очередь событий; `WriteFile` + `GetOverlappedResult`, при неполной записи — повтор, при разрыве — `DisconnectNamedPipe` и инкремент `generation` на следующем подключении.
-3. **ACL и anti-hijack.** `SECURITY_ATTRIBUTES` с `D:P(A;;GA;;;OW)(A;;GA;;;SY)`, `FILE_FLAG_FIRST_PIPE_INSTANCE`. На стороне probe — `GetNamedPipeServerProcessId` и сверка с целевым PID (готовый приём: `archive/stage0/rust/ig.rs:128-170`).
+3. **ACL и anti-hijack.** `SECURITY_ATTRIBUTES` с `D:P(A;;GA;;;OW)(A;;GA;;;SY)`, `FILE_FLAG_FIRST_PIPE_INSTANCE`. На стороне probe — `GetNamedPipeServerProcessId` и сверка с целевым PID (приём был отработан в архивном `stage0/rust/ig.rs`, исключён; исходники — в истории Git).
 4. **Единая нумерация событий.** Ввести `EventBus::publish(msg)`:
    - берёт `event_seq = ++counter`;
    - кодирует `msg.encode_frame(0, event_seq)`;

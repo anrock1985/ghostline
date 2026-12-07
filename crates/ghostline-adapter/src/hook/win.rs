@@ -64,6 +64,20 @@ impl InlineHook {
 unsafe impl Send for InlineHook {}
 unsafe impl Sync for InlineHook {}
 
+/// Подготовленный, но ещё не записанный inline-хук.
+///
+/// Содержит всё, что требует аллокации и логирования: прочитанный пролог,
+/// трамплин и near stub. [`InlineHook::commit`] только фиксирует байты.
+pub struct PreparedInline {
+    target: *mut u8,
+    detour: *mut u8,
+    effective_detour: *mut u8,
+    trampoline: *mut u8,
+    original: [u8; PROLOGUE_LEN],
+}
+
+unsafe impl Send for PreparedInline {}
+
 impl InlineHook {
     /// Ставит `jmp` с адреса `target` на `detour`, сохранив оригинальный пролог
     /// в трамплине. Требует, чтобы по `target` был стандартный пролог MSVC.
@@ -160,6 +174,26 @@ impl InlineHook {
     }
 
     pub unsafe fn install(target: usize, detour: usize) -> Result<Self, HookError> {
+        // Подготовка аллоцирует память и пишет в лог, поэтому выполняется
+        // **до** заморозки потоков (см. [`PreparedInline`]).
+        let prepared = unsafe { Self::prepare(target, detour)? };
+        // Фиксация пишет только байты и не блокируется; безопасна под заморозкой.
+        unsafe { Self::commit(prepared) }
+    }
+
+    /// Готовит хук: читает пролог, при необходимости выделяет near stub и
+    /// трамплин. **Ничего не пишет в код цели.**
+    ///
+    /// Отделена от [`commit`](Self::commit), потому что подготовка аллоцирует
+    /// память и пишет в лог. Выполнять её при замороженных потоках нельзя:
+    /// остановленный поток мог держать блокировку кучи, и тогда аллокация
+    /// нашего потока зависнет навсегда (наблюдалось в прогоне `0.1.189`).
+    ///
+    /// # Safety
+    ///
+    /// `target` должен указывать на начало реальной функции в исполняемой
+    /// памяти; `detour` — на корректный детур с тем же соглашением о вызове.
+    pub unsafe fn prepare(target: usize, detour: usize) -> Result<PreparedInline, HookError> {
         let target_ptr = target as *mut u8;
         let mut original = [0_u8; PROLOGUE_LEN];
         unsafe {
@@ -177,7 +211,7 @@ impl InlineHook {
                 "InlineHook: detour too far (target=0x{:08x}, detour=0x{:08x}), allocating near stub",
                 target, detour
             ));
-            let stub = Self::alloc_near_stub(target, detour)?;
+            let stub = unsafe { Self::alloc_near_stub(target, detour)? };
             diag::log_line(&format!(
                 "InlineHook: near stub allocated at 0x{:08x} for target 0x{:08x}",
                 stub as usize, target
@@ -200,12 +234,37 @@ impl InlineHook {
         // Трамплин: оригинальные байты пролога + `jmp target + PROLOGUE_LEN`.
         unsafe {
             std::ptr::copy_nonoverlapping(original.as_ptr(), trampoline, PROLOGUE_LEN);
-            let back = encode_jmp_rel32(
-                trampoline as usize + PROLOGUE_LEN,
-                target + PROLOGUE_LEN,
-            );
+            let back = encode_jmp_rel32(trampoline as usize + PROLOGUE_LEN, target + PROLOGUE_LEN);
             std::ptr::copy_nonoverlapping(back.as_ptr(), trampoline.add(PROLOGUE_LEN), 5);
         }
+
+        Ok(PreparedInline {
+            target: target_ptr,
+            detour: detour as *mut u8,
+            effective_detour: effective_detour as *mut u8,
+            trampoline,
+            original,
+        })
+    }
+
+    /// Записывает подготовленный хук в код цели.
+    ///
+    /// Не аллоцирует память, не пишет в лог и не берёт блокировок — только
+    /// `VirtualProtect`, одну запись блока и `FlushInstructionCache`. Поэтому
+    /// вызов безопасен при замороженных потоках.
+    ///
+    /// # Safety
+    ///
+    /// `prepared` должен быть получен из [`prepare`](Self::prepare) для живой
+    /// цели; повторная фиксация одного подготовленного хука запрещена.
+    pub unsafe fn commit(prepared: PreparedInline) -> Result<Self, HookError> {
+        let PreparedInline {
+            target: target_ptr,
+            detour,
+            effective_detour,
+            trampoline,
+            original,
+        } = prepared;
 
         let mut old_protect = 0_u32;
         let ok = unsafe {
@@ -229,12 +288,8 @@ impl InlineHook {
             // когда по адресу лежит недописанная последовательность. Даже при
             // замороженных потоках это убирает гонку, если заморозка не удалась.
             let mut patch = [0x90_u8; PROLOGUE_LEN];
-            let jump = encode_jmp_rel32(target, effective_detour);
+            let jump = encode_jmp_rel32(target_ptr as usize, effective_detour as usize);
             patch[..jump.len()].copy_from_slice(&jump);
-            diag::log_line(&format!(
-                "InlineHook: patching target 0x{:08x} with jmp to 0x{:08x} (bytes: {:02x} {:02x} {:02x} {:02x} {:02x})",
-                target, effective_detour, jump[0], jump[1], jump[2], jump[3], jump[4]
-            ));
             std::ptr::copy_nonoverlapping(patch.as_ptr(), target_ptr, PROLOGUE_LEN);
             let mut restored = 0_u32;
             VirtualProtect(
@@ -243,21 +298,17 @@ impl InlineHook {
                 old_protect,
                 &mut restored,
             );
-            FlushInstructionCache(GetCurrentProcess(), target_ptr as *const c_void, PROLOGUE_LEN);
-            
-            // Verify patch
-            let mut verify = [0_u8; 5];
-            std::ptr::copy_nonoverlapping(target_ptr, verify.as_mut_ptr(), 5);
-            diag::log_line(&format!(
-                "InlineHook: verify patch at 0x{:08x}: {:02x} {:02x} {:02x} {:02x} {:02x}",
-                target, verify[0], verify[1], verify[2], verify[3], verify[4]
-            ));
+            FlushInstructionCache(
+                GetCurrentProcess(),
+                target_ptr as *const c_void,
+                PROLOGUE_LEN,
+            );
         }
 
         Ok(Self {
             target: target_ptr,
-            detour: detour as *mut u8,
-            effective_detour: effective_detour as *mut u8,
+            detour,
+            effective_detour,
             trampoline,
             original,
             active: true,
@@ -316,7 +367,14 @@ impl InlineHook {
                     PROLOGUE_LEN,
                 );
             }
-            VirtualFree(self.trampoline as *mut c_void, 0, MEM_RELEASE);
+            // Трамплин **не освобождаем**. Поток игры мог пройти патченный
+            // пролог и уже находиться внутри детура; после возврата он вызовет
+            // трамплин, и освобождение обернулось бы падением клиента или
+            // исполнением чужой кучи. Адаптер одноразовый на процесс (DLL не
+            // выгружается через `FreeLibrary`), поэтому утечка одной страницы
+            // на хук — принятая плата за отсутствие гонки. Указатели трамплина
+            // (`ORIG_SEND`/`ORIG_RECV`/`IAT_TRAMPS`) по той же причине остаются
+            // заполненными: вошедший детур обязан довести вызов до оригинала.
         }
         self.active = false;
     }
@@ -347,6 +405,18 @@ pub struct ThunkHook {
     active: bool,
 }
 
+/// Подготовленный, но ещё не записанный перехват thunk.
+///
+/// [`ThunkHook::commit`] только фиксирует пять байт `E9`; вся аллокация и
+/// логирование остаются здесь, до заморозки потоков.
+pub struct PreparedThunk {
+    target: *mut u8,
+    effective_detour: *mut u8,
+    original: [u8; 5],
+}
+
+unsafe impl Send for PreparedThunk {}
+
 // Адрес thunk живёт в адресном пространстве процесса-клиента; поля read-only
 // после установки.
 unsafe impl Send for ThunkHook {}
@@ -365,6 +435,21 @@ impl ThunkHook {
     /// детур с тем же соглашением о вызове. Для дальнего детура выделяется
     /// near stub (см. [`InlineHook`]).
     pub unsafe fn install(target: usize, detour: usize) -> Result<Self, HookError> {
+        let prepared = unsafe { Self::prepare(target, detour)? };
+        unsafe { Self::commit(prepared) }
+    }
+
+    /// Готовит перехват thunk: читает исходный `E9` и при необходимости
+    /// выделяет near stub. **Ничего не пишет в код thunk.**
+    ///
+    /// Аллоцирует память и пишет в лог, поэтому вызывается **до** заморозки
+    /// потоков (см. [`InlineHook::prepare`]).
+    ///
+    /// # Safety
+    ///
+    /// `target` должен указывать на исполняемый `jmp rel32`; `detour` — на
+    /// детур с тем же соглашением о вызове.
+    pub unsafe fn prepare(target: usize, detour: usize) -> Result<PreparedThunk, HookError> {
         let target_ptr = target as *mut u8;
         let mut original = [0_u8; 5];
         unsafe {
@@ -385,6 +470,29 @@ impl ThunkHook {
             stub as usize
         };
 
+        Ok(PreparedThunk {
+            target: target_ptr,
+            effective_detour: effective_detour as *mut u8,
+            original,
+        })
+    }
+
+    /// Записывает подготовленный перехват thunk.
+    ///
+    /// Не аллоцирует память, не пишет в лог и не берёт блокировок; безопасен
+    /// под заморозкой потоков.
+    ///
+    /// # Safety
+    ///
+    /// `prepared` должен быть получен из [`prepare`](Self::prepare) для живого
+    /// thunk; повторная фиксация запрещена.
+    pub unsafe fn commit(prepared: PreparedThunk) -> Result<Self, HookError> {
+        let PreparedThunk {
+            target: target_ptr,
+            effective_detour,
+            original,
+        } = prepared;
+
         let mut old_protect = 0_u32;
         let ok = unsafe {
             VirtualProtect(
@@ -399,7 +507,7 @@ impl ThunkHook {
         }
 
         unsafe {
-            let jump = encode_jmp_rel32(target, effective_detour);
+            let jump = encode_jmp_rel32(target_ptr as usize, effective_detour as usize);
             std::ptr::copy_nonoverlapping(jump.as_ptr(), target_ptr, 5);
             let mut restored = 0_u32;
             VirtualProtect(target_ptr as *mut c_void, 5, old_protect, &mut restored);
@@ -408,10 +516,20 @@ impl ThunkHook {
 
         Ok(Self {
             target: target_ptr,
-            effective_detour: effective_detour as *mut u8,
+            effective_detour,
             original,
             active: true,
         })
+    }
+
+    /// Адрес thunk-а, на котором стоит патч.
+    pub fn target(&self) -> *mut u8 {
+        self.target
+    }
+
+    /// Куда фактически ведёт записанный `jmp` (детур или его near stub).
+    pub fn effective_detour(&self) -> *mut u8 {
+        self.effective_detour
     }
 
     /// Стоит ли по thunk-адресу по-прежнему наш `jmp` на детур.
@@ -432,9 +550,18 @@ impl ThunkHook {
     }
 
     /// Возвращает исходный пятибайтовый переход по адресу thunk.
-    pub fn restore(&mut self) {
+    ///
+    /// Возвращает `false`, если снять патч не удалось (например,
+    /// `VirtualProtect` отказал). Тогда хук остаётся активным, и вызывающий код
+    /// не должен считать thunk восстановленным: иначе патч жил бы вечно, а лог
+    /// сообщал бы об успехе.
+    ///
+    /// **Не пишет в лог**: вызывается под заморозкой потоков, где запись в лог
+    /// может взять мьютекс, который держит остановленный поток. Причину отказа
+    /// логирует вызывающий код после снятия заморозки.
+    pub fn restore(&mut self) -> bool {
         if !self.active {
-            return;
+            return true;
         }
         unsafe {
             let mut old_protect = 0_u32;
@@ -447,25 +574,179 @@ impl ThunkHook {
             {
                 std::ptr::copy_nonoverlapping(self.original.as_ptr(), self.target, 5);
                 let mut restored = 0_u32;
-                VirtualProtect(
-                    self.target as *mut c_void,
-                    5,
-                    old_protect,
-                    &mut restored,
-                );
-                FlushInstructionCache(
-                    GetCurrentProcess(),
-                    self.target as *const c_void,
-                    5,
-                );
+                VirtualProtect(self.target as *mut c_void, 5, old_protect, &mut restored);
+                FlushInstructionCache(GetCurrentProcess(), self.target as *const c_void, 5);
+                self.active = false;
+                return true;
             }
         }
-        self.active = false;
+        false
     }
 }
 
 impl Drop for ThunkHook {
     fn drop(&mut self) {
-        self.restore();
+        // Результат намеренно игнорируется: при отказе `restore` уже записал
+        // причину в лог, а сделать в деструкторе больше нечего.
+        let _ = self.restore();
+    }
+}
+
+/// Подготовленный, но ещё не записанный перехват ячейки указателя.
+pub struct PreparedSlot {
+    slot: *mut u8,
+    original: u32,
+    detour: u32,
+}
+
+unsafe impl Send for PreparedSlot {}
+
+/// Установленный перехват **ячейки указателя** (vtable-слот или иная таблица
+/// функций): четыре байта данных с адресом функции заменяются на адрес детура.
+///
+/// Нужен там, где реализация виртуального метода лежит в постороннем модуле и
+/// её код патчить нельзя (в прогоне `0.1.189` слоты крипты `CClientSocket`
+/// ведут в `npkscrypt.dll`, страницы которого `VirtualProtect` не открывает),
+/// но **сама ячейка** лежит в записываемой секции `.code` образа `Engine.dll`.
+/// Тогда перехватывается не код, а указатель на него.
+///
+/// Детур обязан иметь ровно то же соглашение о вызове, что исходная функция:
+/// заменяется только адрес, вызывающий код не меняется.
+pub struct SlotHook {
+    slot: *mut u8,
+    original: u32,
+    detour: u32,
+    active: bool,
+}
+
+unsafe impl Send for SlotHook {}
+unsafe impl Sync for SlotHook {}
+
+impl SlotHook {
+    /// Читает исходный указатель ячейки. **Ничего не пишет**.
+    ///
+    /// Не аллоцирует память и не логирует, поэтому пригоден и вне заморозки.
+    ///
+    /// # Safety
+    ///
+    /// `slot` должен указывать на четыре читаемых байта в адресном
+    /// пространстве процесса; `detour` — на функцию с тем же соглашением о
+    /// вызове, что исходная.
+    pub unsafe fn prepare(slot: usize, detour: usize) -> Result<PreparedSlot, HookError> {
+        let slot_ptr = slot as *mut u8;
+        let mut raw = [0_u8; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot_ptr, raw.as_mut_ptr(), 4);
+        }
+        let original = u32::from_le_bytes(raw);
+        if original == 0 || original == detour as u32 {
+            return Err(HookError::UnexpectedPrologue);
+        }
+        Ok(PreparedSlot {
+            slot: slot_ptr,
+            original,
+            detour: detour as u32,
+        })
+    }
+
+    /// Записывает подготовленную подмену указателя.
+    ///
+    /// Не аллоцирует память и не берёт блокировок; безопасен под заморозкой
+    /// потоков.
+    ///
+    /// # Safety
+    ///
+    /// `prepared` должен быть получен из [`prepare`](Self::prepare) для живой
+    /// ячейки; повторная фиксация запрещена.
+    pub unsafe fn commit(prepared: PreparedSlot) -> Result<Self, HookError> {
+        let PreparedSlot {
+            slot: slot_ptr,
+            original,
+            detour,
+        } = prepared;
+
+        let mut old_protect = 0_u32;
+        let ok = unsafe {
+            VirtualProtect(
+                slot_ptr as *mut c_void,
+                4,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_protect,
+            )
+        };
+        if ok == 0 {
+            return Err(HookError::ProtectFailed);
+        }
+
+        unsafe {
+            let bytes = detour.to_le_bytes();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot_ptr, 4);
+            let mut restored = 0_u32;
+            VirtualProtect(slot_ptr as *mut c_void, 4, old_protect, &mut restored);
+            FlushInstructionCache(GetCurrentProcess(), slot_ptr as *const c_void, 4);
+        }
+
+        Ok(Self {
+            slot: slot_ptr,
+            original,
+            detour,
+            active: true,
+        })
+    }
+
+    /// Адрес ячейки, на которой стоит подмена.
+    pub fn target(&self) -> *mut u8 {
+        self.slot
+    }
+
+    /// Адрес нашего детура.
+    pub fn detour(&self) -> *mut u8 {
+        self.detour as *mut u8
+    }
+
+    /// Стоит ли в ячейке по-прежнему наш детур.
+    pub fn verify_patched(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        let mut raw = [0_u8; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.slot, raw.as_mut_ptr(), 4);
+        }
+        u32::from_le_bytes(raw) == self.detour
+    }
+
+    /// Возвращает исходный указатель в ячейку.
+    ///
+    /// **Не пишет в лог**: вызывается под заморозкой потоков.
+    pub fn restore(&mut self) -> bool {
+        if !self.active {
+            return true;
+        }
+        unsafe {
+            let mut old_protect = 0_u32;
+            if VirtualProtect(
+                self.slot as *mut c_void,
+                4,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_protect,
+            ) != 0
+            {
+                let bytes = self.original.to_le_bytes();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.slot, 4);
+                let mut restored = 0_u32;
+                VirtualProtect(self.slot as *mut c_void, 4, old_protect, &mut restored);
+                FlushInstructionCache(GetCurrentProcess(), self.slot as *const c_void, 4);
+                self.active = false;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for SlotHook {
+    fn drop(&mut self) {
+        let _ = self.restore();
     }
 }

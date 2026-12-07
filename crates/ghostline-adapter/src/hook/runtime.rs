@@ -16,32 +16,32 @@
 //!
 //! - Адресация тел (`база + RVA`) и вывод базы из IAT — по подтверждённым
 //!   данным (`docs/stage1/07-static-results.md` §7.3, `09` §4.9).
-//! - Приём: `ReceivedRawPacket(void*, int)` получает явные `(data, len)`, поэтому
-//!   байты снимаются напрямую. **Но** не подтверждено, приходит ли туда уже
-//!   расшифрованный текст (`ls-x10-hooks.md` T2б) — это выяснит первый живой
-//!   прогон; пока фиксируем байты как есть.
-//! - Отправка: раскладка `FOutBunch` **не снята** (`ls-x10-hooks.md` T2а).
-//!   Поэтому детур отправки пока только считает попадания (доказывает, что
-//!   адрес верен и внутренние вызовы идут в тело). Чтение plaintext добавим
-//!   после подтверждения раскладки.
+//! - Приём: открытый текст снимает **обёртка обработчика `+0x74`** после
+//!   возврата реального тела — путь не зависит от того, где реализована крипта
+//!   (`docs/stage1/14-decrypted-capture.md` §6).
+//! - Отправка: код шифра живёт в чужом модуле, поэтому перехватывается не код,
+//!   а **ячейка vtable `+0x78`**; детур копирует тело до шифрования
+//!   (`docs/stage1/14-decrypted-capture.md` §7).
+//! - Функциональные хуки `ReceivedRawPacket`/`SendRawBunch` на этой сборке не
+//!   вызываются: их счётчики остаются нулевыми, и это норма.
 
 use super::debug::{
-    ChainCapture, DebugState, Direction, RECV_PROBE_AUTH, RECV_PROBE_CAPTURE_BODY,
-    RECV_PROBE_CLIENT, RECV_PROBE_BLOWFISH_STATE_LEN, RECV_PROBE_KEY_LEN, RecvProbeCapture,
+    ChainCapture, DebugState, Direction, RECV_PROBE_AUTH, RECV_PROBE_BLOWFISH_STATE_LEN,
+    RECV_PROBE_CAPTURE_BODY, RECV_PROBE_CLIENT, RECV_PROBE_KEY_LEN, RecvProbeCapture,
 };
 use super::engine::{
     AUTH_CRYPT_STATE_OFFSET, BODY_PROBES, CLIENT_CRYPT_KEY_OFFSET, CRYPTO_ENABLED_OFFSET,
-    ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA, L2_IAT_SLOT1_RVA,
-    CryptSlotAction, VTABLE_AUTH_SOCKET, VTABLE_CLIENT_SOCKET, VTABLE_DUMMY_SOCKET, body_address,
-    engine_base_from_iat, looks_like_body, resolve_crypt_slot,
+    CryptThunkSource, ENGINE_IMAGE_SIZE, EngineLayout, EngineRvas, L2_IAT_SLOT0_RVA,
+    L2_IAT_SLOT1_RVA, VTABLE_AUTH_SOCKET, VTABLE_CLIENT_SOCKET, VTABLE_DUMMY_SOCKET, body_address,
+    engine_base_from_iat, looks_like_body, resolve_crypt_thunk_source,
 };
-use super::scanner::{ScanResult, learn_signature_from_backward_scan};
-use super::signature_cache::SignatureCache;
-use super::signature_debug::find_function_entry_backward_default;
 use super::events::{ObservedPacket, PacketRing};
 use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value, import_slots};
 use super::packet;
-use super::{InlineHook, ThunkHook, HookError, PROLOGUE_LEN, encode_jmp_rel32};
+use super::scanner::{ScanResult, learn_signature_from_backward_scan};
+use super::signature_cache::SignatureCache;
+use super::signature_debug::find_function_entry_backward_default;
+use super::{HookError, InlineHook, PROLOGUE_LEN, SlotHook, ThunkHook, encode_jmp_rel32};
 use crate::backend;
 use crate::diag;
 use ghostline_proto::PKT_DECRYPTED;
@@ -90,7 +90,9 @@ impl OutPacketRing {
 
     fn init(&mut self, capacity: usize) {
         let layout = std::alloc::Layout::array::<OutPacketMeta>(capacity).unwrap();
-        self.buffer = std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) as *mut OutPacketMeta }).unwrap();
+        self.buffer =
+            std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) as *mut OutPacketMeta })
+                .unwrap();
         self.mask = capacity - 1;
         self.head.store(0, Ordering::Relaxed);
         self.tail.store(0, Ordering::Relaxed);
@@ -135,6 +137,60 @@ fn out_packet_ring() -> &'static OutPacketRing {
 /// Background thread handle for OUT packet publishing.
 static OUT_PUBLISHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
+/// Потоки адаптера, которые [`ThreadFreezer`] обязан **не** усыплять.
+///
+/// Заморозка патчей останавливает все прочие потоки `l2.exe`. Собственные
+/// фоновые потоки адаптера (обслуживание pipe, публикация OUT, страж хуков)
+/// исполняют **наш** код, а не код движка, поэтому их остановка не нужна и
+/// опасна: остановленный посреди `diag::log_line` поток держит мьютекс лога, и
+/// следующий `log_line` под заморозкой зависает навсегда. Именно это
+/// оборвало прогон `0.1.189` — лог остановился ровно на входе в заморозку.
+///
+/// Поток установки/снятия хуков исключается отдельно как текущий; здесь
+/// регистрируются остальные. Записи без блокировок: `tid` пишется один раз при
+/// старте потока, чтение — атомарное.
+const MAX_OWN_THREADS: usize = 8;
+static OWN_THREAD_IDS: [AtomicU32; MAX_OWN_THREADS] =
+    [const { AtomicU32::new(0) }; MAX_OWN_THREADS];
+
+/// Регистрирует текущий поток как «свой», чтобы заморозка его пропускала.
+pub fn register_own_thread() {
+    let tid = unsafe { GetCurrentThreadId() };
+    for slot in OWN_THREAD_IDS.iter() {
+        if slot
+            .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Принадлежит ли `tid` потоку адаптера.
+fn is_own_thread(tid: u32) -> bool {
+    OWN_THREAD_IDS
+        .iter()
+        .any(|slot| slot.load(Ordering::SeqCst) == tid)
+}
+
+/// Признак активной заморозки игровых потоков.
+///
+/// Пока он ненулевой, собственные фоновые потоки адаптера обязаны **не
+/// касаться кучи**: остановленный игровой поток может держать блокировку
+/// аллокатора, и любая аллокация нашего потока встанет навсегда. Поэтому
+/// циклы обслуживания pipe, публикации OUT и стража хуков вызывают
+/// [`wait_while_frozen`] и пережидают окно патча.
+static FREEZE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Пережидает окно заморозки потоков, не трогая кучу.
+///
+/// Вызывать в начале каждой итерации собственного фонового цикла адаптера.
+pub fn wait_while_frozen() {
+    while FREEZE_ACTIVE.load(Ordering::SeqCst) != 0 {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
 /// Start background thread that drains OUT_PACKET_RING and publishes to OUT ring.
 fn start_out_publisher() {
     let mut guard = OUT_PUBLISHER_THREAD.lock().unwrap();
@@ -142,9 +198,12 @@ fn start_out_publisher() {
         return;
     }
     let handle = std::thread::spawn(|| {
+        register_own_thread();
         let ring = out_packet_ring();
         let mut last_wake = std::time::Instant::now();
         loop {
+            // Окно патча: не трогаем кучу, пока игровые потоки остановлены.
+            wait_while_frozen();
             // Drain available packets
             while let Some(meta) = ring.pop() {
                 if !meta.buf_ptr.is_null() && meta.len > 0 && meta.len <= 0xFFFF {
@@ -154,7 +213,9 @@ fn start_out_publisher() {
                             u16::from_le_bytes([*meta.buf_ptr, *meta.buf_ptr.add(1)]) as usize
                         };
                         if declared_len == meta.len as usize {
-                            let chunk = unsafe { std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize) };
+                            let chunk = unsafe {
+                                std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize)
+                            };
                             publish_socket_chunk(Direction::Out, chunk);
                         }
                     }
@@ -361,6 +422,43 @@ static GAMECRYPT_ENCRYPT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static RECV_PROBE_CLIENT_BODY: AtomicUsize = AtomicUsize::new(0);
 static RECV_PROBE_AUTH_BODY: AtomicUsize = AtomicUsize::new(0);
 
+/// Активна ли обёртка **клиентского** обработчика `+0x74`, публикующая
+/// открытый кадр.
+///
+/// Если да, IAT-путь перестаёт публиковать IN-кадры: они пришли бы в Pipe
+/// дважды — сначала зашифрованными с сокетного слоя, потом открытыми из
+/// обёртки. Флаг ставится после **первой успешной публикации** обёртки, а не
+/// при установке хука: пока обёртка не доказала, что стоит на живом пути,
+/// сокетный слой остаётся страховкой. Снимается при восстановлении хуков.
+static RECV_PLAINTEXT_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Активен ли детур шифра, публикующий открытый OUT.
+///
+/// Симметричен [`RECV_PLAINTEXT_ACTIVE`]: пока шифр-хук (thunk или ячейка
+/// vtable) не опубликовал ни одного открытого кадра, сокетный слой публикует
+/// OUT зашифрованным — это страховка, ведь код крипты может жить в чужом
+/// модуле и хук может не встать. После первой успешной публикации открытого
+/// OUT сокетный слой перестаёт дублировать те же байты шифртекстом. Флаг
+/// ставится только у клиентского пути отправки.
+static SEND_PLAINTEXT_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Адрес thunk и эффективный детур установленной клиентской обёртки `+0x74`.
+///
+/// Нужны стражу: он перепроверяет, жив ли патч и указывает ли живой слот
+/// vtable всё ещё на этот thunk. Если обёртка перестала вызываться, а мьют
+/// [`RECV_PLAINTEXT_ACTIVE`] остался, IN исчез бы совсем при живом клиенте.
+static RECV_CLIENT_HOOK_TARGET: AtomicUsize = AtomicUsize::new(0);
+static RECV_CLIENT_HOOK_DETOUR: AtomicUsize = AtomicUsize::new(0);
+
+/// Адрес ячейки `CClientSocket+0x78` и наш детур шифра.
+///
+/// Нужны стражу: при потере подмены указателя (переподключение, повторная
+/// инициализация vtable клиентом) детур шифра перестаёт вызываться, а мьют
+/// [`SEND_PLAINTEXT_ACTIVE`] оставил бы OUT без данных вовсе. Страж снимает
+/// мьют и возвращает публикацию сокетным слоем.
+static SEND_SLOT_HOOK_TARGET: AtomicUsize = AtomicUsize::new(0);
+static SEND_SLOT_HOOK_DETOUR: AtomicUsize = AtomicUsize::new(0);
+
 /// Трамплины диагностических зондов тел `Engine.dll` (позиция — индекс в
 /// [`BODY_PROBES`]). Зонд попадает в `jmp dword ptr [BODY_TRAMPS + idx*4]`,
 /// поэтому таблица обязана жить всё время процесса.
@@ -401,9 +499,8 @@ extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
         if !buf_ptr.is_null() && len > 0 && len <= 0xFFFF && len >= packet::MIN_PACKET_LEN as u16 {
             // Проверяем объявленную длину
             if len >= 2 {
-                let declared_len = unsafe {
-                    u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u16
-                };
+                let declared_len =
+                    unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u16 };
                 if declared_len == len {
                     let meta = OutPacketMeta {
                         buf_ptr,
@@ -462,21 +559,25 @@ extern "C" fn record_body_probe_wsasend(index: usize, orig_esp: *const u32) {
         
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
-            let declared_len = unsafe {
-                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
-            };
-            if declared_len == first_buf_len {
+            let declared_len =
+                unsafe { u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32 };
+            if declared_len == first_buf_len && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
                 if let Some(ring) = RING_OUT.get() {
                     let tick = crate::hook::debug_logger::now_ms();
-                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let packet = unsafe {
+                        std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize)
+                    }
+                    .to_vec();
                     let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
                     diag::log_line(&format!(
-                        "body_probe_wsasend: published OUT len={}", first_buf_len
+                        "body_probe_wsasend: published OUT len={}",
+                        first_buf_len
                     ));
                 }
             } else {
                 diag::log_line(&format!(
-                    "body_probe_wsasend: length mismatch declared={} actual={}", declared_len, first_buf_len
+                    "body_probe_wsasend: length mismatch declared={} actual={}",
+                    declared_len, first_buf_len
                 ));
             }
         }
@@ -620,6 +721,16 @@ const IAT_PKT_FLAGS: u8 = 0;
 static IAT_ASSEMBLER_IN: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
 static IAT_ASSEMBLER_OUT: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
 
+/// Накопители открытого потока под обёрткой `+0x74` **не нужны**: обработчик
+/// получает ровно один кадр с его начала, а барьер `declared == len` уже стоит
+/// в [`publish_decrypted_packet`]. Второй, потоковый разбор того же буфера дал
+/// бы лишнее состояние, способное разойтись с публикатором.
+///
+/// Условие пересмотра: если в прогоне `plaintext_pub` окажется заметно меньше
+/// `recv probe client` при одном и том же числе пакетов, значит обработчик всё же
+/// получает склеенный буфер. Тогда нужен разбор потока, но **единственный** —
+/// отдельный накопитель на соединение и никакого «быстрого пути» рядом.
+
 /// По одному снятию цепочки на направление: путь стабилен, повторять не нужно.
 static CHAIN_CAPTURED_IN: AtomicU32 = AtomicU32::new(0);
 static CHAIN_CAPTURED_OUT: AtomicU32 = AtomicU32::new(0);
@@ -721,7 +832,10 @@ unsafe extern "C" fn iat_pre(kind: u32, esp: *const u32) {
 #[cfg(target_arch = "x86")]
 unsafe extern "C" fn iat_recv_post(received: i32, buf: *const u8) -> i32 {
     debug().record_iat_recv(received);
-    if received > 0 && !buf.is_null() {
+    // Когда работает обёртка `+0x74`, IN-кадры публикует она — уже открытыми.
+    // Сокетный слой здесь видел бы те же байты ещё зашифрованными, и в Pipe
+    // попали бы два кадра на один пакет.
+    if received > 0 && !buf.is_null() && RECV_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
         let chunk = unsafe { std::slice::from_raw_parts(buf, received as usize) };
         publish_socket_chunk(Direction::In, chunk);
     }
@@ -745,37 +859,24 @@ unsafe extern "C" fn iat_recv_post(received: i32, buf: *const u8) -> i32 {
 #[cfg(target_arch = "x86")]
 unsafe extern "C" fn iat_send_post(sent: i32, esp_ptr: *const u32) -> i32 {
     debug().record_iat_send(sent);
-    
-    // IMMEDIATE LOG at post-hook entry
-    diag::log_line(&format!(
-        "iat_send_post: ENTERED sent={} esp_ptr=0x{:08x}",
-        sent, esp_ptr as usize
-    ));
-    
+
     if sent > 0 && !esp_ptr.is_null() {
         // Читаем сохранённые buf и len со стека (esp_ptr указывает на return addr после send)
         // Порядок: len пушился ПЕРВЫМ, buf — ВТОРЫМ. После ret 16 стек: ret_addr, buf, len
         let buf_ptr = unsafe { *esp_ptr.add(1) } as *const u8;
         let len = unsafe { *esp_ptr.add(2) } as usize;
-        
-        diag::log_line(&format!(
-            "iat_send_post: buf_ptr=0x{:08x} len={} sent={}",
-            buf_ptr as usize, len, sent
-        ));
-        
+
+        // Лог только на аномалиях: это горячий путь отправки, а `diag::log_line`
+        // открывает и закрывает файл на каждом вызове. Сплошная запись здесь
+        // давала input lag и забивала лог одним и тем же.
         if !buf_ptr.is_null() && len > 0 && len <= 0xFFFF {
             // Валидация L2 пакета: объявленная длина должна совпадать
             if len >= 2 {
-                let declared_len = unsafe {
-                    u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as usize
-                };
+                let declared_len =
+                    unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as usize };
                 if declared_len == len {
                     let chunk = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
                     publish_socket_chunk(Direction::Out, chunk);
-                    diag::log_line(&format!(
-                        "iat_send_post: PUBLISHED OUT packet len={} buf=0x{:08x}",
-                        len, buf_ptr as usize
-                    ));
                 } else {
                     diag::log_line(&format!(
                         "iat_send_post: LENGTH MISMATCH declared={} actual={}",
@@ -821,7 +922,6 @@ fn capture_chain(direction: Direction, esp: *const u32) {
     }
 
     let mut frames = Vec::new();
-    let engine_end = base + ENGINE_IMAGE_SIZE;
 
     // Walk stack from esp upward: return addresses are at esp[0], esp[1], ...
     // but we need to skip the detour's own frame and find Engine.dll addresses.
@@ -829,14 +929,28 @@ fn capture_chain(direction: Direction, esp: *const u32) {
     // esp[0] = return address to Engine.dll (after call ws2_32!recv)
     // esp[1] = socket, esp[2] = buf, esp[3] = len, esp[4] = flags
     // Higher indices = caller's stack frames
-    
-    for index in 0..CHAIN_SCAN_WORDS {
-        let addr = unsafe { *esp.add(index) };
-        let rva = addr.wrapping_sub(base);
-        if (0x1000..ENGINE_IMAGE_SIZE).contains(&rva) {
-            frames.push(rva);
-            if frames.len() >= CHAIN_MAX_FRAMES {
+    //
+    // Слова выше `esp` могут выйти за зафиксированную страницу стека: вершина
+    // стека часто стоит у границы региона, и `esp + 4*128` попадает в
+    // незарезервированную память. Прямое чтение там давало `0xC0000005` и
+    // роняло клиент (прогон `0.1.188`, RVA `0xF0E0`). Поэтому граница
+    // читаемого региона запрашивается один раз, и съём останавливается на ней:
+    // уже собранные кадры ниже по стеку сохраняются.
+    let read_limit = readable_region_end(esp as usize)
+        .map(|region_end| region_end.saturating_sub(std::mem::size_of::<u32>()));
+    if let Some(read_limit) = read_limit {
+        for index in 0..CHAIN_SCAN_WORDS {
+            let word_addr = esp as usize + index * std::mem::size_of::<u32>();
+            if word_addr > read_limit {
                 break;
+            }
+            let addr = unsafe { *esp.add(index) };
+            let rva = addr.wrapping_sub(base);
+            if (0x1000..ENGINE_IMAGE_SIZE).contains(&rva) {
+                frames.push(rva);
+                if frames.len() >= CHAIN_MAX_FRAMES {
+                    break;
+                }
             }
         }
     }
@@ -857,6 +971,13 @@ fn capture_chain(direction: Direction, esp: *const u32) {
 /// пакеты. Кадры помечаются [`IAT_PKT_FLAGS`] (без `PKT_DECRYPTED`), чтобы
 /// потребитель не счёл шифртекст расшифрованным пакетом.
 fn publish_socket_chunk(direction: Direction, chunk: &[u8]) {
+    // Когда шифр-хук уже доказал, что публикует открытый OUT (через thunk или
+    // ячейку vtable), сокетный слой не дублирует те же байты шифртекстом.
+    // Проверка здесь, а не в каждом детуре: исходящих путей несколько
+    // (`send`/`sendto`, `WSASend`, `l2.exe`), и мьют обязан действовать для всех.
+    if direction == Direction::Out && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) != 0 {
+        return;
+    }
     let assembler = match direction {
         Direction::In => &IAT_ASSEMBLER_IN,
         Direction::Out => &IAT_ASSEMBLER_OUT,
@@ -891,89 +1012,153 @@ fn publish_socket_chunk(direction: Direction, chunk: &[u8]) {
 /// (GameCrypt получает ровно тело одного пакета), поэтому накопитель не нужен.
 /// Длина в префиксе не совпадает с фактической только при рассинхроне — такой
 /// пакет отбрасываем со счётчиком потерь.
-fn publish_decrypted_packet(direction: Direction, packet: Vec<u8>) {
-    if packet.len() < packet::MIN_PACKET_LEN {
+///
+/// Возвращает `true`, если пакет действительно попал в кольцо. Это нужно
+/// вызывающему, который по факту успешной публикации решает, можно ли отключить
+/// дублирующий путь.
+fn publish_decrypted_packet(direction: Direction, packet: Vec<u8>) -> bool {
+    publish_decrypted_packet_flagged(direction, packet, PKT_DECRYPTED)
+}
+
+/// То же, но с явными флагами: авторизационный путь помечает кадр
+/// [`ghostline_proto::PKT_AUTH_STREAM`], чтобы потребитель не применил игровые
+/// опкоды к login/char-select пакетам.
+fn publish_decrypted_packet_flagged(direction: Direction, packet: Vec<u8>, flags: u8) -> bool {
+    // Проверка кадра — та же, что перед постановкой исходящего пакета в очередь:
+    // одна реализация на все пути, чтобы правила не разошлись.
+    if packet::validate_outgoing(&packet).is_err() {
         debug().record_lost(direction);
-        return;
-    }
-    let declared = u16::from_le_bytes([packet[0], packet[1]]) as usize;
-    if declared != packet.len() {
-        debug().record_lost(direction);
-        return;
+        return false;
     }
     let Some(ring) = (match direction {
         Direction::In => RING_IN.get(),
         Direction::Out => RING_OUT.get(),
     }) else {
         debug().record_lost(direction);
-        return;
+        return false;
     };
-    if !ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet)) {
+    if ring.try_push(ObservedPacket::new(now_ms(), flags, packet)) {
+        true
+    } else {
         debug().record_lost(direction);
+        false
     }
 }
 
-/// Детур наблюдателя за обработчиком приёма `+0x74`.
+/// Детур обработчика приёма `+0x74`: снимает **готовый открытый** буфер.
 ///
 /// Обработчики `CClientSocket`/`CDummySocket` (`0x10420E60`) и `CAuthSocket`
 /// (`0x10402F50`) — это `thiscall`: `this` в `ecx`, аргументы `(buf, len)` на
-/// стеке, возврат `ret 8`. Поэтому детур не может быть обычной Rust-функцией:
-/// он обязан сохранить все регистры и флаги, сходить в наблюдатель, а затем
-/// **прыгнуть в тело**, которое само сделает `ret 8` вызывающему.
+/// стеке, возврат `ret 8`. Тело само расшифровывает `buf+2` на месте и только
+/// потом копирует байты в диспетчер пакетов, поэтому после его возврата в том
+/// же буфере лежит открытый текст.
 ///
-/// Раскладка стека после `pushfd`+`pushad` (по 4 байта на регистр): `[esp]=edi`,
-/// `[esp+4]=esi`, `[esp+8]=ebp`, `[esp+12]=esp`, `[esp+16]=ebx`, `[esp+20]=edx`,
-/// `[esp+24]=ecx` (здесь `this` для `thiscall`), `[esp+28]=eax`,
-/// `[esp+32]=eflags`, `[esp+36]=возврат, `[esp+40]=buf, `[esp+44]=len`.
+/// Обёртка выгодна тем, что **не зависит от реализации крипты**. Прогон
+/// `0.1.183` показал, что у `CClientSocket` слоты `+0x78`/`+0x7C` ведут в
+/// посторонний модуль (`0x0caba1c0`/`0x0caba1e0`), а не в файловые thunk'и
+/// `Engine.dll`, — поэтому хук на файловой крипте молчал при 107 вызовах
+/// обработчика. Сам же обработчик `+0x74` (слот `0x89e0`) файловый и живой,
+/// так что обёртка вокруг него видит открытые байты при любой крипте.
 ///
 /// # Как читать результат
 ///
-/// Клиентский путь (`0x10420E60`) сам зовёт слот `+0x7C` — наш GameCrypt-детур.
-/// Поэтому при живом клиентском пути счётчик `gamecrypt: decrypt=` обязан быть
-/// больше нуля. Если зонд `client` растёт, а GameCrypt молчит, значит флаг
-/// `[this+0x50BC]` у живого объекта равен нулю и крипта на этом соединении
-/// выключена — тогда шифртекста в буфере нет вовсе.
+/// Рост `recv probe: client` при растущем `published: IN` и нулевом
+/// `gamecrypt: decrypt` — норма для этого клиента: IN публикуется обёрткой
+/// обработчика, а не GameCrypt-хуком. Молчание `gamecrypt: decrypt` лишь
+/// означает, что крипта реализована вне `Engine.dll`.
 ///
-/// Авторизационный путь (`0x10402F50`) GameCrypt не зовёт: он идёт в `+0x84`,
-/// обёртку NewCrypt/Blowfish. Рост `auth` при молчащем GameCrypt — это и есть
-/// подтверждение Blowfish-пути.
+/// Возврат обёртки обязан быть `ret 8`: вызывающий код (`0x10420AE1`)
+/// не чистит стек сам. Это же делает и тело, которое она вызывает.
 #[cfg(target_arch = "x86")]
-macro_rules! recv_probe_detour {
-    ($name:ident, $path:expr, $body:ident) => {
-        #[unsafe(naked)]
-        #[allow(unsafe_op_in_unsafe_fn)]
-        extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "pushfd",
-                "pushad",
-                // Аргументы наблюдателя (cdecl, справа налево):
-                // len, buf, this, path.
-                "mov eax, [esp + 44]",   // len
-                "push eax",
-                "mov eax, [esp + 44]",   // buf (стек сдвинут на 4)
-                "push eax",
-                "mov eax, [esp + 32]",   // this (сохранённый ecx)
-                "push eax",
-                "push {path}",
-                "call {observe}",
-                "add esp, 16",
-                "popad",
-                "popfd",
-                // Тело обработчика вызывается напрямую: thunk уже перезаписан.
-                "jmp dword ptr [{body}]",
-                path = const $path,
-                observe = sym observe_recv_path,
-                body = sym $body,
-            );
-        }
-    };
+unsafe extern "thiscall" fn recv_client_detour(this: *mut c_void, buf: *mut u8, len: i32) {
+    observe_recv_path(RECV_PROBE_CLIENT as u32, this as usize, buf as usize, len);
+    let body = RECV_PROBE_CLIENT_BODY.load(Ordering::SeqCst);
+    // Без тела в буфере ещё шифртекст: публиковать его как открытый нельзя, и
+    // выключать сокетный путь тоже. Ноль здесь возможен только если установка
+    // хука не состоялась — тогда детура на живом пути и нет.
+    if body == 0 {
+        return;
+    }
+    let call: unsafe extern "thiscall" fn(*mut c_void, *mut u8, i32) =
+        unsafe { std::mem::transmute(body) };
+    unsafe { call(this, buf, len) };
+    publish_recv_plaintext(buf, len, true);
 }
 
+/// То же для авторизационного обработчика (`CAuthSocket`): NewCrypt/Blowfish.
 #[cfg(target_arch = "x86")]
-recv_probe_detour!(recv_probe_client_detour, RECV_PROBE_CLIENT, RECV_PROBE_CLIENT_BODY);
+unsafe extern "thiscall" fn recv_auth_detour(this: *mut c_void, buf: *mut u8, len: i32) {
+    observe_recv_path(RECV_PROBE_AUTH as u32, this as usize, buf as usize, len);
+    let body = RECV_PROBE_AUTH_BODY.load(Ordering::SeqCst);
+    // Как и в клиентской обёртке: без тела буфер не расшифрован.
+    if body == 0 {
+        return;
+    }
+    let call: unsafe extern "thiscall" fn(*mut c_void, *mut u8, i32) =
+        unsafe { std::mem::transmute(body) };
+    unsafe { call(this, buf, len) };
+    // Авторизационный путь игрового трафика не несёт: он не должен выключать
+    // публикацию IN сокетным слоем, иначе до первой клиентской публикации
+    // игровые кадры потерялись бы.
+    publish_recv_plaintext(buf, len, false);
+}
 
+/// Публикует кадр, который обработчик приёма уже расшифровал на месте.
+///
+/// Вызывается **после** тела `+0x74`, поэтому префикс длины и тело — открытые
+/// байты. Кадр публикуется целиком (`buf[0..len]`), без восстановления
+/// префикса: обработчик его не трогал, и лишнее перекладывание только дало бы
+/// шанс разойтись с объявленной длиной.
+///
+/// `game_stream` — это клиентский обработчик игрового соединения. Только он
+/// выключает публикацию IN сокетным слоем; авторизационный путь к игровому
+/// трафику отношения не имеет.
 #[cfg(target_arch = "x86")]
-recv_probe_detour!(recv_probe_auth_detour, RECV_PROBE_AUTH, RECV_PROBE_AUTH_BODY);
+fn publish_recv_plaintext(buf: *mut u8, len: i32, game_stream: bool) {
+    if buf.is_null() || len < 2 {
+        return;
+    }
+    let len = len as usize;
+    if len > packet::MAX_PACKET_LEN || !range_is_readable(buf as usize, len) {
+        debug().record_lost(Direction::In);
+        return;
+    }
+    // Обработчик `+0x74` получает ровно **один кадр с его начала**. Это следует
+    // из вызывающего кода: он копит байты в `+0x850`, читает двухбайтовый
+    // префикс в `+0x5BE8` (`0x10420B7F`/`0x10402D7C`) и вызывает обработчик
+    // только при равенстве накопленной длины объявленной
+    // (`0x10420AC0`/`0x10402D14`), передавая в стек именно `[this+0x5BE8]`.
+    // Значит накопитель потока здесь не нужен вовсе: буфер — это граница кадра,
+    // и межвызовного состояния разбора у этого пути быть не должно.
+    //
+    // Барьер против мусора — тот же, что у всех расшифрованных кадров:
+    // `publish_decrypted_packet_flagged` требует `declared == len` и отбрасывает
+    // кадр со счётчиком потерь. Поэтому второй проверки длины здесь нет.
+    let packet = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
+    // Авторизационное соединение идёт в тот же `RING_IN`, но это другой поток
+    // кадров: метка не даёт потребителю применить игровые опкоды к login.
+    let flags = if game_stream {
+        PKT_DECRYPTED
+    } else {
+        PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM
+    };
+    if publish_decrypted_packet_flagged(Direction::In, packet, flags) {
+        // Счётчик `plaintext_pub` — это доказательство работы **клиентской**
+        // обёртки: по нему решают, можно ли глушить сокетный слой. Кадры
+        // авторизационного сокета к игровому IN отношения не имеют и счётчик
+        // не увеличивают, иначе сломанная клиентская обёртка выглядела бы
+        // рабочей.
+        if game_stream {
+            debug().record_recv_probe_plaintext();
+            // Клиентская обёртка доказала, что стоит на живом пути, только если
+            // кадр действительно ушёл: лишь тогда сокетный слой перестаёт
+            // публиковать те же байты ещё зашифрованными. До первой удачной
+            // публикации оба пути работают параллельно, поэтому сбой обёртки не
+            // оставляет IN без данных вовсе.
+            RECV_PLAINTEXT_ACTIVE.store(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Наблюдатель вызова обработчика приёма: счётчики и первый снимок состояния
 /// крипты с шифртекстом.
@@ -1022,7 +1207,10 @@ extern "C" fn observe_recv_path(path: u32, this: usize, buf: usize, len: i32) {
         state_offset,
         vtable_slots: capture_vtable_slots(vtable),
         vtable_targets: capture_vtable_targets(vtable),
-        crypto_window: capture_window(this.wrapping_add(CRYPTO_WINDOW_START as usize), CRYPTO_WINDOW_LEN),
+        crypto_window: capture_window(
+            this.wrapping_add(CRYPTO_WINDOW_START as usize),
+            CRYPTO_WINDOW_LEN,
+        ),
         body_prologue: capture_body_prologue(path),
     });
 }
@@ -1101,7 +1289,11 @@ fn log_vtable_slots(label: &str, base: u32, vtable: usize) {
         .map(|slot| as_rva(*slot))
         .collect::<Vec<_>>()
         .join(" ");
-    let target_text = targets.iter().map(|target| as_rva(*target)).collect::<Vec<_>>().join(" ");
+    let target_text = targets
+        .iter()
+        .map(|target| as_rva(*target))
+        .collect::<Vec<_>>()
+        .join(" ");
     diag::log_line(&format!(
         "recv_probe {label}: vtable rva={:08x} slots(+70,+74,+78,+7c,+80,+84)=[{slot_text}] targets=[{target_text}]",
         (vtable as u32).wrapping_sub(base)
@@ -1115,13 +1307,13 @@ fn log_vtable_slots(label: &str, base: u32, vtable: usize) {
     let expected_thunk = base.wrapping_add(EngineRvas::GAMECRYPT_DECRYPT_THUNK);
     let expected_body = base.wrapping_add(EngineRvas::GAMECRYPT_DECRYPT_BODY);
     let verdict = if decrypt_slot == expected_thunk {
-        "thunk (хук сработает)"
+        "файловый thunk — хук на нём"
     } else if decrypt_slot == expected_body {
-        "напрямую в тело — thunk обойдён, нужен хук тела"
+        "прямо в тело — перехватывается живой слот"
     } else if decrypt_slot == 0 {
         "слот нечитаем"
     } else {
-        "ДРУГОЙ адрес — живая таблица подменена"
+        "чужой thunk — перехватывается живой слот"
     };
     diag::log_line(&format!(
         "recv_probe {label}: slot +0x7c -> rva={} (target rva={}) ; ждали thunk={:08x} body={:08x} ; вывод: {verdict}",
@@ -1140,7 +1332,11 @@ fn log_vtable_slots(label: &str, base: u32, vtable: usize) {
             if bytes.is_empty() {
                 "unreadable".to_owned()
             } else {
-                bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             }
         ));
     }
@@ -1205,7 +1401,8 @@ fn read_u32_checked(addr: usize) -> Option<u32> {
     Some(unsafe { std::ptr::read_unaligned(addr as *const u32) })
 }
 
-/// Детур GameCrypt-дешифра `Engine.dll`: stdcall `(u8* buf, u8* key, int len)`.
+/// Детур GameCrypt-дешифра `Engine.dll`: `thiscall`
+/// `(this, u8* buf, u8* key, int len)`.
 ///
 /// Порядок важен: сначала **вызываем оригинал** (он расшифровывает `buf` на
 /// месте и сдвигает счётчик в `key`), затем снимаем уже открытые байты и
@@ -1213,32 +1410,56 @@ fn read_u32_checked(addr: usize) -> Option<u32> {
 /// состояния клиента, а не восстанавливается догадками. В горячем пути только
 /// копия байтов и неблокирующий `try_push` (`INV-GL-11`).
 #[cfg(target_arch = "x86")]
-unsafe extern "stdcall" fn gamecrypt_decrypt_detour(buf: *mut u8, key: *mut u8, len: i32) {
+unsafe extern "thiscall" fn gamecrypt_decrypt_detour(
+    this: *mut c_void,
+    buf: *mut u8,
+    key: *mut u8,
+    len: i32,
+) {
     debug().record_gamecrypt(true);
     debug().record_gamecrypt_state(true, key);
     let orig = GAMECRYPT_DECRYPT_ORIG.load(Ordering::SeqCst);
-    if orig != 0 {
-        let call: unsafe extern "stdcall" fn(*mut u8, *mut u8, i32) =
-            unsafe { std::mem::transmute(orig) };
-        unsafe { call(buf, key, len) };
+    // Без оригинала байты остаются шифртекстом: публиковать их как открытые
+    // нельзя. Ноль возможен только при неудачной установке хука.
+    if orig == 0 {
+        return;
     }
-    capture_gamecrypt_plaintext(Direction::In, buf, len);
+    let call: unsafe extern "thiscall" fn(*mut c_void, *mut u8, *mut u8, i32) =
+        unsafe { std::mem::transmute(orig) };
+    unsafe { call(this, buf, key, len) };
+    // При работающей обёртке `+0x74` открытый кадр публикует она: там есть
+    // префикс длины и все байты пакета. GameCrypt видит только тело, поэтому
+    // остаётся запасным путём на случай, когда обёртка не встала.
+    //
+    // Флаг поднимает сама обёртка — уже после возврата из этого тела. Поэтому
+    // самый первый кадр после установки успевает уйти дважды (здесь и из
+    // обёртки). Это осознанный обмен: счётчик глубины понадобился бы в TLS, а
+    // ленивая инициализация TLS и возможная аллокация в потоке игры — худший
+    // риск, чем один дублирующий кадр, видимый по совпадению байтов.
+    if RECV_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
+        capture_gamecrypt_plaintext(Direction::In, buf, len);
+    }
 }
 
-/// Детур GameCrypt-шифра `Engine.dll`: та же сигнатура.
+/// Детур GameCrypt-шифра: та же сигнатура.
 ///
 /// Копируем **plaintext до вызова оригинала**, затем вызываем шифр (он
 /// перезапишет `buf` и сдвинет счётчик). Публикуем снятую копию.
 #[cfg(target_arch = "x86")]
-unsafe extern "stdcall" fn gamecrypt_encrypt_detour(buf: *mut u8, key: *mut u8, len: i32) {
+unsafe extern "thiscall" fn gamecrypt_encrypt_detour(
+    this: *mut c_void,
+    buf: *mut u8,
+    key: *mut u8,
+    len: i32,
+) {
     debug().record_gamecrypt(false);
     debug().record_gamecrypt_state(false, key);
     let plaintext = copy_plaintext(buf, len);
     let orig = GAMECRYPT_ENCRYPT_ORIG.load(Ordering::SeqCst);
     if orig != 0 {
-        let call: unsafe extern "stdcall" fn(*mut u8, *mut u8, i32) =
+        let call: unsafe extern "thiscall" fn(*mut c_void, *mut u8, *mut u8, i32) =
             unsafe { std::mem::transmute(orig) };
-        unsafe { call(buf, key, len) };
+        unsafe { call(this, buf, key, len) };
     }
     if let Some(plain_body) = plaintext {
         publish_decrypted_body(Direction::Out, plain_body);
@@ -1304,13 +1525,47 @@ fn range_is_readable(addr: usize, len: usize) -> bool {
         if !readable {
             return false;
         }
-        let region_end = info.base_address.saturating_add(info.region_size.max(0x1000));
+        let region_end = info
+            .base_address
+            .saturating_add(info.region_size.max(0x1000));
         if region_end <= cursor {
             return false;
         }
         cursor = region_end;
     }
     true
+}
+
+/// Верхняя граница региона, который можно читать сплошным куском от `addr`.
+///
+/// Возвращает `None`, если уже сам `addr` читать нельзя. Нужна там, где надо
+/// прочитать заранее неизвестное число слов (стек): один `VirtualQuery` даёт
+/// границу, дальше чтение ограничивается ею без запроса на каждое слово.
+#[cfg(target_arch = "x86")]
+fn readable_region_end(addr: usize) -> Option<usize> {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+    let written = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    if written == 0 || info.state != MEM_COMMIT || info.protect & PAGE_GUARD != 0 {
+        return None;
+    }
+    if info.protect & 0xFF & !PAGE_NOACCESS == 0 {
+        return None;
+    }
+    let region_end = info
+        .base_address
+        .saturating_add(info.region_size.max(0x1000));
+    if region_end <= addr {
+        return None;
+    }
+    Some(region_end)
 }
 
 /// Публикует тело требуемого направления, восстановив открытый `u16 length`.
@@ -1335,9 +1590,12 @@ fn publish_decrypted_body(direction: Direction, body: Vec<u8>) {
     let mut packet = Vec::with_capacity(total);
     packet.extend_from_slice(&(total as u16).to_le_bytes());
     packet.extend_from_slice(&body);
-    publish_decrypted_packet(direction, packet);
+    if publish_decrypted_packet(direction, packet) && direction == Direction::Out {
+        // Детур шифра доказал, что публикует открытый OUT: сокетный слой
+        // перестаёт дублировать шифртекст.
+        SEND_PLAINTEXT_ACTIVE.store(1, Ordering::SeqCst);
+    }
 }
-
 
 /// Naked-детур `ws2_32!recv`.
 ///
@@ -1563,21 +1821,25 @@ unsafe extern "C" fn iat_wsasend_simple_record(orig_esp: *const u32) {
         
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
-            let declared_len = unsafe {
-                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
-            };
-            if declared_len == first_buf_len {
+            let declared_len =
+                unsafe { u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32 };
+            if declared_len == first_buf_len && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
                 if let Some(ring) = RING_OUT.get() {
                     let tick = crate::hook::debug_logger::now_ms();
-                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let packet = unsafe {
+                        std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize)
+                    }
+                    .to_vec();
                     let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
                     diag::log_line(&format!(
-                        "iat_wsasend_simple: published OUT len={}", first_buf_len
+                        "iat_wsasend_simple: published OUT len={}",
+                        first_buf_len
                     ));
                 }
             } else {
                 diag::log_line(&format!(
-                    "iat_wsasend_simple: length mismatch declared={} actual={}", declared_len, first_buf_len
+                    "iat_wsasend_simple: length mismatch declared={} actual={}",
+                    declared_len, first_buf_len
                 ));
             }
         }
@@ -1731,21 +1993,25 @@ unsafe extern "C" fn l2_wsasend_simple_record(orig_esp: *const u32) {
         
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
-            let declared_len = unsafe {
-                u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32
-            };
-            if declared_len == first_buf_len {
+            let declared_len =
+                unsafe { u16::from_le_bytes([*first_buf_ptr, *first_buf_ptr.add(1)]) as u32 };
+            if declared_len == first_buf_len && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
                 if let Some(ring) = RING_OUT.get() {
                     let tick = crate::hook::debug_logger::now_ms();
-                    let packet = unsafe { std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize) }.to_vec();
+                    let packet = unsafe {
+                        std::slice::from_raw_parts(first_buf_ptr, first_buf_len as usize)
+                    }
+                    .to_vec();
                     let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
                     diag::log_line(&format!(
-                        "l2_wsasend_simple: published OUT len={}", first_buf_len
+                        "l2_wsasend_simple: published OUT len={}",
+                        first_buf_len
                     ));
                 }
             } else {
                 diag::log_line(&format!(
-                    "l2_wsasend_simple: length mismatch declared={} actual={}", declared_len, first_buf_len
+                    "l2_wsasend_simple: length mismatch declared={} actual={}",
+                    declared_len, first_buf_len
                 ));
             }
         }
@@ -1815,21 +2081,18 @@ unsafe extern "C" fn l2_send_simple_record(orig_esp: *const u32) {
     
     // Валидация L2 пакета по объявленной длине
     if len >= 2 {
-        let declared_len = unsafe {
-            u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u32
-        };
-        if declared_len == len {
+        let declared_len = unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u32 };
+        if declared_len == len && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
             if let Some(ring) = RING_OUT.get() {
                 let tick = crate::hook::debug_logger::now_ms();
                 let packet = unsafe { std::slice::from_raw_parts(buf_ptr, len as usize) }.to_vec();
                 let _ = ring.try_push(ObservedPacket::new(tick, IAT_PKT_FLAGS, packet));
-                diag::log_line(&format!(
-                    "l2_send_simple: published OUT len={}", len
-                ));
+                diag::log_line(&format!("l2_send_simple: published OUT len={}", len));
             }
         } else {
             diag::log_line(&format!(
-                "l2_send_simple: length mismatch declared={} actual={}", declared_len, len
+                "l2_send_simple: length mismatch declared={} actual={}",
+                declared_len, len
             ));
         }
     }
@@ -1859,16 +2122,15 @@ fn iat_detour(_kind: u32) -> usize {
     0
 }
 
-/// Ставит зонды на thunk'и обработчиков приёма `+0x74`.
+/// Ставит обёртки на обработчики приёма `+0x74`, публикующие открытые кадры.
 ///
-/// Зонд отвечает на вопрос, который нельзя решить статически: **какой** из двух
-/// обработчиков (`CClientSocket`/`CDummySocket` — `0x10420E60`, либо
-/// `CAuthSocket` — `0x10402F50`) реально вызывается живым сетевым циклом и
-/// включена ли у его объекта крипта (`[this+0x50BC]`).
+/// Обработчик берётся из **живого** слота `+0x74` соответствующей vtable
+/// (`CClientSocket`/`CDummySocket` — `0x10420E60`, `CAuthSocket` —
+/// `0x10402F50`), а файловый thunk служит запасным путём. Тот же выбор, что и у
+/// крипты: подменённая таблица делает файловый thunk неисполняемым, и хук на
+/// нём не сработал бы.
 ///
-/// Оба thunk'а проверяются тем же способом, что и GameCrypt: `E9 rel32` обязан
-/// вести ровно в ожидаемое тело, иначе сборка не та и хук не ставится.
-/// Отказ не фатален: захват сокетного слоя продолжает работать.
+/// Отказ не фатален: захват сокетного слоя продолжает работать и без обёртки.
 #[cfg(not(target_arch = "x86"))]
 fn install_recv_probes(_base: u32) -> Vec<ThunkHook> {
     Vec::new()
@@ -1890,37 +2152,49 @@ fn install_recv_probes(base: u32) -> Vec<ThunkHook> {
     ] {
         log_vtable_slots(label, base, body_address(base, rva) as usize);
     }
-    for (label, thunk_rva, body_rva, body_slot, detour) in [
+    for (label, vtable_rva, thunk_rva, body_rva, body_slot, detour) in [
         (
             "client",
+            VTABLE_CLIENT_SOCKET,
             EngineRvas::RECV_CLIENT_THUNK,
             EngineRvas::RECV_CLIENT_BODY,
             &RECV_PROBE_CLIENT_BODY,
-            recv_probe_client_detour as *const () as usize,
+            recv_client_detour as *const () as usize,
         ),
         (
             "auth",
+            VTABLE_AUTH_SOCKET,
             EngineRvas::RECV_AUTH_THUNK,
             EngineRvas::RECV_AUTH_BODY,
             &RECV_PROBE_AUTH_BODY,
-            recv_probe_auth_detour as *const () as usize,
+            recv_auth_detour as *const () as usize,
         ),
     ] {
-        let thunk = body_address(base, thunk_rva);
-        let body = body_address(base, body_rva);
-
-        // Адрес тела назначается до патча: детур может сработать сразу после
-        // записи `jmp`, и он обязан уже знать, куда переадресовать вызов.
-        match read_thunk_target(thunk) {
-            Some(dest) if dest == body => {}
-            other => {
+        // Обработчик берётся из живого слота `+0x74`, а файловый thunk — запасной
+        // путь. Так же, как у крипты: если клиент подменил таблицу, вызов идёт
+        // не через файловый thunk, и хук на нём не сработал бы.
+        let file_thunk = body_address(base, thunk_rva);
+        let file_body = body_address(base, body_rva);
+        let file_ok = matches!(read_thunk_target(file_thunk), Some(dest) if dest == file_body);
+        let live = resolve_live_vtable_thunk(base, vtable_rva, 0x74);
+        let (thunk, body) = match resolve_crypt_thunk_source(live, file_thunk, file_ok) {
+            CryptThunkSource::Live { thunk, target } => {
                 diag::log_line(&format!(
-                    "recv_probe {label}: thunk 0x{thunk:08x} NOT -> 0x{body:08x} (got {other:?}) — probe SKIPPED"
+                    "recv_probe {label}: uses LIVE thunk 0x{thunk:08x} -> body 0x{target:08x} (file thunk 0x{file_thunk:08x} unused)"
+                ));
+                (thunk, target)
+            }
+            CryptThunkSource::File => (file_thunk, file_body),
+            CryptThunkSource::Unavailable => {
+                diag::log_line(&format!(
+                    "recv_probe {label}: probe SKIPPED (neither live nor file thunk usable)"
                 ));
                 continue;
             }
-        }
+        };
 
+        // Адрес тела назначается до патча: детур может сработать сразу после
+        // записи `jmp`, и он обязан уже знать, куда переадресовать вызов.
         body_slot.store(body as usize, Ordering::SeqCst);
         // Живой код обработчика: сравнение с дизассемблером файла показывает,
         // подменён ли обработчик патчем клиента или сервера.
@@ -1937,14 +2211,42 @@ fn install_recv_probes(base: u32) -> Vec<ThunkHook> {
                     .join(" ")
             }
         ));
-        let freezer = ThreadFreezer::suspend_all();
-        match unsafe { ThunkHook::install(thunk as usize, detour) } {
-            Ok(hook) => {
+        // Подготовка аллоцирует память и пишет в лог — до заморозки потоков.
+        let prepared = match unsafe { ThunkHook::prepare(thunk as usize, detour) } {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                body_slot.store(0, Ordering::SeqCst);
                 diag::log_line(&format!(
-                    "recv_probe {label}: installed thunk=0x{thunk:08x} body=0x{body:08x} ({} threads suspended)",
-                    freezer.suspended()
+                    "recv_probe {label}: install failed at 0x{thunk:08x}: {err:?}"
+                ));
+                continue;
+            }
+        };
+        let (result, suspended) = {
+            let freezer = ThreadFreezer::suspend_all();
+            let suspended = freezer.suspended();
+            // Под заморозкой — только фиксация пяти байт.
+            let result = unsafe { ThunkHook::commit(prepared) };
+            drop(freezer);
+            (result, suspended)
+        };
+        match result {
+            Ok(hook) => {
+                if label == "client" {
+                    RECV_CLIENT_HOOK_TARGET.store(hook.target() as usize, Ordering::SeqCst);
+                    RECV_CLIENT_HOOK_DETOUR
+                        .store(hook.effective_detour() as usize, Ordering::SeqCst);
+                }
+                diag::log_line(&format!(
+                    "recv_probe {label}: installed thunk=0x{thunk:08x} body=0x{body:08x} ({suspended} threads suspended)"
                 ));
                 hooks.push(hook);
+                // Флаг переключения здесь **не** ставится: обёртка может встать
+                // на thunk, который живой цикл не вызывает, и тогда отключение
+                // сокетного слоя оставило бы IN без данных вовсе. Переключение
+                // происходит по факту первой успешной публикации обёртки
+                // (`publish_recv_plaintext`), то есть только когда она доказала
+                // работоспособность.
             }
             Err(err) => {
                 body_slot.store(0, Ordering::SeqCst);
@@ -1953,10 +2255,37 @@ fn install_recv_probes(base: u32) -> Vec<ThunkHook> {
                 ));
             }
         }
-        drop(freezer);
     }
 
     hooks
+}
+
+/// Проверяет, можно ли вообще переписать пять байт по адресу `addr`.
+///
+/// `VirtualProtect` возвращает страницу в исходную защиту, поэтому проверка
+/// ничего не меняет. Нужна, чтобы не замораживать потоки ради патча, который
+/// заведомо не встанет: у клиента слот крипты ведёт в посторонний модуль, чьи
+/// страницы `VirtualProtect` не открывает (`ProtectFailed`). Попытка на
+/// замороженных потоках — лишний риск дедлока на ровном месте.
+fn patch_is_possible(addr: u32) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let mut old_protect = 0_u32;
+    if unsafe {
+        VirtualProtect(
+            addr as *mut c_void,
+            5,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_protect,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let mut restored = 0_u32;
+    unsafe { VirtualProtect(addr as *mut c_void, 5, old_protect, &mut restored) };
+    true
 }
 
 /// Ставит GameCrypt-хуки на пятибайтовые `jmp`-thunk'и дешифра и шифра.
@@ -1973,98 +2302,337 @@ fn install_recv_probes(base: u32) -> Vec<ThunkHook> {
 ///
 /// На не-x86 сборках GameCrypt не устанавливается: тела и thunk'и — 32-битный
 /// код клиента, а детуры требуют `stdcall`-ABI i686.
+/// Установленные хуки GameCrypt: thunk'и (код `E9` в `Engine.dll`) и подмены
+/// ячеек vtable (указатели в чужой модуль, код которого патчить нельзя).
+struct GamecryptHooks {
+    thunks: Vec<ThunkHook>,
+    slots: Vec<SlotHook>,
+}
+
 #[cfg(not(target_arch = "x86"))]
-fn install_gamecrypt_hooks(_base: u32) -> Vec<ThunkHook> {
+fn install_gamecrypt_hooks(_base: u32) -> GamecryptHooks {
     diag::log_line("gamecrypt: skipped (адаптер собран не под x86)");
-    Vec::new()
+    GamecryptHooks {
+        thunks: Vec::new(),
+        slots: Vec::new(),
+    }
 }
 
 #[cfg(target_arch = "x86")]
-fn install_gamecrypt_hooks(base: u32) -> Vec<ThunkHook> {
+fn install_gamecrypt_hooks(base: u32) -> GamecryptHooks {
     let mut hooks = Vec::new();
+    let mut slots = Vec::new();
 
     let decrypt_body = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_BODY);
     let decrypt_thunk = body_address(base, EngineRvas::GAMECRYPT_DECRYPT_THUNK);
     let encrypt_body = body_address(base, EngineRvas::GAMECRYPT_ENCRYPT_BODY);
     let encrypt_thunk = body_address(base, EngineRvas::GAMECRYPT_ENCRYPT_THUNK);
 
-    // Каждый thunk обязан вести в ожидаемое тело: иначе сборка не та, и патчить
-    // её нельзя. Проверка — до записи в код.
-    let decrypt_ok = match read_thunk_target(decrypt_thunk) {
+    // Каждый файловый thunk обязан вести в ожидаемое тело: иначе сборка не та.
+    let decrypt_file_ok = match read_thunk_target(decrypt_thunk) {
         Some(dest) if dest == decrypt_body => true,
         other => {
             diag::log_line(&format!(
-                "gamecrypt: decrypt thunk 0x{decrypt_thunk:08x} NOT -> 0x{decrypt_body:08x} (got {other:?}) — hook SKIPPED"
+                "gamecrypt: file decrypt thunk 0x{decrypt_thunk:08x} NOT -> 0x{decrypt_body:08x} (got {other:?})"
             ));
             false
         }
     };
-    let encrypt_ok = match read_thunk_target(encrypt_thunk) {
+    let encrypt_file_ok = match read_thunk_target(encrypt_thunk) {
         Some(dest) if dest == encrypt_body => true,
         other => {
             diag::log_line(&format!(
-                "gamecrypt: encrypt thunk 0x{encrypt_thunk:08x} NOT -> 0x{encrypt_body:08x} (got {other:?}) — hook SKIPPED"
+                "gamecrypt: file encrypt thunk 0x{encrypt_thunk:08x} NOT -> 0x{encrypt_body:08x} (got {other:?})"
             ));
             false
         }
     };
 
-    if decrypt_ok {
-        GAMECRYPT_DECRYPT_ORIG.store(decrypt_body as usize, Ordering::SeqCst);
-        // Патч пяти байт неатомарен: поток игры, исполняющий thunk в этот
-        // момент, увидел бы смесь старого и нового перехода. На время записи
-        // замораживаем остальные потоки процесса (как это делает MinHook).
-        let freezer = ThreadFreezer::suspend_all();
-        diag::log_line(&format!(
-            "gamecrypt: decrypt patch with {} threads suspended",
-            freezer.suspended()
-        ));
-        match unsafe {
-            ThunkHook::install(decrypt_thunk as usize, gamecrypt_decrypt_detour as *const () as usize)
-        } {
-            Ok(hook) => {
-                diag::log_line(&format!(
-                    "gamecrypt: decrypt hook installed thunk=0x{decrypt_thunk:08x} body=0x{decrypt_body:08x}"
-                ));
-                hooks.push(hook);
-            }
-            Err(err) => {
-                GAMECRYPT_DECRYPT_ORIG.store(0, Ordering::SeqCst);
-                diag::log_line(&format!(
-                    "gamecrypt: decrypt hook install failed at 0x{decrypt_thunk:08x}: {err:?}"
-                ));
+    // Решающий шаг: живая таблица может вести слот крипты **в другой модуль**
+    // (прогон 0.1.183: `+0x7C` -> 0x0caba1e0, `+0x78` -> 0x0caba1c0). Тогда
+    // файловый thunk никогда не исполняется, и хук на нём молчит, хотя клиент
+    // исправно шифрует трафик. Поэтому перехватываем тот thunk, на который
+    // реально указывает живой слот, а оригиналом считаем его же цель `E9`.
+    let decrypt_live = resolve_live_vtable_thunk(base, VTABLE_CLIENT_SOCKET, 0x7C);
+    let encrypt_live = resolve_live_vtable_thunk(base, VTABLE_CLIENT_SOCKET, 0x78);
+    log_crypt_live_slot("decrypt", base, 0x7C, decrypt_thunk, decrypt_live);
+    log_crypt_live_slot("encrypt", base, 0x78, encrypt_thunk, encrypt_live);
+
+    let (decrypt_target, decrypt_orig) = match resolve_crypt_thunk_source(
+        decrypt_live,
+        decrypt_thunk,
+        decrypt_file_ok,
+    ) {
+        CryptThunkSource::Live { thunk, target } => {
+            diag::log_line(&format!(
+                "gamecrypt: decrypt uses LIVE thunk 0x{thunk:08x} -> body 0x{target:08x} (file thunk 0x{decrypt_thunk:08x} unused)"
+            ));
+            (Some(thunk), target)
+        }
+        CryptThunkSource::File => {
+            diag::log_line(&format!(
+                "gamecrypt: decrypt uses file thunk 0x{decrypt_thunk:08x}"
+            ));
+            (Some(decrypt_thunk), decrypt_body)
+        }
+        CryptThunkSource::Unavailable => {
+            diag::log_line("gamecrypt: decrypt hook SKIPPED (neither live nor file thunk usable)");
+            (None, 0)
+        }
+    };
+    let (encrypt_target, encrypt_orig) = match resolve_crypt_thunk_source(
+        encrypt_live,
+        encrypt_thunk,
+        encrypt_file_ok,
+    ) {
+        CryptThunkSource::Live { thunk, target } => {
+            diag::log_line(&format!(
+                "gamecrypt: encrypt uses LIVE thunk 0x{thunk:08x} -> body 0x{target:08x} (file thunk 0x{encrypt_thunk:08x} unused)"
+            ));
+            (Some(thunk), target)
+        }
+        CryptThunkSource::File => {
+            diag::log_line(&format!(
+                "gamecrypt: encrypt uses file thunk 0x{encrypt_thunk:08x}"
+            ));
+            (Some(encrypt_thunk), encrypt_body)
+        }
+        CryptThunkSource::Unavailable => {
+            diag::log_line("gamecrypt: encrypt hook SKIPPED (neither live nor file thunk usable)");
+            (None, 0)
+        }
+    };
+
+    if let Some(thunk) = decrypt_target {
+        // Чужой модуль (слот ведёт вне `Engine.dll`) `VirtualProtect` не
+        // открывает: патч заведомо даст `ProtectFailed`. Проверяем до
+        // заморозки и не тратим на него проход потоков — IN-кадры всё равно
+        // снимает обёртка `+0x74`.
+        if !patch_is_possible(thunk) {
+            diag::log_line(&format!(
+                "gamecrypt: decrypt hook SKIPPED at 0x{thunk:08x}: страница не открывается на запись (чужой модуль), расшифровку берёт обёртка приёма"
+            ));
+        } else {
+            GAMECRYPT_DECRYPT_ORIG.store(decrypt_orig as usize, Ordering::SeqCst);
+            // Подготовка (чтение пролога, near stub, трамплин) аллоцирует
+            // память и пишет в лог, поэтому идёт **до** заморозки потоков. Под
+            // заморозкой остаётся только запись пяти байт.
+            let prepared = unsafe {
+                ThunkHook::prepare(
+                    thunk as usize,
+                    gamecrypt_decrypt_detour as *const () as usize,
+                )
+            };
+            match prepared {
+                Ok(prepared) => {
+                    // Патч пяти байт неатомарен: поток игры, исполняющий thunk в
+                    // этот момент, увидел бы смесь старого и нового перехода. На
+                    // время записи замораживаем остальные потоки процесса (как и
+                    // MinHook). Под заморозкой — только фиксация байт.
+                    let (result, suspended) = {
+                        let freezer = ThreadFreezer::suspend_all();
+                        let suspended = freezer.suspended();
+                        let result = unsafe { ThunkHook::commit(prepared) };
+                        drop(freezer);
+                        (result, suspended)
+                    };
+                    match result {
+                        Ok(hook) => {
+                            diag::log_line(&format!(
+                                "gamecrypt: decrypt hook installed thunk=0x{thunk:08x} body=0x{decrypt_orig:08x} ({suspended} threads suspended)"
+                            ));
+                            hooks.push(hook);
+                        }
+                        Err(err) => {
+                            GAMECRYPT_DECRYPT_ORIG.store(0, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "gamecrypt: decrypt hook install failed at 0x{thunk:08x}: {err:?}"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    GAMECRYPT_DECRYPT_ORIG.store(0, Ordering::SeqCst);
+                    diag::log_line(&format!(
+                        "gamecrypt: decrypt hook install failed at 0x{thunk:08x}: {err:?}"
+                    ));
+                }
             }
         }
-        drop(freezer);
     }
 
-    if encrypt_ok {
-        GAMECRYPT_ENCRYPT_ORIG.store(encrypt_body as usize, Ordering::SeqCst);
-        let freezer = ThreadFreezer::suspend_all();
-        diag::log_line(&format!(
-            "gamecrypt: encrypt patch with {} threads suspended",
-            freezer.suspended()
-        ));
-        match unsafe {
-            ThunkHook::install(encrypt_thunk as usize, gamecrypt_encrypt_detour as *const () as usize)
-        } {
-            Ok(hook) => {
-                diag::log_line(&format!(
-                    "gamecrypt: encrypt hook installed thunk=0x{encrypt_thunk:08x} body=0x{encrypt_body:08x}"
-                ));
-                hooks.push(hook);
-            }
-            Err(err) => {
-                GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
-                diag::log_line(&format!(
-                    "gamecrypt: encrypt hook install failed at 0x{encrypt_thunk:08x}: {err:?}"
-                ));
+    if let Some(thunk) = encrypt_target {
+        if !patch_is_possible(thunk) {
+            // Код шифра в чужом модуле — патчить нельзя. Но слот `+0x78` живёт
+            // в записываемой секции `.code` `Engine.dll`: подменяем указатель,
+            // а не код. Это отдельная функция, потому что `SlotHook` не
+            // thunk-хук и хранится иначе.
+            diag::log_line(&format!(
+                "gamecrypt: encrypt thunk 0x{thunk:08x} не патчится (чужой модуль), пробуем подмену ячейки vtable"
+            ));
+        } else {
+            GAMECRYPT_ENCRYPT_ORIG.store(encrypt_orig as usize, Ordering::SeqCst);
+            let prepared = unsafe {
+                ThunkHook::prepare(
+                    thunk as usize,
+                    gamecrypt_encrypt_detour as *const () as usize,
+                )
+            };
+            match prepared {
+                Ok(prepared) => {
+                    let (result, suspended) = {
+                        let freezer = ThreadFreezer::suspend_all();
+                        let suspended = freezer.suspended();
+                        let result = unsafe { ThunkHook::commit(prepared) };
+                        drop(freezer);
+                        (result, suspended)
+                    };
+                    match result {
+                        Ok(hook) => {
+                            diag::log_line(&format!(
+                                "gamecrypt: encrypt hook installed thunk=0x{thunk:08x} body=0x{encrypt_orig:08x} ({suspended} threads suspended)"
+                            ));
+                            hooks.push(hook);
+                        }
+                        Err(err) => {
+                            GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "gamecrypt: encrypt hook install failed at 0x{thunk:08x}: {err:?}"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
+                    diag::log_line(&format!(
+                        "gamecrypt: encrypt hook install failed at 0x{thunk:08x}: {err:?}"
+                    ));
+                }
             }
         }
-        drop(freezer);
     }
 
-    hooks
+    // Если код шифра в чужом модуле, thunk-хук не встал. Подменяем ячейку
+    // `CClientSocket+0x78`: она лежит в записываемой секции `Engine.dll`, а
+    // соглашение о вызове (`thiscall (this, buf, key, len)`, `ret 0xC`)
+    // гарантирует вызывающий код `0x10402A3B`. Оригиналом служит живое значение
+    // слота (тело шифра в чужом модуле), а не файловый thunk.
+    if hooks.is_empty() && GAMECRYPT_ENCRYPT_ORIG.load(Ordering::SeqCst) == 0 {
+        slots.extend(install_encrypt_slot_hook(base, encrypt_live));
+    }
+
+    GamecryptHooks {
+        thunks: hooks,
+        slots,
+    }
+}
+
+/// Подменяет ячейку `CClientSocket+0x78` детуром шифра, если код шифра не
+/// патчится (чужой модуль).
+///
+/// Ячейка vtable — данные в `.code` `Engine.dll` (секция `R W X`), поэтому её
+/// `VirtualProtect` открывает на запись в отличие от страниц чужого модуля.
+/// Детур имеет ту же сигнатуру, что и исходный метод, и вызывает сохранённый
+/// указатель как оригинал.
+#[cfg(target_arch = "x86")]
+fn install_encrypt_slot_hook(base: u32, encrypt_live: Option<(u32, u32)>) -> Option<SlotHook> {
+    let slot_addr = body_address(base, VTABLE_CLIENT_SOCKET).wrapping_add(0x78);
+    // Оригинал — живое значение слота: именно его вызывал бы клиент.
+    let original = match read_u32(slot_addr) {
+        Ok(value) if value != 0 => value,
+        _ => {
+            diag::log_line(&format!(
+                "gamecrypt: encrypt slot +0x78 @0x{slot_addr:08x} unreadable, slot hook skipped"
+            ));
+            return None;
+        }
+    };
+    if let Some((thunk, target)) = encrypt_live {
+        if original != thunk {
+            diag::log_line(&format!(
+                "gamecrypt: encrypt slot +0x78 @0x{slot_addr:08x} value 0x{original:08x} != live thunk 0x{thunk:08x} (target 0x{target:08x})"
+            ));
+        }
+    }
+    GAMECRYPT_ENCRYPT_ORIG.store(original as usize, Ordering::SeqCst);
+    let prepared = match unsafe {
+        SlotHook::prepare(
+            slot_addr as usize,
+            gamecrypt_encrypt_detour as *const () as usize,
+        )
+    } {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
+            diag::log_line(&format!(
+                "gamecrypt: encrypt slot hook prepare failed at 0x{slot_addr:08x}: {err:?}"
+            ));
+            return None;
+        }
+    };
+    let (result, suspended) = {
+        let freezer = ThreadFreezer::suspend_all();
+        let suspended = freezer.suspended();
+        let result = unsafe { SlotHook::commit(prepared) };
+        drop(freezer);
+        (result, suspended)
+    };
+    match result {
+        Ok(hook) => {
+            SEND_SLOT_HOOK_TARGET.store(hook.target() as usize, Ordering::SeqCst);
+            SEND_SLOT_HOOK_DETOUR.store(hook.detour() as usize, Ordering::SeqCst);
+            diag::log_line(&format!(
+                "gamecrypt: encrypt slot hook installed slot=0x{slot_addr:08x} orig=0x{original:08x} ({suspended} threads suspended)"
+            ));
+            Some(hook)
+        }
+        Err(err) => {
+            GAMECRYPT_ENCRYPT_ORIG.store(0, Ordering::SeqCst);
+            diag::log_line(&format!(
+                "gamecrypt: encrypt slot hook install failed at 0x{slot_addr:08x}: {err:?}"
+            ));
+            None
+        }
+    }
+}
+
+/// Возвращает живой thunk слота vtable и его цель, если слот на него указывает.
+///
+/// Работает для любого слота: и для крипты (`+0x78`/`+0x7C`), и для обработчика
+/// приёма (`+0x74`). Живой слот — единственный надёжный источник: при
+/// подменённой таблице (`0.1.183`: слоты `CClientSocket` ведут в
+/// `0x0caba1c0`/`0x0caba1e0`) файловый thunk вообще не исполняется, и хук на
+/// нём ничего не перехватывает.
+///
+/// Требования к цели: это `E9 rel32` в исполняемой памяти. Цель может лежать
+/// в любом модуле — детуру она безразлична, он лишь перенаправляет вызов.
+#[cfg(target_arch = "x86")]
+fn resolve_live_vtable_thunk(base: u32, vtable_rva: u32, slot_offset: u32) -> Option<(u32, u32)> {
+    let slot_addr = body_address(base, vtable_rva).wrapping_add(slot_offset);
+    let thunk = read_u32_checked(slot_addr as usize)?;
+    if thunk == 0 {
+        return None;
+    }
+    let target = read_thunk_target(thunk)?;
+    Some((thunk, target))
+}
+
+/// Стоит ли по адресу `target` наш `jmp` на `detour`.
+///
+/// Общая проверка для стража: и для десятибайтового пролога, и для
+/// пятибайтового thunk достаточно начала `E9 rel32`, потому что оба патча
+/// начинаются одинаково.
+fn patch_points_to(target: usize, detour: usize) -> bool {
+    if target == 0 || detour == 0 {
+        return false;
+    }
+    let mut bytes = [0_u8; 5];
+    if !read_bytes(target as u32, &mut bytes) || bytes[0] != 0xE9 {
+        return false;
+    }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let dest = (target as i64 + 5 + rel as i64) as usize;
+    dest == detour
 }
 
 /// Читает цель пятибайтового `jmp rel32` по адресу thunk. `None`, если по
@@ -2079,88 +2647,74 @@ fn read_thunk_target(addr: u32) -> Option<u32> {
     Some((addr as i64 + 5 + rel as i64) as u32)
 }
 
-/// Возвращает слоты живой vtable крипты на их thunk'и, если они ведут прямо в
-/// тело.
+/// Печатает, куда ведёт живой слот крипты и где физически лежит цель.
 ///
-/// Это исправляет ровно тот случай, когда `+0x74` исполняется (значит, таблица
-/// живая), а GameCrypt-детур на thunk'е молчит: слот `+0x7C` в памяти клиента
-/// указывает на тело в обход thunk'а. Перенаправление на thunk семантически
-/// нейтрально — thunk ведёт ровно в то же тело.
-///
-/// Слот, который ведёт в неизвестный адрес, **не трогается**: там может быть
-/// чужая реализация крипты, и подмена сломала бы клиент.
-///
-/// Возвращает список `(адрес слота, исходное значение)` для восстановления.
+/// Нужен, чтобы прогон сам отвечал на вопрос «почему хук молчит», не требуя
+/// отладчика: адрес цели, регион памяти (защита, размер), признак «внутри
+/// `Engine.dll` или в постороннем модуле» и первые байты пролога. В прогоне
+/// `0.1.183` именно эти данные показали, что клиентская крипта живёт вне
+/// `Engine.dll`: слот `+0x7C` вёл на `0x0caba1e0` с `E9`-переходом на
+/// `0x0cf45de6`, а не на файловый thunk `0x3116`.
 #[cfg(target_arch = "x86")]
-fn align_crypt_vtable_slots(base: u32) -> Vec<(u32, u32, u32)> {
-    let mut fixups = Vec::new();
-
-    for (label, vtable_rva, slot_offset, expected_thunk_rva, expected_body_rva) in [
-        (
-            "client decrypt",
-            VTABLE_CLIENT_SOCKET,
-            0x7C_u32,
-            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
-            EngineRvas::GAMECRYPT_DECRYPT_BODY,
-        ),
-        (
-            "client encrypt",
-            VTABLE_CLIENT_SOCKET,
-            0x78_u32,
-            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
-            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
-        ),
-        (
-            "dummy decrypt",
-            VTABLE_DUMMY_SOCKET,
-            0x7C_u32,
-            EngineRvas::GAMECRYPT_DECRYPT_THUNK,
-            EngineRvas::GAMECRYPT_DECRYPT_BODY,
-        ),
-        (
-            "dummy encrypt",
-            VTABLE_DUMMY_SOCKET,
-            0x78_u32,
-            EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
-            EngineRvas::GAMECRYPT_ENCRYPT_BODY,
-        ),
-    ] {
-        let slot_addr = body_address(base, vtable_rva).wrapping_add(slot_offset);
-        let expected_thunk = body_address(base, expected_thunk_rva);
-        let expected_body = body_address(base, expected_body_rva);
-
-        let Some(current) = read_u32_checked(slot_addr as usize) else {
-            diag::log_line(&format!(
-                "gamecrypt: {label} slot 0x{slot_addr:08x} unreadable — not aligned"
-            ));
-            continue;
-        };
-        match resolve_crypt_slot(current, expected_thunk, expected_body) {
-            CryptSlotAction::Keep => {}
-            CryptSlotAction::RedirectToThunk => {
-                let freezer = ThreadFreezer::suspend_all();
-                let written = write_u32(slot_addr, expected_thunk);
-                drop(freezer);
-                if written {
-                    fixups.push((slot_addr, current, expected_thunk));
-                    diag::log_line(&format!(
-                        "gamecrypt: {label} slot 0x{slot_addr:08x} pointed to body 0x{current:08x} — redirected to thunk 0x{expected_thunk:08x}"
-                    ));
-                } else {
-                    diag::log_line(&format!(
-                        "gamecrypt: {label} slot 0x{slot_addr:08x} redirect to thunk FAILED"
-                    ));
-                }
-            }
-            CryptSlotAction::LeaveUntouched => {
-                diag::log_line(&format!(
-                    "gamecrypt: {label} slot 0x{slot_addr:08x} points to 0x{current:08x} (not thunk 0x{expected_thunk:08x} / body 0x{expected_body:08x}) — left untouched"
-                ));
-            }
-        }
+fn log_crypt_live_slot(
+    label: &str,
+    base: u32,
+    slot_offset: u32,
+    file_thunk: u32,
+    live: Option<(u32, u32)>,
+) {
+    let slot_addr = body_address(base, VTABLE_CLIENT_SOCKET).wrapping_add(slot_offset);
+    let Some((thunk, target)) = live else {
+        diag::log_line(&format!(
+            "gamecrypt: {label} live slot +0x{slot_offset:02x} @0x{slot_addr:08x} unreadable — взят файловый thunk 0x{file_thunk:08x}"
+        ));
+        return;
+    };
+    diag::log_line(&format!(
+        "gamecrypt: {label} live slot +0x{slot_offset:02x} @0x{slot_addr:08x} -> thunk 0x{thunk:08x} -> target 0x{target:08x} ({})",
+        if thunk == file_thunk { "файловый" } else { "ЧУЖОЙ модуль" }
+    ));
+    log_code_region(label, "target", base, target);
+    let mut prologue = [0_u8; 16];
+    if read_bytes(target, &mut prologue) {
+        let hex = prologue
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        diag::log_line(&format!("gamecrypt: {label} target prologue={hex}"));
+    } else {
+        diag::log_line(&format!("gamecrypt: {label} target prologue unreadable"));
     }
+}
 
-    fixups
+/// Печатает регион памяти вокруг `addr`: база, размер, защита и признак
+/// «внутри `Engine.dll`».
+#[cfg(target_arch = "x86")]
+fn log_code_region(label: &str, what: &str, base: u32, addr: u32) {
+    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+    let written = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    if written == 0 {
+        diag::log_line(&format!(
+            "gamecrypt: {label} {what} region 0x{addr:08x} — VirtualQuery failed"
+        ));
+        return;
+    }
+    let inside_engine = addr >= base && (addr as u64) < u64::from(base) + u64::from(ENGINE_IMAGE_SIZE);
+    diag::log_line(&format!(
+        "gamecrypt: {label} {what} region 0x{addr:08x} base=0x{:08x} size=0x{:x} protect=0x{:08x} state=0x{:x} ({})",
+        info.base_address,
+        info.region_size,
+        info.protect,
+        info.state,
+        if inside_engine { "внутри Engine.dll" } else { "ВНЕ Engine.dll" }
+    ));
 }
 
 /// Ставит диагностические хуки на сокетные импорты `Engine.dll` и `l2.exe`.
@@ -2181,10 +2735,16 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
         .into_iter()
         .filter(|slot| slot.module.eq_ignore_ascii_case("ws2_32.dll"))
         .collect();
-    diag::log_line(&format!("engine_hook: Engine.dll ws2_32.dll imports count = {}", engine_ws2_imports.len()));
+    diag::log_line(&format!(
+        "engine_hook: Engine.dll ws2_32.dll imports count = {}",
+        engine_ws2_imports.len()
+    ));
     for slot in &engine_ws2_imports {
         let fn_name = slot.function.as_deref().unwrap_or("ORDINAL");
-        diag::log_line(&format!("  Engine.dll IAT: ws2_32.dll!{} @ RVA 0x{:08x}", fn_name, slot.slot_rva));
+        diag::log_line(&format!(
+            "  Engine.dll IAT: ws2_32.dll!{} @ RVA 0x{:08x}",
+            fn_name, slot.slot_rva
+        ));
     }
 
     // recv — uses IAT_TRAMPS[0] (complex detour with pre/post)
@@ -2230,7 +2790,11 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
                         "IAT send slot=0x{:08x} orig=0x{:08x}",
                         slot_addr, original
                     ));
-                    hooks.push(IatHook { slot_addr, original, detour });
+                    hooks.push(IatHook {
+                        slot_addr,
+                        original,
+                        detour,
+                    });
                 } else {
                     diag::log_line("engine_hook: IAT send slot not found — слой send отключён");
                     IAT_SEND_TRAMP.store(0, Ordering::SeqCst);
@@ -2267,7 +2831,11 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
                         "IAT sendto slot=0x{:08x} orig=0x{:08x}",
                         slot_addr, original
                     ));
-                    hooks.push(IatHook { slot_addr, original, detour });
+                    hooks.push(IatHook {
+                        slot_addr,
+                        original,
+                        detour,
+                    });
                 } else {
                     diag::log_line("engine_hook: IAT sendto slot not found — слой sendto отключён");
                     IAT_SENDTO_TRAMP.store(0, Ordering::SeqCst);
@@ -2302,9 +2870,15 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
                         "IAT WSASend slot=0x{:08x} orig=0x{:08x}",
                         slot_addr, original
                     ));
-                    hooks.push(IatHook { slot_addr, original, detour });
+                    hooks.push(IatHook {
+                        slot_addr,
+                        original,
+                        detour,
+                    });
                 } else {
-                    diag::log_line("engine_hook: IAT WSASend slot not found — слой WSASend отключён");
+                    diag::log_line(
+                        "engine_hook: IAT WSASend slot not found — слой WSASend отключён",
+                    );
                     IAT_WSASEND_TRAMP.store(0, Ordering::SeqCst);
                     write_u32(slot_addr, original as u32);
                 }
@@ -2433,7 +3007,12 @@ fn probe_to_sig_name(label: &str) -> Option<&'static str> {
 /// — увидеть, какое из тел на живом пути, а не упасть на первом промахе.
 ///
 /// Адрес тела разрешается динамически: SignatureCache (выученные) -> сканер -> fallback на профиль.
-fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signature_cache: &SignatureCache, send_hook_addr: u32) -> Vec<(&'static str, InlineHook)> {
+fn install_body_probes(
+    layout: &EngineLayout,
+    scan_results: &ScanResult,
+    signature_cache: &SignatureCache,
+    send_hook_addr: u32,
+) -> Vec<(&'static str, InlineHook)> {
     let mut hooks = Vec::new();
     
     // RECON MODE: send path probes enabled by default for OUT packet capture.
@@ -2453,9 +3032,13 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
     };
     
     if send_recon_enabled {
-        diag::log_line("engine_hook: SEND PATH ENABLED — send path probes ACTIVE (body probes for sendbunch/send_cand*)");
+        diag::log_line(
+            "engine_hook: SEND PATH ENABLED — send path probes ACTIVE (body probes for sendbunch/send_cand*)",
+        );
     } else {
-        diag::log_line("engine_hook: SEND PATH DISABLED — send path body probes disabled (disable flag file detected)");
+        diag::log_line(
+            "engine_hook: SEND PATH DISABLED — send path body probes disabled (disable flag file detected)",
+        );
     }
 
     // Безопасность: inline-зонды тел ставятся без заморозки потоков и на
@@ -2486,7 +3069,10 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
     for (index, probe) in BODY_PROBES.iter().enumerate() {
         // Send path probes enabled by default for OUT packet capture.
         // Disable with send_recon_disable.flag in log dir if they cause instability.
-        let is_send_probe = matches!(probe.label, "sendbunch" | "sendrawbunch" | "send_cand1" | "send_cand2" | "send_cand3");
+        let is_send_probe = matches!(
+            probe.label,
+            "sendbunch" | "sendrawbunch" | "send_cand1" | "send_cand2" | "send_cand3"
+        );
         if is_send_probe && !send_recon_enabled {
             diag::log_line(&format!(
                 "engine_hook: body probe {} rva=0x{:x} SKIPPED (send path disabled, send_recon_disable.flag detected)",
@@ -2505,7 +3091,13 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
         // Динамическое разрешение адреса: SignatureCache -> сканер -> fallback на профиль
         let sig_name = probe_to_sig_name(probe.label);
         let (addr, src) = if let Some(sig) = sig_name {
-            crate::hook::scanner::resolve_body_addr(&layout, scan_results, sig, probe.rva, Some(signature_cache))
+            crate::hook::scanner::resolve_body_addr(
+                &layout,
+                scan_results,
+                sig,
+                probe.rva,
+                Some(signature_cache),
+            )
         } else {
             (Some(layout.body(probe.rva)), "fallback")
         };
@@ -2579,8 +3171,15 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
 
         // Логируем байты по resolved адресу ПЕРЕД попыткой хука (для диагностики пролога)
         if let Some(bytes) = read_bytes_at_addr(addr, 32) {
-            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+            let hex: String = bytes
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ascii: String = bytes
+                .iter()
+                .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                .collect();
             diag::log_line(&format!(
                 "engine_hook: PROBE BYTES {} @ 0x{:x} (rva=0x{:x}, src={}): {} | {}",
                 probe.label, addr, rva, src, hex, ascii
@@ -2606,15 +3205,29 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
                         "engine_hook: [TRACE1] body probe {} rva=0x{:x} (resolved=0x{:x}) UnexpectedPrologue — запуск backward scanner...",
                         probe.label, probe.rva, rva
                     ));
-                    if let Some(entry) = crate::hook::signature_debug::find_function_entry_backward_default(&layout, rva) {
+                    if let Some(entry) =
+                        crate::hook::signature_debug::find_function_entry_backward_default(
+                            &layout, rva,
+                        )
+                    {
                         diag::log_line(&format!(
                             "engine_hook: [TRACE2] BACKWARD SCANNER: probe {} entry=0x{:x} (offset={} bytes back), prologue={:?}",
-                            probe.label, entry.entry_rva, entry.offset_from_known, entry.prologue_type
+                            probe.label,
+                            entry.entry_rva,
+                            entry.offset_from_known,
+                            entry.prologue_type
                         ));
                         // Логируем байты реальной точки входа для обновления сигнатуры
                         if let Some(bytes) = read_bytes_at_addr(entry.entry_addr, 32) {
-                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                            let hex: String = bytes
+                                .iter()
+                                .map(|b| format!("{:02x}", b))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let ascii: String = bytes
+                                .iter()
+                                .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                                .collect();
                             diag::log_line(&format!(
                                 "engine_hook: ENTRY BYTES {} @ 0x{:x}: {} | {}",
                                 probe.label, entry.entry_addr, hex, ascii
@@ -2640,8 +3253,15 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
                         ));
                         let corrected_rva = entry.entry_addr.wrapping_sub(layout.base());
                         if let Some(bytes) = read_bytes_at_addr(entry.entry_addr, 32) {
-                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                            let ascii: String = bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                            let hex: String = bytes
+                                .iter()
+                                .map(|b| format!("{:02x}", b))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let ascii: String = bytes
+                                .iter()
+                                .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                                .collect();
                             diag::log_line(&format!(
                                 "engine_hook: RETRY PROBE BYTES {} @ 0x{:x}: {} | {}",
                                 probe.label, entry.entry_addr, hex, ascii
@@ -2660,7 +3280,10 @@ fn install_body_probes(layout: &EngineLayout, scan_results: &ScanResult, signatu
                                     "engine_hook: [TRACE6] body probe {} retry failed at corrected entry 0x{:x}: {err2:?}",
                                     probe.label, entry.entry_addr
                                 ));
-                                debug().note(&format!("body probe {} retry failed: {err2:?}", probe.label));
+                                debug().note(&format!(
+                                    "body probe {} retry failed: {err2:?}",
+                                    probe.label
+                                ));
                                 continue;
                             }
                         }
@@ -3163,18 +3786,13 @@ pub struct EngineBridge {
     /// Диагностические хуки сокетного слоя (подмена IAT `Engine.dll`).
     iat_hooks: Vec<IatHook>,
     /// Хуки GameCrypt на thunk'ах дешифра и шифра: дают открытые пакеты.
-    gamecrypt_hooks: Vec<ThunkHook>,
+    gamecrypt_thunks: Vec<ThunkHook>,
+    /// Хуки GameCrypt на **ячейках vtable** (`+0x78`/`+0x7C`): используются,
+    /// когда код крипты лежит в чужом модуле и патч thunk невозможен. Подмена
+    /// указателя в записываемой секции `Engine.dll` даёт тот же эффект.
+    gamecrypt_slots: Vec<SlotHook>,
     /// Зонды обработчиков приёма `+0x74`: какой путь живой и включена ли крипта.
     recv_probes: Vec<ThunkHook>,
-    /// Перенаправленные слоты живой vtable: `(адрес слота, исходное значение,
-    /// ожидаемый thunk)`.
-    ///
-    /// Если живая таблица ведёт слот крипты **прямо в тело**, thunk-хук не
-    /// исполняется и пакеты приходят закрытыми. Слот возвращается на thunk —
-    /// семантика вызова не меняется (thunk ведёт ровно в то же тело), но вызов
-    /// снова проходит через наш детур. При снятии восстанавливается исходное
-    /// значение, поэтому клиент остаётся работоспособным без адаптера.
-    slot_fixups: Vec<(u32, u32, u32)>,
     base: u32,
 }
 
@@ -3250,9 +3868,17 @@ impl EngineBridge {
         diag::log_line("engine_hook: resolving recv addr (ReceivedRawPacket)");
         diag::flush();
         let (recv_addr_opt, recv_src) = crate::hook::scanner::resolve_body_addr(
-            &layout, &scan_results, "ReceivedRawPacket", EngineRvas::RECEIVED_RAW_PACKET, Some(&signature_cache)
+            &layout,
+            &scan_results,
+            "ReceivedRawPacket",
+            EngineRvas::RECEIVED_RAW_PACKET,
+            Some(&signature_cache),
         );
-        diag::log_line(&format!("engine_hook: recv resolved: opt={:?}, src={}", recv_addr_opt.is_some(), recv_src));
+        diag::log_line(&format!(
+            "engine_hook: recv resolved: opt={:?}, src={}",
+            recv_addr_opt.is_some(),
+            recv_src
+        ));
         diag::flush();
         
         // ПРИОРИТЕТ: SEND_RAW_BUNCH (0x463100) — то, что хукают открытые боты (ciws/L2Bot, xarkes).
@@ -3261,9 +3887,17 @@ impl EngineBridge {
         diag::log_line("engine_hook: resolving send addr (SendRawBunch — primary)");
         diag::flush();
         let (send_addr_opt, send_src) = crate::hook::scanner::resolve_body_addr(
-            &layout, &scan_results, "SendRawBunch", EngineRvas::SEND_RAW_BUNCH, Some(&signature_cache)
+            &layout,
+            &scan_results,
+            "SendRawBunch",
+            EngineRvas::SEND_RAW_BUNCH,
+            Some(&signature_cache),
         );
-        diag::log_line(&format!("engine_hook: send resolved: opt={:?}, src={}", send_addr_opt.is_some(), send_src));
+        diag::log_line(&format!(
+            "engine_hook: send resolved: opt={:?}, src={}",
+            send_addr_opt.is_some(),
+            send_src
+        ));
         diag::flush();
         
         // Fallback на SendBunch если SendRawBunch не найден
@@ -3271,12 +3905,20 @@ impl EngineBridge {
         diag::flush();
         let (send_addr_opt2, send_src2) = if send_addr_opt.is_none() {
             crate::hook::scanner::resolve_body_addr(
-                &layout, &scan_results, "SendBunch", EngineRvas::SEND_BUNCH, Some(&signature_cache)
+                &layout,
+                &scan_results,
+                "SendBunch",
+                EngineRvas::SEND_BUNCH,
+                Some(&signature_cache),
             )
         } else {
             (send_addr_opt, send_src)
         };
-        diag::log_line(&format!("engine_hook: send2 resolved: opt={:?}, src={}", send_addr_opt2.is_some(), send_src2));
+        diag::log_line(&format!(
+            "engine_hook: send2 resolved: opt={:?}, src={}",
+            send_addr_opt2.is_some(),
+            send_src2
+        ));
         diag::flush();
         
         // Fallback на FlushNet если оба не найдены
@@ -3284,12 +3926,20 @@ impl EngineBridge {
         diag::flush();
         let (send_addr_opt3, send_src3) = if send_addr_opt2.is_none() {
             crate::hook::scanner::resolve_body_addr(
-                &layout, &scan_results, "FlushNet", EngineRvas::FLUSH_NET, Some(&signature_cache)
+                &layout,
+                &scan_results,
+                "FlushNet",
+                EngineRvas::FLUSH_NET,
+                Some(&signature_cache),
             )
         } else {
             (send_addr_opt2, send_src2)
         };
-        diag::log_line(&format!("engine_hook: send3 resolved: opt={:?}, src={}", send_addr_opt3.is_some(), send_src3));
+        diag::log_line(&format!(
+            "engine_hook: send3 resolved: opt={:?}, src={}",
+            send_addr_opt3.is_some(),
+            send_src3
+        ));
         diag::flush();
         
         // Тела для inline-хуков — best-effort: отсутствие адреса или пролога не
@@ -3327,14 +3977,19 @@ impl EngineBridge {
         diag::log_line("engine_hook: installing recv hook (no thread freeze)");
         diag::flush();
         let recv_hook = if recv_ok && (profile_trusted || recv_src == "export") {
-            match unsafe { InlineHook::install(recv_addr as usize, hook_recv as *const () as usize) } {
+            match unsafe {
+                InlineHook::install(recv_addr as usize, hook_recv as *const () as usize)
+            } {
                 Ok(hook) => {
                     ORIG_RECV.store(hook.trampoline() as usize, Ordering::SeqCst);
                     diag::log_line(&format!(
                         "engine_hook: recv hooked rva=0x{recv_rva:x} src={recv_src} trampoline=0x{:08x}",
                         hook.trampoline() as usize
                     ));
-                    debug().note(&format!("recv trampoline=0x{:08x}", hook.trampoline() as usize));
+                    debug().note(&format!(
+                        "recv trampoline=0x{:08x}",
+                        hook.trampoline() as usize
+                    ));
                     Some(hook)
                 }
                 Err(err) => {
@@ -3355,14 +4010,19 @@ impl EngineBridge {
         diag::log_line("engine_hook: installing send hook");
         diag::flush();
         let send_hook = if send_ok && (profile_trusted || send_src3 == "export") {
-            match unsafe { InlineHook::install(send_addr as usize, hook_send as *const () as usize) } {
+            match unsafe {
+                InlineHook::install(send_addr as usize, hook_send as *const () as usize)
+            } {
                 Ok(hook) => {
                     ORIG_SEND.store(hook.trampoline() as usize, Ordering::SeqCst);
                     diag::log_line(&format!(
                         "engine_hook: send hooked rva=0x{send_rva:x} src={send_src3} trampoline=0x{:08x}",
                         hook.trampoline() as usize
                     ));
-                    debug().note(&format!("send trampoline=0x{:08x}", hook.trampoline() as usize));
+                    debug().note(&format!(
+                        "send trampoline=0x{:08x}",
+                        hook.trampoline() as usize
+                    ));
                     Some(hook)
                 }
                 Err(err) => {
@@ -3414,25 +4074,16 @@ impl EngineBridge {
 
         // Запускаем фоновый страж критических хуков (проверка каждые 2 сек)
         let _ = HOOK_GUARDIAN_THREAD.lock().unwrap().insert(std::thread::spawn(|| {
+            register_own_thread();
             diag::log_line("hook_guardian: started (interval=2s)");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                // Окно патча: не аллоцируем, пока игровые потоки остановлены.
+                wait_while_frozen();
                 
                 // Проверяем и восстанавливаем SendRawBunch хук
                 if let Some(&(target, effective_detour)) = SEND_RAW_BUNCH_HOOK.get() {
-                    let mut current = [0_u8; PROLOGUE_LEN];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), PROLOGUE_LEN);
-                    }
-                    let hook_ok = if current[0] == 0xE9 {
-                        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
-                        let dest = (target as i64 + 5 + rel as i64) as usize;
-                        dest == effective_detour
-                    } else {
-                        false
-                    };
-                    
-                    if !hook_ok {
+                    if !patch_points_to(target, effective_detour) {
                         diag::log_line(&format!(
                             "hook_guardian: SendRawBunch hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
                             target, effective_detour
@@ -3443,25 +4094,17 @@ impl EngineBridge {
                                 "hook_guardian: SendRawBunch hook RESTORED trampoline=0x{:08x}",
                                 new_hook.trampoline() as usize
                             ));
+                            // Деструктор вернул бы пролог, сняв только что
+                            // поставленный патч. Трамплин живёт до конца
+                            // процесса, поэтому хук намеренно не освобождаем.
+                            std::mem::forget(new_hook);
                         }
                     }
                 }
                 
                 // Проверяем и восстанавливаем WSASend body probe хук
                 if let Some(&(target, effective_detour)) = WSASend_BODY_PROBE_HOOK.get() {
-                    let mut current = [0_u8; PROLOGUE_LEN];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), PROLOGUE_LEN);
-                    }
-                    let hook_ok = if current[0] == 0xE9 {
-                        let rel = i32::from_le_bytes([current[1], current[2], current[3], current[4]]);
-                        let dest = (target as i64 + 5 + rel as i64) as usize;
-                        dest == effective_detour
-                    } else {
-                        false
-                    };
-                    
-                    if !hook_ok {
+                    if !patch_points_to(target, effective_detour) {
                         diag::log_line(&format!(
                             "hook_guardian: WSASend body probe hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
                             target, effective_detour
@@ -3473,6 +4116,51 @@ impl EngineBridge {
                                 "hook_guardian: WSASend body probe RESTORED trampoline=0x{:08x}",
                                 new_hook.trampoline() as usize
                             ));
+                            std::mem::forget(new_hook);
+                        }
+                    }
+                }
+
+                // Обёртка приёма `+0x74` — единственный источник открытого IN.
+                // Если её патч пропал или живой слот vtable указывает уже на
+                // другой thunk (переподключение), обёртка больше не вызывается.
+                // Держать после этого сокетный слой выключенным нельзя: IN
+                // исчез бы совсем при живом клиенте. Снимаем мьют и сообщаем.
+                #[cfg(target_arch = "x86")]
+                {
+                    let client_target = RECV_CLIENT_HOOK_TARGET.load(Ordering::SeqCst);
+                    let client_detour = RECV_CLIENT_HOOK_DETOUR.load(Ordering::SeqCst);
+                    if client_target != 0 && RECV_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) != 0 {
+                        let patched = patch_points_to(client_target, client_detour);
+                        let engine_base = ENGINE_BASE.load(Ordering::SeqCst);
+                        let live_still_hooked = engine_base == 0
+                            || resolve_live_vtable_thunk(engine_base, VTABLE_CLIENT_SOCKET, 0x74)
+                                .is_some_and(|(thunk, _)| thunk == client_target as u32);
+                        if !patched || !live_still_hooked {
+                            RECV_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "hook_guardian: recv probe hook inactive (patched={patched} live_slot={live_still_hooked}) at 0x{client_target:08x} — plaintext mute released, socket layer publishes IN again"
+                            ));
+                        }
+                    }
+                }
+
+                // Подмена ячейки шифра `+0x78` — единственный источник открытого
+                // OUT, когда код крипты в чужом модуле. При потере подмены
+                // снимаем мьют, иначе OUT исчез бы вовсе.
+                #[cfg(target_arch = "x86")]
+                {
+                    let slot_target = SEND_SLOT_HOOK_TARGET.load(Ordering::SeqCst);
+                    let slot_detour = SEND_SLOT_HOOK_DETOUR.load(Ordering::SeqCst);
+                    if slot_target != 0 && SEND_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) != 0 {
+                        let patched = read_u32(slot_target as u32)
+                            .map(|value| value as usize == slot_detour)
+                            .unwrap_or(false);
+                        if !patched {
+                            SEND_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
+                            diag::log_line(&format!(
+                                "hook_guardian: encrypt slot hook inactive at 0x{slot_target:08x} — plaintext mute released, socket layer publishes OUT again"
+                            ));
                         }
                     }
                 }
@@ -3482,8 +4170,14 @@ impl EngineBridge {
         // Само-проверка: перечитываем оба пролога и убеждаемся, что по адресам
         // тел стоит `jmp` именно на наши детуры. Ловит и промах базы, и
         // перезапись патча защитой клиента — иначе счётчики молчат без причины.
-        let recv_patched = recv_hook.as_ref().map(|hook| hook.verify_patched()).unwrap_or(false);
-        let send_patched = send_hook.as_ref().map(|hook| hook.verify_patched()).unwrap_or(false);
+        let recv_patched = recv_hook
+            .as_ref()
+            .map(|hook| hook.verify_patched())
+            .unwrap_or(false);
+        let send_patched = send_hook
+            .as_ref()
+            .map(|hook| hook.verify_patched())
+            .unwrap_or(false);
         diag::log_line(&format!(
             "engine_hook: patch verify recv={recv_patched} send={send_patched}"
         ));
@@ -3535,23 +4229,19 @@ impl EngineBridge {
 
         // GameCrypt: точная расшифровка на уровне движка. Хуки на thunk'ах
         // дают открытые пакеты в обоих направлениях с флагом `PKT_DECRYPTED`.
-        let gamecrypt_hooks = install_gamecrypt_hooks(base);
-
-        // Живая таблица может вести слот крипты прямо в тело, минуя thunk: тогда
-        // детур не исполняется. Возвращаем такие слоты на thunk — семантика
-        // вызова та же, но байты снова проходят через нас.
-        let slot_fixups = align_crypt_vtable_slots(base);
+        let gamecrypt = install_gamecrypt_hooks(base);
 
         // Зонды приёма: отвечают, какой `+0x74` живой и включена ли у объекта
         // крипта. Ставятся последними, потому что они только наблюдают.
         let recv_probes = install_recv_probes(base);
 
         diag::log_line(&format!(
-            "engine_hook: install done in {}ms (body probes={}, iat hooks={}, gamecrypt hooks={}, recv probes={})",
+            "engine_hook: install done in {}ms (body probes={}, iat hooks={}, gamecrypt thunks={}, gamecrypt slots={}, recv probes={})",
             started.elapsed().as_millis(),
             body_hooks.len(),
             iat_hooks.len(),
-            gamecrypt_hooks.len(),
+            gamecrypt.thunks.len(),
+            gamecrypt.slots.len(),
             recv_probes.len()
         ));
 
@@ -3561,7 +4251,10 @@ impl EngineBridge {
             if let Some(parent) = std::path::Path::new(&scan_complete_flag).parent() {
                 let flag_path = parent.join("scan_complete.flag");
                 let _ = std::fs::File::create(&flag_path);
-                diag::log_line(&format!("engine_hook: scan_complete.flag created at {}", flag_path.display()));
+                diag::log_line(&format!(
+                    "engine_hook: scan_complete.flag created at {}",
+                    flag_path.display()
+                ));
             }
         }
 
@@ -3576,9 +4269,9 @@ impl EngineBridge {
             hooks: inline_hooks,
             body_hooks,
             iat_hooks,
-            gamecrypt_hooks,
+            gamecrypt_thunks: gamecrypt.thunks,
+            gamecrypt_slots: gamecrypt.slots,
             recv_probes,
-            slot_fixups,
             base,
         })
     }
@@ -3636,17 +4329,31 @@ impl EngineBridge {
     }
 
     /// Снимает все установленные хуки: inline-хуки тел, IAT-хуки сокетного слоя
-    /// и диагностические зонды. Восстанавливает оригинальные байты в Engine.dll
-    /// и освобождает трамплины. Вызывается при остановке адаптера по команде
-    /// `Stop` из имени pipe, чтобы игровой клиент можно было освободить без
-    /// перезапуска.
+    /// и диагностические зонды. Восстанавливает оригинальные байты в Engine.dll.
+    /// Вызывается при остановке адаптера по команде `Stop` из имени pipe, чтобы
+    /// игровой клиент можно было освободить без перезапуска.
+    ///
+    /// Патчи снимаются при **замороженных потоках**: ни один поток игры не должен
+    /// исполнять перезаписываемый пролог или `E9` thunk в момент записи. Тела и
+    /// указатели оригиналов при этом **не обнуляются** — поток, вошедший в детур
+    /// до восстановления байтов, обязан довести вызов до оригинала.
     pub fn uninstall(&mut self) {
         diag::log_line("engine_hook: uninstall begin");
 
+        // Подписи тел собираем **до** заморозки: рост `Vec` требует кучи, а под
+        // заморозкой это недопустимо.
+        let body_labels: Vec<String> = self
+            .body_hooks
+            .iter()
+            .map(|(label, _)| (*label).to_owned())
+            .collect();
+
+        let freezer = ThreadFreezer::suspend_all();
+        let suspended = freezer.suspended();
+
         // Снимаем диагностические зонды тел
-        for (label, hook) in &mut self.body_hooks {
+        for (_, hook) in &mut self.body_hooks {
             hook.uninstall();
-            diag::log_line(&format!("engine_hook: uninstalled body probe {label}"));
         }
         self.body_hooks.clear();
 
@@ -3656,24 +4363,67 @@ impl EngineBridge {
         }
         self.hooks.clear();
 
-        // Восстанавливаем IAT-слоты сокетного слоя
+        // Восстанавливаем IAT-слоты сокетного слоя. Указатели трамплинов
+        // (`IAT_TRAMPS`, `ORIG_SEND`, `ORIG_RECV`) не обнуляем: naked-детур,
+        // проскочивший между возвратом слота и обнулением, обязан вызвать
+        // оригинал, иначе пакет потеряется и клиент разойдётся по протоколу.
         for hook in &self.iat_hooks {
             hook.uninstall();
         }
-        diag::log_line(&format!(
-            "engine_hook: uninstalled {} iat hooks",
-            self.iat_hooks.len()
-        ));
+        let iat_count = self.iat_hooks.len();
 
-        // Восстанавливаем слоты vtable, перенаправленные на thunk'и: клиент
-        // должен вернуться к исходным значениям таблицы.
-        for (slot_addr, original, _expected) in &self.slot_fixups {
-            let written = write_u32(*slot_addr, *original);
+        // GameCrypt и зонды приёма — тоже thunk-хуки: без восстановления их
+        // `E9` клиент остался бы с патченными байтами и вызывал бы наши
+        // детуры, у которых уже обнулён `ORIG`. Считаем отказы без аллокаций,
+        // а логируем после снятия заморозки.
+        let mut gamecrypt_failed = 0_usize;
+        for hook in &mut self.gamecrypt_thunks {
+            if !hook.restore() {
+                gamecrypt_failed += 1;
+            }
+        }
+        self.gamecrypt_thunks.clear();
+        for hook in &mut self.gamecrypt_slots {
+            if !hook.restore() {
+                gamecrypt_failed += 1;
+            }
+        }
+        self.gamecrypt_slots.clear();
+        let mut recv_failed = 0_usize;
+        for hook in &mut self.recv_probes {
+            if !hook.restore() {
+                recv_failed += 1;
+            }
+        }
+        self.recv_probes.clear();
+        // Адреса тел (`RECV_PROBE_*_BODY`) НЕ обнуляем: они указывают в
+        // `Engine.dll` и остаются валидными, а поток, уже вошедший в детур до
+        // восстановления `E9`, обязан довести вызов до тела. Обнуление здесь
+        // заставило бы такой вызов вернуться без обработки кадра, и клиент
+        // получил бы рассинхрон протокола.
+        RECV_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
+        SEND_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
+
+        drop(freezer);
+
+        // Заморозка снята — только теперь безопасно логировать.
+        diag::log_line(&format!(
+            "engine_hook: uninstall freezing threads suspended={suspended}"
+        ));
+        for label in body_labels {
+            diag::log_line(&format!("engine_hook: uninstalled body probe {label}"));
+        }
+        diag::log_line(&format!("engine_hook: uninstalled {iat_count} iat hooks"));
+        if gamecrypt_failed > 0 {
             diag::log_line(&format!(
-                "engine_hook: slot 0x{slot_addr:08x} restored to 0x{original:08x} (ok={written})"
+                "engine_hook: gamecrypt thunk restore FAILED for {gamecrypt_failed} hook(s), patch stays active"
             ));
         }
-        self.slot_fixups.clear();
+        if recv_failed > 0 {
+            diag::log_line(&format!(
+                "engine_hook: recv probe thunk restore FAILED for {recv_failed} hook(s), patch stays active"
+            ));
+        }
 
         // Сбрасываем базу, чтобы повторная инициализация не считала её валидной
         ENGINE_BASE.store(0, Ordering::SeqCst);
@@ -3709,20 +4459,17 @@ impl EngineBridge {
         } else {
             body.join(",")
         };
-        let gamecrypt: Vec<String> = if self.gamecrypt_hooks.len() == 2 {
-            // Первым ставится дешифр, вторым — шифр (порядок в
-            // `install_gamecrypt_hooks`).
-            vec![
-                format!("dec={}", self.gamecrypt_hooks[0].verify_patched()),
-                format!("enc={}", self.gamecrypt_hooks[1].verify_patched()),
-            ]
-        } else {
-            self.gamecrypt_hooks
-                .iter()
-                .enumerate()
-                .map(|(index, hook)| format!("{index}={}", hook.verify_patched()))
-                .collect()
-        };
+        let mut gamecrypt: Vec<String> = Vec::new();
+        // Порядок в `install_gamecrypt_hooks`: сначала thunk дешифра, затем
+        // thunk шифра; при неудаче последнего — подмена ячейки `+0x78`.
+        if let Some(hook) = self.gamecrypt_thunks.first() {
+            gamecrypt.push(format!("dec={}", hook.verify_patched()));
+        }
+        if let Some(hook) = self.gamecrypt_thunks.get(1) {
+            gamecrypt.push(format!("enc={}", hook.verify_patched()));
+        } else if let Some(hook) = self.gamecrypt_slots.first() {
+            gamecrypt.push(format!("enc_slot={}", hook.verify_patched()));
+        }
         let gamecrypt_text = if gamecrypt.is_empty() {
             "none".to_owned()
         } else {
@@ -3738,24 +4485,9 @@ impl EngineBridge {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        // Перенаправленные слоты видны в каждой строке: если слот снова увели
-        // из-под нас, это заметно сразу, а не по молчанию крипты.
-        let slots = if self.slot_fixups.is_empty() {
-            "none".to_owned()
-        } else {
-            self.slot_fixups
-                .iter()
-                .map(|(slot_addr, original, expected)| {
-                    let now = read_u32_checked(*slot_addr as usize).unwrap_or(0);
-                    let aligned = now == *expected;
-                    format!("0x{slot_addr:08x}(was=0x{original:08x},ok={aligned})")
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        };
         format!(
             "patch now: body recv={recv_ok} send={send_ok} iat={iat_text} \
-             gamecrypt={gamecrypt_text} recv_probes={recv_probes} slots={slots} probes={body_text}\n{}",
+             gamecrypt={gamecrypt_text} recv_probes={recv_probes} probes={body_text}\n{}",
             debug().snapshot()
         )
     }
@@ -3765,7 +4497,13 @@ impl EngineBridge {
         debug().install_notes()
     }
 
-    /// Снимает хуки и запрещает детурам вызывать трамплин.
+    /// Снимает хуки, не оставляя детурам пути исполнения в никуда.
+    ///
+    /// Порядок важен: патчи снимаются при замороженных потоках, а указатели
+    /// оригиналов **не обнуляются**. Поток, вошедший в детур до возврата байтов,
+    /// обязан довести вызов до оригинала — иначе кадр `ReceivedRawPacket`/
+    /// `SendRawBunch` теряется и клиент расходится по протоколу. Трамплины
+    /// живут до конца процесса (см. [`InlineHook::uninstall`]).
     pub fn shutdown(&mut self) {
         diag::log_line(&format!(
             "engine_hook: shutdown begin recv_hits={} send_hits={} gamecrypt dec={} enc={}",
@@ -3774,49 +4512,67 @@ impl EngineBridge {
             self.gamecrypt_decrypt_hits(),
             self.gamecrypt_encrypt_hits()
         ));
-        // Сначала возвращаем слоты IAT, чтобы новые вызовы шли в оригинал, и
-        // только потом обнуляем указатели: детур не должен увидеть `orig=0`.
+        let freezer = ThreadFreezer::suspend_all();
+        let suspended = freezer.suspended();
+
+        // Возвращаем слоты IAT тем же проходом, что и остальные патчи.
         for hook in &self.iat_hooks {
             hook.uninstall();
         }
-        for slot in &IAT_TRAMPS {
-            slot.store(0, Ordering::SeqCst);
-        }
 
-        ORIG_SEND.store(0, Ordering::SeqCst);
-        ORIG_RECV.store(0, Ordering::SeqCst);
-        // GameCrypt: сначала возвращаем thunk'и — новые вызовы идут прямо в тело.
+        // GameCrypt: возвращаем thunk'и — новые вызовы идут прямо в тело.
         // Адреса тел (`GAMECRYPT_*_ORIG`) не обнуляем: они указывают в
         // `Engine.dll` и остаются валидными, а детур после восстановления thunk
         // уже никогда не исполняется. Обнуление здесь создавало бы окно, в
         // котором вошедший детур не вызвал бы оригинал и клиент получил бы
         // пакет без расшифровки.
-        for hook in &mut self.gamecrypt_hooks {
-            hook.restore();
+        // Результаты собираем без аллокаций, логируем после снятия заморозки.
+        let mut gamecrypt_failed = 0_usize;
+        for hook in &mut self.gamecrypt_thunks {
+            if !hook.restore() {
+                gamecrypt_failed += 1;
+            }
         }
-        // Перенаправленные слоты возвращаются после восстановления thunk'ов:
-        // сначала код thunk'а снова становится `E9 -> тело`, и только потом слот
-        // указывает на него. Обратный порядок дал бы вызов нашего детура без
-        // оригинала.
-        for (slot_addr, original, _expected) in &self.slot_fixups {
-            let written = write_u32(*slot_addr, *original);
-            diag::log_line(&format!(
-                "gamecrypt: slot 0x{slot_addr:08x} restored to 0x{original:08x} (ok={written})"
-            ));
+        for hook in &mut self.gamecrypt_slots {
+            if !hook.restore() {
+                gamecrypt_failed += 1;
+            }
         }
-        self.slot_fixups.clear();
         // Зонды приёма снимаются после GameCrypt: они тоже thunk-хуки и должны
         // вернуть исходные `E9`, чтобы клиент продолжил работать без адаптера.
+        let mut recv_failed = 0_usize;
         for hook in &mut self.recv_probes {
-            hook.restore();
+            if !hook.restore() {
+                recv_failed += 1;
+            }
         }
-        RECV_PROBE_CLIENT_BODY.store(0, Ordering::SeqCst);
-        RECV_PROBE_AUTH_BODY.store(0, Ordering::SeqCst);
+        // Обёртки сняты, значит сокетный слой снова единственный источник
+        // IN-наблюдений (как и до установки). Сами адреса тел не обнуляем:
+        // поток, вошедший в детур до восстановления `E9`, должен довести вызов
+        // до тела, иначе кадр был бы потерян.
+        RECV_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
+        SEND_PLAINTEXT_ACTIVE.store(0, Ordering::SeqCst);
         for hook in &mut self.hooks {
             hook.uninstall();
         }
         for (_, hook) in &mut self.body_hooks {
             hook.uninstall();
+        }
+        drop(freezer);
+
+        // Заморозка снята — только теперь безопасно логировать.
+        diag::log_line(&format!(
+            "engine_hook: shutdown freezing threads suspended={suspended}"
+        ));
+        if gamecrypt_failed > 0 {
+            diag::log_line(&format!(
+                "engine_hook: gamecrypt thunk restore FAILED for {gamecrypt_failed} hook(s) at shutdown"
+            ));
+        }
+        if recv_failed > 0 {
+            diag::log_line(&format!(
+                "engine_hook: recv probe thunk restore FAILED for {recv_failed} hook(s) at shutdown"
+            ));
         }
         diag::log_line("engine_hook: shutdown done (hooks removed)");
     }
@@ -3909,11 +4665,17 @@ unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32
         debug().record_recv(this as usize, data as usize, len, slice, current_tid());
         let (packets, resynced) = assemble_chunk(slice);
         debug().record_assembled(packets.len(), resynced);
-        for packet in packets {
-            if let Some(ring) = RING_IN.get()
-                && !ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet))
-            {
-                debug().record_lost(Direction::In);
+        // Когда обёртка `+0x74` уже доказала работу, IN-кадры публикует она.
+        // Здесь флаг проверяется осознанно **без** метки обёртки: этот путь
+        // вызывается изнутри неё, и TLS-условие отключило бы его навсегда,
+        // если бы обёртка не смогла опубликовать ни одного кадра.
+        if RECV_PLAINTEXT_ACTIVE.load(Ordering::SeqCst) == 0 {
+            for packet in packets {
+                if let Some(ring) = RING_IN.get()
+                    && !ring.try_push(ObservedPacket::new(now_ms(), PKT_DECRYPTED, packet))
+                {
+                    debug().record_lost(Direction::In);
+                }
             }
         }
     }
@@ -3935,12 +4697,6 @@ unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32
 /// 
 /// ВАЖНО: Используем thiscall — как рабочий hook_recv. В этой сборке SendBunch использует thiscall.
 unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, merge: i32) {
-    // IMMEDIATE LOG at function entry - before ANY other operations
-    diag::log_line(&format!(
-        "hook_send: IMMEDIATE ENTRY this=0x{:08x} bunch=0x{:08x} merge={} hook_send@0x{:08x}",
-        this as usize, bunch as usize, merge, hook_send as usize
-    ));
-
     SEND_HITS.fetch_add(1, Ordering::Relaxed);
     debug().record_send(this as usize, bunch as usize, merge, current_tid());
 
@@ -3973,8 +4729,15 @@ unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, mer
             static FIRST_SEND_LOGGED: AtomicU32 = AtomicU32::new(0);
             if FIRST_SEND_LOGGED.swap(1, Ordering::Relaxed) == 0 {
                 let preview_len = buf.len().min(64);
-                let hex: String = buf[..preview_len].iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-                let ascii: String = buf[..preview_len].iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect();
+                let hex: String = buf[..preview_len]
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ascii: String = buf[..preview_len]
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                    .collect();
                 diag::log_line(&format!(
                     "hook_send: FOutBunch@0x{:08x} first {} bytes: {} | {}",
                     bunch as usize, preview_len, hex, ascii
@@ -3997,18 +4760,19 @@ unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, mer
                 }
             } else if call_num % 100 == 0 {
                 diag::log_line(&format!(
-                    "hook_send: call #{} assembled 0 packets from {} bytes", call_num, buf.len()
+                    "hook_send: call #{} assembled 0 packets from {} bytes",
+                    call_num,
+                    buf.len()
                 ));
             }
         } else if call_num % 100 == 0 {
             diag::log_line(&format!(
-                "hook_send: call #{} read_bytes FAILED for bunch=0x{:08x}", call_num, bunch as usize
+                "hook_send: call #{} read_bytes FAILED for bunch=0x{:08x}",
+                call_num, bunch as usize
             ));
         }
     } else if call_num % 100 == 0 {
-        diag::log_line(&format!(
-            "hook_send: call #{} bunch=NULL", call_num
-        ));
+        diag::log_line(&format!("hook_send: call #{} bunch=NULL", call_num));
     }
 
     let orig = ORIG_SEND.load(Ordering::SeqCst);
@@ -4041,77 +4805,105 @@ fn assemble_chunk(chunk: &[u8]) -> (Vec<Vec<u8>>, bool) {
 /// `MinHook` делает то же самое (`MH_EnableHook`): ни один поток не должен
 /// исполнять перезаписываемые байты. Собственный поток пропускается — иначе
 /// получим самоблокировку.
+///
+/// **Порядок критичен.** Сначала потоки перечисляются и открываются
+/// (`OpenThread`), и только потом усыпляются одним проходом без аллокаций.
+/// Всё, что требует кучи (рост `Vec`, `format!`) или блокировок лога, делается
+/// **до** первого `SuspendThread`: остановленный поток мог держать блокировку
+/// кучи или мьютекс лога, и тогда наш поток завис бы навсегда (прогон `0.1.189`:
+/// лог оборвался ровно на входе в заморозку).
+///
+/// По той же причине вызывающий код обязан **не логировать** между созданием
+/// `ThreadFreezer` и его `drop`: см. [`EngineBridge`](super::runtime::EngineBridge)
+/// — все сообщения о патчах пишутся после снятия заморозки.
 struct ThreadFreezer {
     threads: Vec<isize>,
+    /// Ошибки перечисления/усыпления: логируются после возобновления потоков,
+    /// потому что под заморозкой запись в лог может встать на блокировке кучи.
+    errors: Vec<String>,
 }
 
 impl ThreadFreezer {
     fn suspend_all() -> Self {
         let pid = unsafe { GetCurrentProcessId() };
         let self_tid = unsafe { GetCurrentThreadId() };
-        let mut threads = Vec::new();
+
+        // Шаг 1: перечислить и открыть handle'ы, пока потоки ещё исполняются.
+        // Всё, что требует кучи (рост `Vec`, `format!`) или блокировок лога,
+        // делается здесь. Собственные потоки адаптера пропускаются: они
+        // исполняют наш код, и остановленный посреди `diag::log_line` поток
+        // держал бы мьютекс лога, на котором завис бы следующий вызов
+        // ([`register_own_thread`]).
+        let mut handles = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
 
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
-            diag::log_line(&format!(
+            errors.push(format!(
                 "engine_hook: thread snapshot failed (INVALID_HANDLE_VALUE) err={err}"
             ));
-            return Self { threads };
-        }
-
-        let mut entry = ThreadEntry32 {
-            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
-            cnt_usage: 0,
-            th32_thread_id: 0,
-            th32_owner_process_id: 0,
-            tp_base_pri: 0,
-            tp_delta_pri: 0,
-            dw_flags: 0,
-        };
-
-        if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
-            loop {
-                let belongs_here = entry.th32_owner_process_id == pid;
-                let is_self = entry.th32_thread_id == self_tid;
-                if belongs_here && !is_self {
-                    let handle =
-                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
-                    if handle != 0 {
-                        let previous = unsafe { SuspendThread(handle) };
-                        if previous == u32::MAX {
-                            let err = unsafe { GetLastError() };
-                            diag::log_line(&format!(
-                                "engine_hook: SuspendThread tid={} failed err={err}",
-                                entry.th32_thread_id
-                            ));
-                            unsafe { CloseHandle(handle) };
+        } else {
+            let mut entry = ThreadEntry32 {
+                dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+                cnt_usage: 0,
+                th32_thread_id: 0,
+                th32_owner_process_id: 0,
+                tp_base_pri: 0,
+                tp_delta_pri: 0,
+                dw_flags: 0,
+            };
+            if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+                loop {
+                    let belongs_here = entry.th32_owner_process_id == pid;
+                    let tid = entry.th32_thread_id;
+                    let skip = tid == self_tid || is_own_thread(tid);
+                    if belongs_here && !skip {
+                        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+                        if handle != 0 {
+                            handles.push(handle);
                         } else {
-                            threads.push(handle);
+                            let err = unsafe { GetLastError() };
+                            errors.push(format!(
+                                "engine_hook: OpenThread tid={tid} failed err={err}"
+                            ));
                         }
-                    } else {
-                        let err = unsafe { GetLastError() };
-                        diag::log_line(&format!(
-                            "engine_hook: OpenThread tid={} failed err={err}",
-                            entry.th32_thread_id
-                        ));
+                    }
+                    if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                        break;
                     }
                 }
-                if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
-                    break;
-                }
+            } else {
+                let err = unsafe { GetLastError() };
+                errors.push(format!(
+                    "engine_hook: Thread32First returned FALSE err={err} (size={}, ожидалось 28)",
+                    std::mem::size_of::<ThreadEntry32>()
+                ));
             }
-        } else {
-            let err = unsafe { GetLastError() };
-            diag::log_line(&format!(
-                "engine_hook: Thread32First returned FALSE err={err} \
-                 (size={}, ожидалось 28)",
-                std::mem::size_of::<ThreadEntry32>()
-            ));
+            unsafe { CloseHandle(snapshot) };
         }
 
-        unsafe { CloseHandle(snapshot) };
-        Self { threads }
+        // Шаг 2: поднять флаг заморозки, чтобы собственные фоновые потоки
+        // адаптера перестали аллоцировать, затем усыпить игровые потоки без
+        // единой аллокации и без записи в лог.
+        FREEZE_ACTIVE.store(1, Ordering::SeqCst);
+        let mut suspended: Vec<isize> = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let previous = unsafe { SuspendThread(handle) };
+            if previous == u32::MAX {
+                unsafe { CloseHandle(handle) };
+            } else {
+                suspended.push(handle);
+            }
+        }
+
+        // Шаг 3: ошибки не логируем: под заморозкой запись в лог требует кучи,
+        // а остановленный игровой поток мог держать блокировку кучи. Сообщаем
+        // их в `Drop` уже после возобновления потоков.
+        Self {
+            threads: suspended,
+            errors,
+        }
     }
 
     /// Сколько потоков удалось приостановить.
@@ -4125,6 +4917,14 @@ impl Drop for ThreadFreezer {
         for &handle in &self.threads {
             unsafe { ResumeThread(handle) };
             unsafe { CloseHandle(handle) };
+        }
+        // Потоки снова исполняются — снимаем флаг и только теперь логируем.
+        FREEZE_ACTIVE.store(0, Ordering::SeqCst);
+        if !self.errors.is_empty() {
+            let lines = std::mem::take(&mut self.errors);
+            for line in &lines {
+                diag::log_line(line);
+            }
         }
     }
 }

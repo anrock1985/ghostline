@@ -153,7 +153,7 @@ pub struct ChainCapture {
 ///
 /// Счётчики **накопительные** и живут всё время процесса: по ним видно, на
 /// какой границе расходятся вызовы детура, сформированные события и успешно
-/// опубликованные кадры (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 5).
+/// опубликованные кадры (`docs/stage1/14-decrypted-capture.md`, раздел 11).
 #[derive(Debug, Default)]
 pub struct Counters {
     /// Сколько раз детур приёма был **вызван** (включая пустые `len<=0`).
@@ -209,6 +209,18 @@ pub struct Counters {
     /// Сколько вызовов пришло с длиной, кратной 8 (признак блочного шифра).
     pub recv_probe_client_align8: AtomicU64,
     pub recv_probe_auth_align8: AtomicU64,
+    /// Сколько открытых IN-кадров опубликовала обёртка **клиентского**
+    /// обработчика `+0x74` (`CClientSocket`/`CDummySocket`).
+    ///
+    /// Это основной путь IN: клиентская крипта в прогоне `0.1.183` оказалась
+    /// вне `Engine.dll`, поэтому GameCrypt-хук молчит, а открытые байты даёт
+    /// возврат самого обработчика. Ненулевое значение при `gamecrypt: decrypt=0`
+    /// — норма, а не сбой.
+    ///
+    /// Кадры авторизационного сокета (`CAuthSocket`) сюда не входят: это другое
+    /// соединение, и по этому счётчику решают, можно ли глушить сокетный слой
+    /// игрового IN.
+    pub recv_probe_plaintext_published: AtomicU64,
     /// Путь последнего вызова зонда: [`RECV_PROBE_CLIENT`] или
     /// [`RECV_PROBE_AUTH`]; `NONE` — зонд ещё не срабатывал.
     pub recv_probe_last_path: AtomicU64,
@@ -512,6 +524,13 @@ impl DebugState {
         *guard = Some(capture);
     }
 
+    /// Учитывает открытый IN-кадр, опубликованный обёрткой `+0x74`.
+    pub fn record_recv_probe_plaintext(&self) {
+        self.counters
+            .recv_probe_plaintext_published
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Учитывает успешную публикацию кадра наблюдения в Pipe.
     pub fn record_published(&self, direction: Direction) {
         match direction {
@@ -618,7 +637,7 @@ impl DebugState {
         }
         let mut out = format!(
             "recv probe: client={client_hits} (crypto_on={} align8={}) \
-             auth={auth_hits} (crypto_on={} align8={})\n",
+             auth={auth_hits} (crypto_on={} align8={}) plaintext_pub={}\n",
             self.counters
                 .recv_probe_client_crypto_on
                 .load(Ordering::Relaxed),
@@ -627,6 +646,9 @@ impl DebugState {
                 .load(Ordering::Relaxed),
             self.counters.recv_probe_auth_crypto_on.load(Ordering::Relaxed),
             self.counters.recv_probe_auth_align8.load(Ordering::Relaxed),
+            self.counters
+                .recv_probe_plaintext_published
+                .load(Ordering::Relaxed),
         );
         let path = self.counters.recv_probe_last_path.load(Ordering::Relaxed);
         let path_name = match path {
@@ -1015,6 +1037,23 @@ mod tests {
         assert!(
             text.contains("live path: CAuthSocket last this=0x10002000 vtable=0x1088b69c"),
             "последним вызывался auth-обработчик: {text}"
+        );
+    }
+
+    /// Счётчик открытых IN-кадров обязан быть виден в снимке: при подменённой
+    /// клиентской крипте он единственное свидетельство, что поток идёт через
+    /// обёртку `+0x74`, а не через GameCrypt.
+    #[test]
+    fn recv_probe_snapshot_reports_plaintext_publications() {
+        let state = DebugState::new();
+        state.record_recv_probe(RECV_PROBE_CLIENT, 0x1234_5678, 0x1088_B52C, 1, 23);
+        state.record_recv_probe_plaintext();
+        state.record_recv_probe_plaintext();
+
+        let text = state.snapshot();
+        assert!(
+            text.contains("plaintext_pub=2"),
+            "снимок должен показывать открытые кадры обёртки: {text}"
         );
     }
 

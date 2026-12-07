@@ -34,7 +34,10 @@
 | [Локальный контрольный прогон](tools/collect/test/INVARIANTS.md) | [INV-GL-19](tools/collect/test/INVARIANTS.md#inv-gl-19) |
 | [Статус сценариев](tools/collect/x64dbg/INVARIANTS.md) | [INV-GL-20](tools/collect/x64dbg/INVARIANTS.md#inv-gl-20) |
 | [Исходники исследовательских диаграмм](docs/research/INVARIANTS.md) | [INV-GL-21](docs/research/INVARIANTS.md#inv-gl-21) |
-| [Отрицательные проверки этапа 0](archive/stage0/faults/INVARIANTS.md) | [INV-GL-22](archive/stage0/faults/INVARIANTS.md#inv-gl-22) |
+
+> `INV-GL-22` (отрицательные проверки этапа 0) снят вместе с архивным стендом
+> `archive/stage0`: стенд исключён, гарантии этапа 0 остаются в истории Git.
+> Номер больше не переиспользуется.
 
 ## Предложения этапа 1
 
@@ -42,12 +45,8 @@
 
 ## Инварианты этапа 0
 
-Прежние ID сохранены за исходными определениями.
+Прежние ID сохранены за исходными определениями. Определения стенда `archive/stage0` (INV-S0-*) исключены вместе с каталогом; они остаются в истории Git и не переиспользуются.
 
 | Область | ID и определения |
 |---|---|
 | [Диаграмма приёмки](docs/stage0/INVARIANTS.md) | [INV-PLAN-IPC-01](docs/stage0/INVARIANTS.md#inv-plan-ipc-01), [INV-PLAN-IPC-02](docs/stage0/INVARIANTS.md#inv-plan-ipc-02) |
-| [Архивный стенд](archive/stage0/INVARIANTS.md) | [INV-S0-01](archive/stage0/INVARIANTS.md#inv-s0-01), [INV-S0-02](archive/stage0/INVARIANTS.md#inv-s0-02), [INV-S0-03](archive/stage0/INVARIANTS.md#inv-s0-03), [INV-S0-04](archive/stage0/INVARIANTS.md#inv-s0-04), [INV-S0-05](archive/stage0/INVARIANTS.md#inv-s0-05), [INV-S0-06](archive/stage0/INVARIANTS.md#inv-s0-06), [INV-S0-07](archive/stage0/INVARIANTS.md#inv-s0-07), [INV-S0-08](archive/stage0/INVARIANTS.md#inv-s0-08), [INV-S0-09](archive/stage0/INVARIANTS.md#inv-s0-09) |
-| [Стенд Go](archive/stage0/go/INVARIANTS.md) | [INV-S0-GO-01](archive/stage0/go/INVARIANTS.md#inv-s0-go-01), [INV-S0-GO-02](archive/stage0/go/INVARIANTS.md#inv-s0-go-02) |
-| [Стенд Rust](archive/stage0/rust/INVARIANTS.md) | [INV-S0-RUST-01](archive/stage0/rust/INVARIANTS.md#inv-s0-rust-01), [INV-S0-RUST-02](archive/stage0/rust/INVARIANTS.md#inv-s0-rust-02) |
-| [Панель Go](archive/stage0/go/ig/INVARIANTS.md) | [INV-S0-GO-IG-01](archive/stage0/go/ig/INVARIANTS.md#inv-s0-go-ig-01), [INV-S0-GO-IG-02](archive/stage0/go/ig/INVARIANTS.md#inv-s0-go-ig-02) |

@@ -99,9 +99,23 @@ impl PacketAssembler {
 /// `tick_ms` — время фиксации, `flags` обычно `PKT_DECRYPTED` (байты уже без
 /// шифрования — это и есть смысл хука на границе plaintext).
 pub fn packet_in(tick_ms: u64, packet: Vec<u8>, flags: u8) -> Message {
+    packet_in_streamed(tick_ms, packet, flags, StreamKind::Game)
+}
+
+/// Готовит кадр `PacketIn` с явным признаком потока.
+///
+/// `RING_IN` общий для игрового и авторизационного соединений; признак берётся
+/// из флагов кадра (`ObservedPacket::stream`), поэтому login/char-select пакеты
+/// не выдают себя за игровые.
+pub fn packet_in_streamed(
+    tick_ms: u64,
+    packet: Vec<u8>,
+    flags: u8,
+    stream: StreamKind,
+) -> Message {
     Message::PacketIn {
         tick_ms,
-        stream: StreamKind::Game,
+        stream,
         pkt_flags: flags,
         raw: packet,
     }

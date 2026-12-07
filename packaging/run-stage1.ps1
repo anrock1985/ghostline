@@ -94,7 +94,7 @@ function Get-DumpState {
 # дампа, запрошенную длительность и код дочернего процесса в решение приёмки.
 # Возвращает объект: Ok (bool), ExitCode (int), Lines (список строк).
 #
-# Таблица решений (сверху вниз, docs/stage1/12-review-and-run-7136-fix-plan.md):
+# Таблица решений приёмки (сверху вниз, docs/stage1/14-decrypted-capture.md, раздел 12):
 #   1. ненулевой код probe, ошибка формата, status=error или несовместимый
 #      HelloAck                                            -> ошибка, 5;
 #   2. канал закрылся раньше окна, ошибки протокола/декода  -> прогон неполный, 5;
@@ -126,7 +126,7 @@ function Get-AcceptanceVerdict {
 
     # --- Код дочернего процесса -------------------------------------------
     # Любой ненулевой код probe означает ошибку прогона, даже если отчёт
-    # выглядит успешным (docs/stage1/12-review-and-run-7136-fix-plan.md, шаг 3.1).
+    # выглядит успешным (docs/stage1/14-decrypted-capture.md, раздел 12).
     if ($ChildExitCode -ne 0) {
         $add.Invoke('Процесс', ('probe завершился с кодом {0}' -f $ChildExitCode))
         $add.Invoke('Итог', 'ошибка прогона; приёмка не выполнена')
@@ -331,7 +331,7 @@ function Get-AcceptanceVerdict {
 # Запуск: .\run-stage1.ps1 -SelfTest
 function Invoke-SelfTest {
     # Фикстура прогона 20261203-034844 (PID 7136) из
-    # docs/stage1/12-review-and-run-7136-fix-plan.md, раздел 1.
+    # docs/stage1/14-decrypted-capture.md, раздел 2 (прогон 0.1.192).
     $fixture7136 = @'
 {
   "status": "ok", "command": "watch", "pid": 7136,
@@ -695,7 +695,7 @@ if ($attach.Code -ne 0) {
 
 # Если адаптер уже был загружен, SHA-256 файла на диске НЕ описывает тот
 # экземпляр, что работает в процессе: с версией ранее загруженной DLL по нему
-# судить нельзя (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 5.1).
+# судить нельзя (`docs/stage1/14-decrypted-capture.md`, раздел 11).
 $alreadyLine = $attach.Output | Where-Object { $_ -match '^already_attached=\d+$' } | Select-Object -First 1
 if ($alreadyLine -eq 'already_attached=1') {
     Write-Log 'версия: already_attached=1 — в процессе работает ранее загруженный экземпляр;'

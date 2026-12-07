@@ -17,7 +17,7 @@
 //! поэтому цикл не может «застрять» в блокирующей операции и перешагнуть
 //! заданную длительность. Именно этот дефект — запрос 60 000 мс, а фактическое
 //! время около 128 000 мс — зафиксирован прогоном 16576
-//! (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 4). Следующее
+//! (`docs/stage1/14-decrypted-capture.md`, раздел 12). Следующее
 //! пробуждение — ближайшее из дедлайна, срока очередного `Ping` и готовности
 //! операции.
 
@@ -217,7 +217,7 @@ pub struct Sample {
 ///
 /// Ошибку процесса, формата отчёта, записи дампа или транспорта нельзя выдавать
 /// за штатное завершение: такие случаи выражаются [`WatchStats::fatal_error`] и
-/// ненулевым кодом процесса (`docs/stage1/11-watch-acceptance-fix-plan.md`).
+/// ненулевым кодом процесса (`docs/stage1/14-decrypted-capture.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StopReason {
     /// Истёк срок наблюдения (`--duration-ms`).
@@ -676,7 +676,7 @@ fn escape_json(value: &str) -> String {
 /// реализация обязана прекратить блокирующее ожидание к этому моменту и вернуть
 /// [`io::ErrorKind::TimedOut`] или [`io::ErrorKind::WouldBlock`]. Так один
 /// медленный `send` не может «съесть» окно наблюдения
-/// (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 4).
+/// (`docs/stage1/14-decrypted-capture.md`, раздел 12).
 pub trait Transport {
     /// Отправляет кадр как одно сообщение, не позже `deadline`.
     fn send(&mut self, frame: &[u8], deadline: Option<Instant>) -> io::Result<()>;
@@ -703,8 +703,8 @@ fn next_wakeup(deadline: Option<Instant>, next_ping: Option<Instant>) -> Option<
 ///
 /// Дедлайн — **одно** абсолютное время, вычисленное до отправки `Hello`; оно
 /// передаётся и в отправку, и в чтение, поэтому фактическое время наблюдения
-/// не превышает запрошенное (`docs/stage1/11-watch-acceptance-fix-plan.md`,
-/// шаг 4). Транспортная ошибка не считается штатным завершением: она попадает
+/// не превышает запрошенное (`docs/stage1/14-decrypted-capture.md`,
+/// раздел 12). Транспортная ошибка не считается штатным завершением: она попадает
 /// в [`WatchStats::fatal_error`], а прогон завершается со статусом `error`.
 pub fn run_watch<T: Transport>(
     transport: &mut T,
@@ -832,7 +832,7 @@ pub fn run_watch<T: Transport>(
 
     // Итоговый сброс дампа — тоже часть прогона: ошибка записи на диск делает
     // результат недостоверным и должна быть возвращена вызывающему
-    // (`docs/stage1/11-watch-acceptance-fix-plan.md`, шаг 1.5), даже если все
+    // (`docs/stage1/14-decrypted-capture.md`, раздел 12), даже если все
     // пакеты уже посчитаны.
     if let Some(writer) = dump.as_mut()
         && let Err(err) = writer.flush()

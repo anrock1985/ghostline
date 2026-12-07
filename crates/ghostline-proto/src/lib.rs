@@ -24,6 +24,12 @@ pub const CAP_SEND_PACKET: u32 = 0x0010;
 
 pub const PKT_DECRYPTED: u8 = 0x01;
 pub const PKT_SYNTHETIC: u8 = 0x02;
+/// Кадр снят с **авторизационного** сокета (`CAuthSocket`), а не с игрового.
+///
+/// Оба соединения публикуют в один `RING_IN`, но это разные потоки кадров:
+/// потребитель не должен применять игровые опкоды к login/char-select пакетам.
+/// Битый флаг переводит кадр в [`StreamKind::Login`].
+pub const PKT_AUTH_STREAM: u8 = 0x04;
 
 /// Код режима бэкенда `none` для `GhostlineSetBackend(mode: u32)` (`03` §3.3).
 pub const BACKEND_MODE_NONE: u32 = 0;

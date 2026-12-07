@@ -1,7 +1,0 @@
-LIBRARY stage0_adapter.dll
-EXPORTS
-    Stage0Version
-    Stage0SetMarker
-    Stage0Marker
-    Stage0ObserveWindow
-    Stage0Snapshot
