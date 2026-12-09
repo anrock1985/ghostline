@@ -250,62 +250,12 @@ static HARDCODED_SIGNATURES: &[HardcodedSignature] = &[
     // TickFlush, TickDispatch, SendCandidate1/2/3 убраны из хардкода — placeholder'ы
     // не совпадают с реальными прологами и заставляют сканер ползть по всему образу.
     // Они выучатся через backward scanner после успешного хука сетевых функций.
-    HardcodedSignature {
-        name: "WSASend",
-        // SEH пролог + sub esp,XX (подобрать по дампу Engine.dll)
-        // В OpenSource ботах WSASend часто имеет SEH пролог + sub esp,XX
-        pattern: &[
-            0x55, 0x8B, 0xEC,
-            0x6A, 0xFF,
-            0x68, 0x00, 0x00, 0x00, 0x00,
-            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
-            0x50,
-            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
-            0x83, 0xEC, 0x28,           // sub esp, 28 (предположительно для WSASend)
-            0x53, 0x56, 0x57,
-            0x89, 0x65, 0xF0,
-        ],
-        mask: &[
-            0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF,
-            0xFF, 0x00, 0x00, 0x00, 0x00,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF,           // sub esp, XX (конкретное значение!)
-            0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF,
-        ],
-        expected_rva: EngineRvas::SEND_RAW_BUNCH, // временно, обновится через backward scanner
-    },
-    HardcodedSignature {
-        name: "SendPacket",
-        // SEH пролог + sub esp,XX для UNetConnection::SendPacket
-        // В Unreal Engine SendPacket часто имеет похожий пролог на SendRawBunch но с другим stack size
-        pattern: &[
-            0x55, 0x8B, 0xEC,
-            0x6A, 0xFF,
-            0x68, 0x00, 0x00, 0x00, 0x00,
-            0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
-            0x50,
-            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00,
-            0x83, 0xEC, 0x40,           // sub esp, 40 (предположительно для SendPacket)
-            0x53, 0x56, 0x57,
-            0x89, 0x65, 0xF0,
-        ],
-        mask: &[
-            0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF,
-            0xFF, 0x00, 0x00, 0x00, 0x00,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF,           // sub esp, XX (конкретное значение!)
-            0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF,
-        ],
-        expected_rva: EngineRvas::SEND_PACKET,
-    },
+    //
+    // `WSASend` и `SendPacket` тоже удалены: их placeholder-паттерны
+    // (`83 EC 28`/`83 EC 40`) находили **чужие** тела, и эти адреса попадали в
+    // `addresses_cache.json` (прогон 0.1.193: `SendPacket` RVA 0x424a30 вместо
+    // 0x464800). Реальные адреса берутся из экспортов `ws2_32` и IAT
+    // (`install_iat_hooks`), а тела `SendRawBunch`/`SendBunch` — из сканера.
 ];
 
 /// Хардкодная сигнатура (для статического массива).
@@ -339,7 +289,7 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     // 1. Пробуем загрузить адреса из кэша (мгновенный старт при повторных запусках)
     let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
     let profile_version = crate::hook::signature_cache::current_profile_version();
-    let target_names = ["ReceivedRawPacket", "SendRawBunch", "FlushNet", "SendBunch", "ReadInput"];
+    let target_names = crate::hook::signature_cache::ADDRESS_CACHE_NAMES;
     let cached = crate::hook::signature_cache::try_load_cached_addresses(layout, &engine_sha256, &profile_version, &target_names);
     
     let mut results = cached.clone();

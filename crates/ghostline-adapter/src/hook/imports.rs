@@ -22,11 +22,7 @@ const MAX_DESCRIPTORS: usize = 256;
 const MAX_THUNKS: usize = 4096;
 const MAX_NAME_BYTES: usize = 256;
 
-/// Чтение образа по RVA. Возвращает `false`, если диапазон недоступен.
-pub trait ImageMemory {
-    /// Копирует `out.len()` байт по RVA `rva`.
-    fn read(&self, rva: u32, out: &mut [u8]) -> bool;
-}
+pub use crate::hook::image::ImageMemory;
 
 /// Один слот импорта PE32-образа: RVA ячейки IAT и имена.
 #[derive(Debug, Clone, PartialEq, Eq)]

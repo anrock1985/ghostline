@@ -164,13 +164,27 @@ impl PacketRing {
     }
 }
 
+/// Команда отправки: целевое соединение и открытый кадр L2.
+///
+/// `stream` выбирает сокет и функцию отправки: `Game` идёт через
+/// `CClientSocket::Send`, `Login` — через `CAuthSocket::Send`. Один кадр без
+/// потока отправить нельзя: игровой и авторизационный сокеты живут отдельно и
+/// требуют разных криптосостояний.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendCommand {
+    /// Соединение, в которое уйдёт кадр (`Game` или `Login`).
+    pub stream: StreamKind,
+    /// Полный кадр L2 с двухбайтовым префиксом длины.
+    pub raw: Vec<u8>,
+}
+
 /// Очередь исходящих команд адаптера фиксированной ёмкости.
 ///
 /// Кладёт IPC-поток, забирает игровой поток при drain (`03` §12.2). Мьютекс
 /// здесь обычный: и продюсер, и потребитель короткие, а команда формируется не
 /// в детуре, где блокировка запрещена.
 pub struct CommandQueue {
-    inner: Mutex<VecDeque<Vec<u8>>>,
+    inner: Mutex<VecDeque<SendCommand>>,
     capacity: usize,
 }
 
@@ -185,7 +199,7 @@ impl CommandQueue {
 
     /// Ставит команду в очередь. `false` — очередь полна (внешний код вернёт
     /// `ERR-GL-012 SendQueueFull`).
-    pub fn push(&self, command: Vec<u8>) -> bool {
+    pub fn push(&self, command: SendCommand) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
@@ -197,7 +211,7 @@ impl CommandQueue {
     }
 
     /// Забирает до `max` команд в порядке постановки.
-    pub fn drain(&self, max: usize) -> Vec<Vec<u8>> {
+    pub fn drain(&self, max: usize) -> Vec<SendCommand> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
@@ -305,11 +319,71 @@ mod tests {
     #[test]
     fn command_queue_honours_capacity() {
         let q = CommandQueue::with_capacity(2);
-        assert!(q.push(vec![1]));
-        assert!(q.push(vec![2]));
-        assert!(!q.push(vec![3]));
-        assert_eq!(q.drain(10), vec![vec![1], vec![2]]);
+        assert!(q.push(SendCommand {
+            stream: StreamKind::Game,
+            raw: vec![1],
+        }));
+        assert!(q.push(SendCommand {
+            stream: StreamKind::Login,
+            raw: vec![2],
+        }));
+        assert!(!q.push(SendCommand {
+            stream: StreamKind::Game,
+            raw: vec![3],
+        }));
+        assert_eq!(
+            q.drain(10),
+            vec![
+                SendCommand {
+                    stream: StreamKind::Game,
+                    raw: vec![1],
+                },
+                SendCommand {
+                    stream: StreamKind::Login,
+                    raw: vec![2],
+                },
+            ]
+        );
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn command_queue_drains_in_batches_preserving_order() {
+        let q = CommandQueue::with_capacity(8);
+        for value in 1..=5_u8 {
+            assert!(q.push(SendCommand {
+                stream: StreamKind::Game,
+                raw: vec![value],
+            }));
+        }
+        // Пакетный разбор `SendPacket` берёт не больше лимита и оставляет
+        // остаток в исходном порядке: адаптер дошлёт его следующим заходом.
+        let first: Vec<Vec<u8>> = q.drain(3).into_iter().map(|cmd| cmd.raw).collect();
+        assert_eq!(first, vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(q.len(), 2);
+        let rest: Vec<Vec<u8>> = q.drain(3).into_iter().map(|cmd| cmd.raw).collect();
+        assert_eq!(rest, vec![vec![4], vec![5]]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn command_queue_preserves_target_stream() {
+        // Login и Game могут стоять в одной очереди: поток выбирается при drain
+        // по каждой команде, а не по очереди целиком.
+        let q = CommandQueue::with_capacity(4);
+        assert!(q.push(SendCommand {
+            stream: StreamKind::Login,
+            raw: vec![3, 0, 0x00],
+        }));
+        assert!(q.push(SendCommand {
+            stream: StreamKind::Game,
+            raw: vec![3, 0, 0x38],
+        }));
+        let drained = q.drain(4);
+        assert_eq!(drained[0].stream, StreamKind::Login);
+        assert_eq!(drained[0].raw, vec![3, 0, 0x00]);
+        assert_eq!(drained[1].stream, StreamKind::Game);
+        assert_eq!(drained[1].raw, vec![3, 0, 0x38]);
     }
 
     #[test]

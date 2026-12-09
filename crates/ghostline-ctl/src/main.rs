@@ -612,6 +612,12 @@ fn handle_attach(opts: &Options) -> ExitCode {
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("hwnd="))
         .unwrap_or("0x0");
+    // Класс окна нужен для S2-ER-02: по нему видно, выбрано главное окно
+    // клиента или заставка/служебное окно.
+    let window_class = stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("window_class="))
+        .unwrap_or("");
     // Доказанный фактический режим действующего сервера (шаг 8.3 плана 12).
     let proven = stdout
         .lines()
@@ -637,9 +643,10 @@ fn handle_attach(opts: &Options) -> ExitCode {
             None => "null".to_owned(),
         };
         println!(
-            "{{\"status\":\"ok\",\"pid\":{},\"arch\":\"x86\",\"hwnd\":\"{}\",\"pipe\":\"{}\",\"protocol\":{},\"abi\":{},\"already_attached\":{},\"backend_mode\":{}}}",
+            "{{\"status\":\"ok\",\"pid\":{},\"arch\":\"x86\",\"hwnd\":\"{}\",\"window_class\":\"{}\",\"pipe\":\"{}\",\"protocol\":{},\"abi\":{},\"already_attached\":{},\"backend_mode\":{}}}",
             pid,
             escape_json(hwnd),
+            escape_json(window_class),
             escape_json(&pipe),
             PROTOCOL_VERSION,
             ABI_VERSION,
@@ -651,6 +658,7 @@ fn handle_attach(opts: &Options) -> ExitCode {
         println!("pid={pid}");
         println!("arch=x86");
         println!("hwnd={hwnd}");
+        println!("window_class={window_class}");
         println!("pipe={pipe}");
         println!("protocol={PROTOCOL_VERSION}");
         println!("abi={ABI_VERSION}");

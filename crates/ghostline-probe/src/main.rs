@@ -3,8 +3,10 @@
 //! Режим `watch` подключается к `\\.\pipe\ghostline-<pid>`, проходит рукопожатие
 //! `Hello`/`HelloAck`, затем только читает поток `PacketIn`/`PacketOut` (с
 //! периодическим `Ping` для живости и RTT) и пишет дамп с полными байтами пакетов.
-//! В игру probe ничего не отправляет — это первый шаг «attach → наблюдать»
-//! (`02` §7, `INV-GL-24`).
+//! Без `--send-hex` probe в игру ничего не отправляет — это первый шаг
+//! «attach → наблюдать» (`02` §7, `INV-GL-24`). С `--send-hex` probe после
+//! `HelloAck` один раз отправляет `SendPacket` теми же байтами, что клиент уже
+//! отправил сам: это обязательный эхо-тест пути отправки (`03` §7.3).
 //!
 //! Итог всегда печатается один раз. Неустранимая ошибка прогона даёт
 //! `status="error"` в отчёте и ненулевой код процесса; ошибка запуска (канал,
@@ -52,13 +54,16 @@ fn run(opts: &Options) -> Result<bool, String> {
     let mut dump = std::fs::File::create(&opts.dump)
         .map(std::io::BufWriter::new)
         .map_err(|err| format!("не удалось создать дамп {}: {err}", opts.dump.display()))?;
+    // Заголовок дампа. Отдельного режима маскирования больше нет: сырые байты
+    // обоих потоков пишутся одинаково.
     writeln!(
         dump,
-        "# ghostline-probe watch pid={} protocol={} abi={} run_id={}",
+        "# ghostline-probe watch pid={} version={} protocol={} abi={} run_id={}",
         opts.pid,
+        env!("CARGO_PKG_VERSION"),
         ghostline_proto::PROTOCOL_VERSION,
         ghostline_proto::ABI_VERSION,
-        opts.run_id.as_deref().unwrap_or("-")
+        opts.run_id.as_deref().unwrap_or("-"),
     )
     .map_err(|err| format!("запись заголовка дампа {}: {err}", opts.dump.display()))?;
     // Сбрасываем заголовок на диск сразу: оборванный прогон должен оставлять

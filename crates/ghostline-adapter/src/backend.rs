@@ -76,13 +76,53 @@ impl BackendMode {
     /// Маска при активном бэкенде — `0x0F`, без бэкенда — `0x03`
     /// (`docs/stage1/14-decrypted-capture.md`, разделы 6–9).
     pub fn capabilities(self) -> u32 {
-        let base = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER;
         if self.hooks_engine() {
-            base | CAP_PACKET_IN | ghostline_proto::CAP_PACKET_OUT
+            // Намерение режима: оба открытых потока ожидаются. Фактическая
+            // маска строится из установленных хуков через
+            // [`capabilities_for`] в адаптере.
+            capabilities_for(InstalledHooks {
+                packet_in: true,
+                packet_out: true,
+                send_packet: false,
+            })
         } else {
-            base
+            capabilities_for(InstalledHooks::default())
         }
     }
+}
+
+/// Фактически установленные пути перехвата.
+///
+/// Маска способностей в `HelloAck` должна отражать реальность, а не намерение
+/// (`INV-GL-09`): режим может быть `engine_packet`, но часть хуков не встала —
+/// тогда потребитель не должен ждать события, которых не будет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InstalledHooks {
+    /// Работает хотя бы один путь получения открытых `PacketIn`.
+    pub packet_in: bool,
+    /// Работает хотя бы один путь получения открытых `PacketOut`.
+    pub packet_out: bool,
+    /// Готов канал отправки `SendPacket` в движок (проверен эхо-тестом).
+    pub send_packet: bool,
+}
+
+/// Собирает маску способностей из фактически установленных путей.
+///
+/// `CAP_WINDOW_EVENTS` и `CAP_VISIBLE_MARKER` есть всегда: они работают на
+/// уровне окна и не зависят от хуков движка. Игровые биты добавляются только
+/// для действительно установленных путей (`INV-GL-09`).
+pub const fn capabilities_for(hooks: InstalledHooks) -> u32 {
+    let mut caps = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER;
+    if hooks.packet_in {
+        caps |= CAP_PACKET_IN;
+    }
+    if hooks.packet_out {
+        caps |= ghostline_proto::CAP_PACKET_OUT;
+    }
+    if hooks.send_packet {
+        caps |= ghostline_proto::CAP_SEND_PACKET;
+    }
+    caps
 }
 
 /// Максимальная длина `raw`, влезающая в кадр `PacketIn`/`PacketOut`.
@@ -128,6 +168,40 @@ mod tests {
         assert_eq!(caps & ghostline_proto::CAP_PACKET_OUT, ghostline_proto::CAP_PACKET_OUT);
         assert_eq!(caps & CAP_PACKET_IN, CAP_PACKET_IN);
         assert_eq!(caps & CAP_WINDOW_EVENTS, CAP_WINDOW_EVENTS);
+    }
+
+    #[test]
+    fn capabilities_follow_only_installed_paths() {
+        // Частичная установка: объявляем ровно то, что реально работает.
+        let in_only = capabilities_for(InstalledHooks {
+            packet_in: true,
+            ..InstalledHooks::default()
+        });
+        assert_eq!(in_only, CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN);
+        assert_eq!(in_only & ghostline_proto::CAP_PACKET_OUT, 0);
+
+        let out_only = capabilities_for(InstalledHooks {
+            packet_out: true,
+            ..InstalledHooks::default()
+        });
+        assert_eq!(out_only & CAP_PACKET_IN, 0);
+        assert_eq!(
+            out_only & ghostline_proto::CAP_PACKET_OUT,
+            ghostline_proto::CAP_PACKET_OUT
+        );
+
+        let send = capabilities_for(InstalledHooks {
+            packet_in: true,
+            packet_out: true,
+            send_packet: true,
+        });
+        assert_eq!(send & ghostline_proto::CAP_SEND_PACKET, ghostline_proto::CAP_SEND_PACKET);
+
+        // Без хуков остаются только оконные способности.
+        assert_eq!(
+            capabilities_for(InstalledHooks::default()),
+            CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER
+        );
     }
 
     #[test]

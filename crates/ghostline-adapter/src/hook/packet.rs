@@ -122,10 +122,20 @@ pub fn packet_in_streamed(
 }
 
 /// Готовит кадр `PacketOut` для пакета, ушедшего в движок из адаптера.
+///
+/// Поток берётся из флагов: `PKT_AUTH_STREAM` означает авторизационное
+/// соединение и обязан давать `stream=Login`. Раньше `stream` здесь был жёстко
+/// `Game`, из-за чего login-кадры (`PKT_DECRYPTED | PKT_AUTH_STREAM`) и их
+/// сокетные дубли выглядели игровым OUT.
 pub fn packet_out(tick_ms: u64, packet: Vec<u8>, flags: u8) -> Message {
+    let stream = if flags & ghostline_proto::PKT_AUTH_STREAM != 0 {
+        StreamKind::Login
+    } else {
+        StreamKind::Game
+    };
     Message::PacketOut {
         tick_ms,
-        stream: StreamKind::Game,
+        stream,
         pkt_flags: flags,
         raw: packet,
     }
@@ -155,6 +165,24 @@ pub fn validate_outgoing(raw: &[u8]) -> Result<usize, FrameError> {
         return Err(FrameError::TooLarge(declared));
     }
     Ok(declared)
+}
+
+/// Максимальный размер кадра, который принимает клиентский путь `Send`:
+/// движок форматирует тело в буфер `0x2000` байт с пределом `0x1FFE` на
+/// полезные данные и затем добавляет двухбайтовую длину.
+pub const MAX_CLIENT_SEND_PACKET: usize = 0x2000;
+
+/// Проверяет кадр `SendPacket` перед постановкой на отправку через клиент.
+///
+/// Дополнительно к [`validate_outgoing`] ограничивает размер буфером
+/// форматтера клиента: иначе движок молча не отправит пакет, а `Ack` уже
+/// подтвердит постановку. Возвращает длину тела без двухбайтового префикса.
+pub fn validate_client_send(raw: &[u8]) -> Result<usize, FrameError> {
+    let declared = validate_outgoing(raw)?;
+    if declared > MAX_CLIENT_SEND_PACKET {
+        return Err(FrameError::TooLarge(declared));
+    }
+    Ok(declared - 2)
 }
 
 #[cfg(test)]
@@ -217,6 +245,33 @@ mod tests {
     }
 
     #[test]
+    fn validate_client_send_returns_body_len() {
+        assert_eq!(validate_client_send(&[0x04, 0x00, 0x04, 0x00]), Ok(2));
+        assert_eq!(validate_client_send(&[0x03, 0x00, 0x38]), Ok(1));
+    }
+
+    #[test]
+    fn validate_client_send_rejects_bigger_than_engine_buffer() {
+        let mut raw = vec![0_u8; MAX_CLIENT_SEND_PACKET];
+        let declared = (MAX_CLIENT_SEND_PACKET as u16).to_le_bytes();
+        raw[0] = declared[0];
+        raw[1] = declared[1];
+        assert_eq!(validate_client_send(&raw), Ok(MAX_CLIENT_SEND_PACKET - 2));
+
+        let mut too_big = vec![0_u8; MAX_CLIENT_SEND_PACKET + 1];
+        let declared = ((MAX_CLIENT_SEND_PACKET + 1) as u16).to_le_bytes();
+        too_big[0] = declared[0];
+        too_big[1] = declared[1];
+        assert!(validate_client_send(&too_big).is_err());
+    }
+
+    #[test]
+    fn validate_client_send_rejects_broken_length() {
+        assert!(validate_client_send(&[0x05, 0x00, 0x04, 0x00]).is_err());
+        assert!(validate_client_send(&[0x02, 0x00, 0x01]).is_err());
+    }
+
+    #[test]
     fn packet_in_frame_roundtrips() {
         let packet = vec![0x03, 0x00, 0x38];
         let msg = packet_in(1234, packet.clone(), PKT_DECRYPTED);
@@ -231,5 +286,24 @@ mod tests {
                 raw: packet,
             }
         );
+    }
+
+    #[test]
+    fn packet_out_derives_login_stream_from_auth_flag() {
+        let packet = vec![0x03, 0x00, 0x00];
+        let login = packet_out(
+            1,
+            packet.clone(),
+            PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+        );
+        let game = packet_out(2, packet.clone(), PKT_DECRYPTED);
+        match login {
+            Message::PacketOut { stream, .. } => assert_eq!(stream, StreamKind::Login),
+            other => panic!("ожидался PacketOut, пришло {other:?}"),
+        }
+        match game {
+            Message::PacketOut { stream, .. } => assert_eq!(stream, StreamKind::Game),
+            other => panic!("ожидался PacketOut, пришло {other:?}"),
+        }
     }
 }

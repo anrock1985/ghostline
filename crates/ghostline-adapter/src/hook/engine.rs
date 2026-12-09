@@ -102,6 +102,29 @@ impl EngineRvas {
     pub const RECV_AUTH_THUNK: u32 = 0xAE93;
     /// Тело обработчика приёма `CAuthSocket`: `VA 0x10402F50`.
     pub const RECV_AUTH_BODY: u32 = 0x102F50;
+
+    /// Тело шифра авторизационного сокета (`CAuthSocket+0x80`):
+    /// `VA 0x10403140`, `thiscall (this, u8* buf, int* len)`, `ret 8`.
+    /// Скругляет `*len` до 8, дописывает XOR-контроль и прибавляет 8 к длине.
+    pub const AUTH_ENCRYPT_BODY: u32 = 0x103140;
+    /// Тело дешифра авторизационного сокета (`CAuthSocket+0x84`):
+    /// `VA 0x104031C0`.
+    pub const AUTH_DECRYPT_BODY: u32 = 0x1031C0;
+
+    /// `CClientSocket::Send` — отправка сырого тела через игровой сокет
+    /// (`VA 0x104029B0`). Это `stdcall`-подобный вызов с аргументами
+    /// `(this, fmt, ...)`; `fmt = "b"` копирует `(len, ptr)` в буфер движка.
+    /// Через него исполняется `SendPacket` (`S2-IF-05`), но только из игрового
+    /// потока (`INV-GL-11`).
+    pub const CLIENT_SEND: u32 = 0x1029B0;
+
+    /// `CAuthSocket::Send` — отправка сырого тела через авторизационный сокет
+    /// (`VA 0x10403040`, vtable-слот `+0x68`). Как и игровой `Send`, это
+    /// `cdecl`-вызов `(this, fmt, ...)`: `fmt = "b"` копирует `(len, ptr)` в
+    /// буфер `0x2000`, пишет двухбайтовую длину и при `[this+0x50BC] != 0`
+    /// шифрует тело слотом `+0x80`. Через него исполняется `SendPacket`
+    /// (`stream=Login`, `S2-IF-06`).
+    pub const AUTH_SEND: u32 = 0x103040;
 }
 
 /// Диагностический зонд одного тела `Engine.dll`: имя для лога и его RVA.
@@ -291,6 +314,13 @@ pub const CLIENT_CRYPT_KEY_OFFSET: u32 = 0x50D1;
 /// Смещение состояния NewCrypt/Blowfish в объекте `CAuthSocket`:
 /// `0x104031C0` прибавляет `0x6C3C` к `this` перед вызовом обёртки.
 pub const AUTH_CRYPT_STATE_OFFSET: u32 = 0x6C3C;
+
+/// Смещение handle сокета в объектах `CClientSocket`/`CAuthSocket`.
+///
+/// Оба `Send` (`0x104029B0`, `0x10403040`) берут `SOCKET` из `[this+0x38]` и
+/// передают его в `ws2_32!send`. По этому handle сокетный слой отличает
+/// авторизационное соединение от игрового, даже не зная объекта.
+pub const SOCKET_HANDLE_OFFSET: u32 = 0x38;
 
 /// RVA vtable клиентского сокета `CClientSocket` (VA `0x1088B52C`): слоты
 /// `+0x70`/`+0x74` ведут в `0x1042B410`/`0x10420E60`.
@@ -487,6 +517,8 @@ mod tests {
             EngineRvas::GAMECRYPT_ENCRYPT_BODY,
             EngineRvas::GAMECRYPT_DECRYPT_THUNK,
             EngineRvas::GAMECRYPT_ENCRYPT_THUNK,
+            EngineRvas::CLIENT_SEND,
+            EngineRvas::AUTH_SEND,
         ] {
             assert!(rva_in_image(rva), "RVA 0x{rva:x} вне образа");
         }
@@ -505,6 +537,26 @@ mod tests {
             (EngineRvas::GAMECRYPT_ENCRYPT_BODY, 0x1040_1FD0),
             (EngineRvas::GAMECRYPT_DECRYPT_THUNK, 0x1030_3116),
             (EngineRvas::GAMECRYPT_ENCRYPT_THUNK, 0x1030_E408),
+        ];
+        for (rva, absolute) in pairs {
+            assert_eq!(
+                rva,
+                absolute - IMAGE_BASE,
+                "RVA 0x{rva:x} не соответствует VA 0x{absolute:08x}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_rvas_match_documented_absolute_addresses() {
+        // Та же ловушка, что и у GameCrypt: RVA получается вычитанием базы
+        // образа `0x10300000`, а не `0x10000000`. Ошибка в `AUTH_SEND` не
+        // проявлялась до первого `SendPacket(stream=Login)`: проверка пролога
+        // молча отвечала «путь не установлен».
+        const IMAGE_BASE: u32 = 0x1030_0000;
+        let pairs = [
+            (EngineRvas::CLIENT_SEND, 0x1040_29B0u32),
+            (EngineRvas::AUTH_SEND, 0x1040_3040),
         ];
         for (rva, absolute) in pairs {
             assert_eq!(

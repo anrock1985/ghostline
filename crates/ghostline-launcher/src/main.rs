@@ -57,6 +57,8 @@ enum Action {
     CleanThenRun,
     /// Только криптоанализ снятого дампа (без приёмки).
     Decrypt,
+    /// Калибровка стадий: длинное окно наблюдения с паузами.
+    Calibrate,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,16 @@ struct Options {
     menu_timeout_secs: u64,
     /// Каталог логов (иначе `logs` рядом с лаунчером).
     log_dir: Option<String>,
+    /// Hex-кадр для однократного `SendPacket` после рукопожатия.
+    ///
+    /// Передаётся probe как `--send-hex`; нужен для эхо-теста пути отправки
+    /// (`03` §7.3). `None` — обычное наблюдение без отправки в игру.
+    send_hex: Option<String>,
+    /// Соединение для `send_hex`: `game` (в мире) или `login` (на входе).
+    ///
+    /// Передаётся probe как `--send-stream`; `None` — поведение по умолчанию
+    /// (`game`).
+    send_stream: Option<String>,
 }
 
 struct Logger {
@@ -250,28 +262,40 @@ fn pause_and_exit_code(code: i32) {
     std::process::exit(code);
 }
 
-/// Меню выбора режима. Цифры `1`/`2`/`3` выбираются сразу; Enter или таймаут
-/// (5 секунд) — обычный запуск.
+/// Меню выбора режима.
+///
+/// В меню только необязательные режимы: стандартный запуск выполняется сам,
+/// если ничего не выбрано. Цифры `2`…`4` читаются сразу; Enter или таймаут —
+/// стандартный запуск. Номера режимов сохранены прежними, чтобы совпадали с
+/// `INSTRUCTIONS.md`.
 fn choose_action(timeout: Duration) -> Action {
     println!();
     println!("==============================================");
     println!("  ghostline-launcher");
     println!("==============================================");
-    println!("  1) Стандартный запуск (по умолчанию, {} c)", timeout.as_secs());
     println!("  2) Очистить клиент, затем стандартный запуск");
     println!("  3) Расшифровать (только криптоанализ дампа)");
-    print!("Выбор [1]: ");
+    println!("  4) Калибровка входа (длинное окно наблюдения)");
+    print!(
+        "Выбор [Enter — стандартный запуск, {} c]: ",
+        timeout.as_secs()
+    );
     let _ = io::stdout().flush();
-    let key = read_menu_key(timeout);
     // `ReadConsoleInputW` не эхоит символ — печатаем выбор явно, чтобы было
-    // видно, какой вариант сработал.
-    match key {
+    // видно, какой вариант сработал. Enter и любая другая цифра означают
+    // стандартный запуск: это режим по умолчанию, отдельного пункта у него нет.
+    let choice = match read_menu_key(timeout) {
+        Some(c @ ('2' | '3' | '4')) => Some(c),
+        _ => None,
+    };
+    match choice {
         Some(c) => println!("{c}"),
-        None => println!("1 (по умолчанию)"),
+        None => println!("стандартный запуск (по умолчанию)"),
     }
-    match key {
+    match choice {
         Some('2') => Action::CleanThenRun,
         Some('3') => Action::Decrypt,
+        Some('4') => Action::Calibrate,
         _ => Action::Run,
     }
 }
@@ -315,7 +339,7 @@ fn read_menu_key(timeout: Duration) -> Option<char> {
                         return Some(c);
                     }
                     if c == '\r' || c == '\n' {
-                        return Some('1');
+                        return None;
                     }
                 }
             }
@@ -492,6 +516,23 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
             "process" => {
                 if !value.is_empty() {
                     opts.process_name = value;
+                }
+            }
+            // Кадр эхо-теста задаётся в ini, чтобы весь прогон шёл двойным
+            // щелчком по лаунчеру. Формат проверяет probe: шестнадцатеричные
+            // цифры с необязательными разделителями.
+            "send_hex" => {
+                if !value.is_empty() {
+                    opts.send_hex = Some(value);
+                }
+            }
+            // Соединение для эхо-кадра: `game` ждёт входа в мир, `login` —
+            // экрана входа. Неверное значение игнорируется: probe всё равно
+            // проверит аргумент, а опечатка не должна молча менять цель.
+            "send_stream" => {
+                let normalized = value.trim().to_ascii_lowercase();
+                if normalized == "game" || normalized == "login" {
+                    opts.send_stream = Some(normalized);
                 }
             }
             "no_raw" => {
@@ -705,40 +746,77 @@ fn start_game_shell(_exe: &Path, _logger: &mut Logger) -> Result<(), String> {
 }
 
 /// Если `l2.exe` не запущен — пытается запустить его из известного пути.
+///
+/// Возвращает `true`, если клиент запущен **этим** вызовом: тогда вызывающий
+/// дожидается появления процесса и измеряет зазор «старт → attach`
+/// (`S2-ER-03`). `false` — клиент уже работал или запустить не удалось.
 fn ensure_client_started(
     tools_dir: &Path,
     exe_dir: &Path,
     game_arg: Option<&str>,
     elevate: bool,
     logger: &mut Logger,
-) {
+) -> bool {
     if find_client_pid(tools_dir, "l2.exe", logger).is_ok() {
         logger.info("Клиент l2.exe уже запущен.");
-        return;
+        return false;
     }
     match resolve_game_exe(exe_dir, game_arg) {
         Some(exe) => {
             logger.info(&format!("l2.exe не запущен — запускаю: {}", exe.display()));
-            if let Err(err) = start_game(&exe, elevate, logger) {
-                logger.error(&format!("Не удалось запустить l2.exe: {err}"));
-                logger.info("Запустите игру вручную.");
+            match start_game(&exe, elevate, logger) {
+                Ok(()) => true,
+                Err(err) => {
+                    logger.error(&format!("Не удалось запустить l2.exe: {err}"));
+                    logger.info("Запустите игру вручную.");
+                    false
+                }
             }
         }
         None => {
             logger.info("l2.exe не запущен, и путь к нему неизвестен.");
             logger.info(
-                "Укажите путь: файл game_path.txt рядом с лаунчером (папка system или сам l2.exe) либо флаг --game <path>.",
+                "Укажите путь: ключ game_path в ghostline.ini (секция [launcher]) либо флаг --game <path>.",
             );
+            false
         }
     }
 }
 
-/// Ожидает подтверждения пользователя, что персонаж вошёл в мир.
-fn wait_for_world(logger: &mut Logger) {
-    logger.info("");
-    logger.info("Запустите игру (если нужно) и войдите персонажем в мир.");
-    logger.info("Когда персонаж будет в мире, нажмите Enter, чтобы продолжить...");
-    let _ = io::stdin().read_line(&mut String::new());
+/// Ожидает появления процесса клиента после запуска.
+///
+/// `ShellExecuteEx` возвращается раньше, чем `l2.exe` реально появится в
+/// списке процессов (особенно если запуск идёт через заставку/лаунчер), поэтому
+/// сразу после `start_game` поиск pid может не найти процесс. Ожидание конечно,
+/// чтобы лаунчер не завис при неудачном старте.
+fn wait_for_client_pid(
+    tools_dir: &Path,
+    process_name: &str,
+    timeout: Duration,
+    logger: &mut Logger,
+) -> Result<u32, String> {
+    let started = Instant::now();
+    loop {
+        match find_client_pid(tools_dir, process_name, logger) {
+            Ok(pid) => {
+                logger.info(&format!(
+                    "Процесс {} появился через {} мс после запуска.",
+                    process_name,
+                    started.elapsed().as_millis()
+                ));
+                return Ok(pid);
+            }
+            Err(err) => {
+                if started.elapsed() >= timeout {
+                    return Err(format!(
+                        "процесс {process_name} не появился за {:.1} с ({err})",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
 }
 
 /// Декодирует hex без разделителей.
@@ -1080,6 +1158,10 @@ fn main() -> ExitCode {
     // Каталог логов: из конфига (по умолчанию `logs` рядом с лаунчером).
     let logs_dir = resolve_log_dir(&exe_dir, opts.log_dir.as_deref());
     let mut logger = Logger::new(&logs_dir, opts.json);
+    logger.info(&format!(
+        "ghostline-launcher version {} (протокол/ABI уточняются у ghostline-ctl)",
+        env!("CARGO_PKG_VERSION")
+    ));
 
     // Разложить встроенные артефакты (или взять файлы рядом с лаунчером).
     let tools_dir = match materialize_tools(&exe_dir) {
@@ -1135,12 +1217,14 @@ fn main() -> ExitCode {
         }
     }
 
-    // Двойной щелчок (без аргументов): при необходимости запускаем l2.exe,
-    // ждём подтверждения «персонаж в мире», затем показываем меню.
+    // Двойной щелчок (без аргументов): при необходимости запускаем l2.exe.
+    // Ручной Enter больше не требуется: attach выполняется сразу, а наблюдение
+    // начинается до ввода логина (`S2-ER-01`, `S2-ER-03`).
     // `--elevated` добавляется само-перезапуском и не считается выбором пользователя.
     let interactive = args.iter().all(|a| a == "--elevated");
+    let mut launched = false;
     if interactive || opts.game.is_some() {
-        ensure_client_started(
+        launched = ensure_client_started(
             &tools_dir,
             &exe_dir,
             opts.game.as_deref(),
@@ -1148,9 +1232,7 @@ fn main() -> ExitCode {
             &mut logger,
         );
     }
-    if interactive {
-        wait_for_world(&mut logger);
-    }
+    let launch_marker = Instant::now();
     let action = if interactive {
         choose_action(Duration::from_secs(opts.menu_timeout_secs))
     } else {
@@ -1163,12 +1245,29 @@ fn main() -> ExitCode {
             let _ = run_cleanup(&mut logger, &tools_dir);
         }
         Action::Decrypt => logger.info("Режим: только расшифровка (криптоанализ дампа)."),
+        Action::Calibrate => {
+            logger.info("Режим: калибровка стадий входа.");
+            apply_calibration(&mut opts);
+            log_calibration_steps(&mut logger, opts.duration_ms);
+        }
     }
     let decrypt_only = action == Action::Decrypt;
+    let calibration = action == Action::Calibrate;
 
-    // Шаг 1: Найти клиент l2.exe (для не-интерактивного запуска)
+    // Шаг 1: Найти клиент l2.exe. После собственного запуска процесс может
+    // появиться не сразу, поэтому ждём его появления ограниченное время.
     logger.info(&format!("Поиск клиента {}...", opts.process_name));
-    let client_pid = match find_client_pid(&tools_dir, &opts.process_name, &mut logger) {
+    let pid_result = if launched {
+        wait_for_client_pid(
+            &tools_dir,
+            &opts.process_name,
+            Duration::from_secs(opts.scan_timeout_secs),
+            &mut logger,
+        )
+    } else {
+        find_client_pid(&tools_dir, &opts.process_name, &mut logger)
+    };
+    let client_pid = match pid_result {
         Ok(pid) => {
             logger.info(&format!("Клиент найден: pid={}", pid));
             pid
@@ -1179,6 +1278,12 @@ fn main() -> ExitCode {
             return pause_and_exit(&mut logger, 2);
         }
     };
+    if launched {
+        logger.info(&format!(
+            "Зазор «запуск клиента → процесс найден»: {} мс",
+            launch_marker.elapsed().as_millis()
+        ));
+    }
 
     // Шаг 2: Attach адаптера (скрытый запуск)
     let backend_str = match opts.backend {
@@ -1212,6 +1317,21 @@ fn main() -> ExitCode {
     }
     for line in attach_out.lines() { logger.info(&format!("attach: {}", line)); }
     logger.info("Инжект успешно");
+    // `S2-ER-02`: в логе должны быть pid, hwnd и класс окна, выбранного
+    // загрузчиком. Класс показывает, взято ли главное окно клиента или
+    // заставка/служебное окно.
+    let attach_hwnd = json_string_field(&attach_out, "hwnd").unwrap_or_else(|| "unknown".to_owned());
+    let attach_class =
+        json_string_field(&attach_out, "window_class").unwrap_or_else(|| "unknown".to_owned());
+    logger.info(&format!(
+        "Окно клиента: pid={client_pid} hwnd={attach_hwnd} class={attach_class}"
+    ));
+    if launched {
+        logger.info(&format!(
+            "Зазор «запуск клиента → attach»: {} мс",
+            launch_marker.elapsed().as_millis()
+        ));
+    }
 
     // Шаг 3: Проверить готовность канала
     logger.info("Ожидание готовности канала...");
@@ -1260,7 +1380,13 @@ fn main() -> ExitCode {
     logger.info("Захват OUT: IAT send/sendto активен (inline body probes выключены по умолчанию)");
 
     logger.info(&format!("Начинаю наблюдение на {} мс.", opts.duration_ms));
-    logger.info("Выполняйте действия в игре: шаг, таргет NPC, скилл, чат...");
+    logger.info("Ручной Enter не требуется: хуки уже стоят, окно наблюдения открыто.");
+    if calibration {
+        logger.info("Кадры перехода стадии будут записаны в журнал адаптера (строка session state:).");
+    } else {
+        logger.info("Введите логин и пароль СЕЙЧАС, если вы ещё не вошли.");
+        logger.info("Затем выполняйте действия в игре: шаг, таргет NPC, скилл, чат...");
+    }
     if !opts.no_wait {
         logger.info("Нажмите Enter для начала...");
         let _ = io::stdin().read_line(&mut String::new());
@@ -1286,7 +1412,19 @@ fn main() -> ExitCode {
         probe_args.push("--no-raw");
         logger.info("NO-RAW: в дамп пишутся только метаданные (без hex=)");
     } else {
-        logger.info("RAW: в дамп пишутся сырые байты пакетов (hex=)");
+        logger.info("RAW: сырые байты обоих потоков пишутся в дамп (дампа не пересылать)");
+    }
+    if let Some(hex) = opts.send_hex.as_deref() {
+        probe_args.push("--send-hex");
+        probe_args.push(hex);
+        if let Some(stream) = opts.send_stream.as_deref() {
+            probe_args.push("--send-stream");
+            probe_args.push(stream);
+        }
+        logger.info(&format!(
+            "SEND: однократная отправка SendPacket в поток {} (эхо-тест)",
+            opts.send_stream.as_deref().unwrap_or("game")
+        ));
     }
     let (probe_code, probe_out, probe_err) = match run_hidden(&tools_dir, "ghostline-probe.exe", &probe_args, &mut logger) {
         Ok(r) => r,
@@ -1379,10 +1517,49 @@ fn read_counter(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Значение строкового поля из JSON-вывода `ghostline-ctl attach`.
+///
+/// Разбор намеренно минимальный: нужны только `hwnd` и `window_class`, а
+/// значения этих полей не содержат кавычек и управляющих символов (их
+/// экранирует `escape_json` в ctl).
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// Минимальное окно калибровки: вход, пауза на выборе персонажа, вход в мир.
+const CALIBRATION_DURATION_MS: u64 = 90_000;
+
+/// Переводит настройки в режим калибровки стадий.
+///
+/// Калибровке нужно окно, в которое помещаются три паузы; остальные значения
+/// берутся из ini и аргументов. Явно заданное большее окно не уменьшается:
+/// длительность наблюдения выбирает человек.
+fn apply_calibration(opts: &mut Options) {
+    if opts.duration_ms < CALIBRATION_DURATION_MS {
+        opts.duration_ms = CALIBRATION_DURATION_MS;
+    }
+}
+
+/// Печатает сценарий калибровки: паузы создают в дампе разрывы, по которым
+/// видны границы стадий (логин → выбор персонажа → мир).
+fn log_calibration_steps(logger: &mut Logger, duration_ms: u64) {
+    logger.info("Сценарий калибровки (окно наблюдения уже идёт):");
+    logger.info("  1. ~7 секунд ничего не вводите на экране логина.");
+    logger.info("  2. Введите логин и пароль, войдите.");
+    logger.info("  3. На экране выбора персонажа не делайте ничего ~10 секунд.");
+    logger.info("  4. Выберите персонажа, войдите в мир и постойте на месте ~10 секунд.");
+    logger.info("  5. Затем подвигайтесь и сделайте 2–3 действия (таргет, скилл, чат).");
+    logger.info(&format!("Наблюдение завершится само через {duration_ms} мс."));
+}
+
 /// Значения по умолчанию — совпадают с обычным запуском.
 fn default_options() -> Options {
     Options {
-        duration_ms: 30_000,
+        duration_ms: 60_000,
         backend: None,
         process_name: "l2.exe".to_owned(),
         json: false,
@@ -1392,8 +1569,10 @@ fn default_options() -> Options {
         game: None,
         no_elevate: false,
         scan_timeout_secs: 30,
-        menu_timeout_secs: 5,
+        menu_timeout_secs: 3,
         log_dir: None,
+        send_hex: None,
+        send_stream: None,
     }
 }
 
@@ -1468,6 +1647,23 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
             "--no-wait" => opts.no_wait = true,
             "--wait" => opts.no_wait = false,
             "--stop" => opts.stop = true,
+            "--send-hex" => {
+                i += 1;
+                let val = args.get(i).ok_or("--send-hex requires a value")?;
+                if val.is_empty() || val.starts_with("--") {
+                    return Err("--send-hex requires a value".to_owned());
+                }
+                opts.send_hex = Some(val.clone());
+            }
+            "--send-stream" => {
+                i += 1;
+                let val = args.get(i).ok_or("--send-stream requires a value")?;
+                let normalized = val.trim().to_ascii_lowercase();
+                if normalized != "game" && normalized != "login" {
+                    return Err(format!("invalid --send-stream: {val}"));
+                }
+                opts.send_stream = Some(normalized);
+            }
             "--elevated" => {},
             "-h" | "--help" => {
                 print_usage();
@@ -1493,16 +1689,18 @@ fn print_usage() {
     println!("Сам поднимает UAC (один раз), делает attach, запускает probe — в одном окне.");
     println!();
     println!("Опции:");
-    println!("  --duration-ms <MS>   Длительность наблюдения (default: 30000)");
+    println!("  --duration-ms <MS>   Длительность наблюдения (default: 60000)");
     println!("  --process <name>     Имя процесса (default: l2.exe)");
     println!("  --game <path>        Путь к l2.exe или его папке (для автозапуска игры)");
     println!("  --no-elevate         Запустить игру без прав администратора (по умолчанию — с правами)");
     println!("  --scan-timeout-secs <N>  Таймаут ожидания сканирования (default: 30)");
-    println!("  --menu-timeout-secs <N>  Секунд до автовыбора стандартного запуска (default: 5)");
+    println!("  --menu-timeout-secs <N>  Секунд до автовыбора стандартного запуска (default: 3)");
     println!("  --log-dir <path>     Каталог логов (default: logs рядом с лаунчером)");
     println!("  --wait               Ждать Enter перед наблюдением");
     println!("  --no-wait            Не ждать Enter (default)");
     println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
+    println!("  --send-hex <HEX>     Один раз отправить кадр SendPacket (эхо-тест)");
+    println!("  --send-stream <s>    Соединение для send-hex: game (default) или login");
     println!("  --raw                Принято для совместимости: сырые байты пишутся по умолчанию");
     println!("  --no-raw             Не писать сырые байты (только метаданные)");
     println!("  --json               JSON вывод");
@@ -1598,7 +1796,7 @@ mod tests {
     fn test_parse_options_defaults() {
         let args: Vec<String> = vec![];
         let opts = parse_options(&args).unwrap();
-        assert_eq!(opts.duration_ms, 30_000);
+        assert_eq!(opts.duration_ms, 60_000);
         assert_eq!(opts.process_name, "l2.exe");
         assert!(!opts.json);
         assert!(opts.no_wait);
@@ -1667,6 +1865,70 @@ mod tests {
     }
 
     #[test]
+    fn test_send_hex_flag_is_parsed() {
+        let args: Vec<String> = ["--send-hex", "030038"].map(String::from).to_vec();
+        let opts = parse_options(&args).unwrap();
+        assert_eq!(opts.send_hex.as_deref(), Some("030038"));
+
+        let bad: Vec<String> = ["--send-hex", "--stop"].map(String::from).to_vec();
+        assert!(parse_options(&bad).is_err());
+    }
+
+    #[test]
+    fn test_ini_sets_send_hex() {
+        // Эхо-тест запускается двойным щелчком: кадр задаётся в ini, а не в
+        // командной строке. Пустое значение оставляет режим наблюдения.
+        let ini = "[launcher]\nsend_hex=0D 00 38\n";
+        let mut opts = default_options();
+        apply_ini_content(&mut opts, ini);
+        assert_eq!(opts.send_hex.as_deref(), Some("0D 00 38"));
+
+        let mut opts = default_options();
+        apply_ini_content(&mut opts, "[launcher]\nsend_hex=\n");
+        assert_eq!(opts.send_hex, None);
+    }
+
+    #[test]
+    fn test_send_stream_from_ini_and_args() {
+        // Цель эхо-кадра выбирается в ini; аргумент переопределяет её.
+        let mut opts = default_options();
+        assert_eq!(opts.send_stream, None);
+        apply_ini_content(&mut opts, "[launcher]\nsend_stream=Login\n");
+        assert_eq!(opts.send_stream.as_deref(), Some("login"));
+
+        // Опечатка не должна молча отправить кадр не в то соединение.
+        let mut opts = default_options();
+        apply_ini_content(&mut opts, "[launcher]\nsend_stream=chat\n");
+        assert_eq!(opts.send_stream, None);
+
+        let args: Vec<String> = ["--send-stream", "login"].map(String::from).to_vec();
+        let opts = parse_options(&args).unwrap();
+        assert_eq!(opts.send_stream.as_deref(), Some("login"));
+        let bad: Vec<String> = ["--send-stream", "chat"].map(String::from).to_vec();
+        assert!(parse_options(&bad).is_err());
+    }
+
+    #[test]
+    fn test_default_capture_window_is_sixty_seconds() {
+        // Окно по умолчанию — 60 с: вход и первые действия в мире успевают
+        // без увеличения `duration_ms`.
+        assert_eq!(default_options().duration_ms, 60_000);
+    }
+
+    #[test]
+    fn test_calibration_keeps_longer_window() {
+        // Калибровка поднимает окно до минимума, но не уменьшает заданное.
+        let mut opts = default_options();
+        apply_calibration(&mut opts);
+        assert_eq!(opts.duration_ms, CALIBRATION_DURATION_MS);
+
+        let mut opts = default_options();
+        opts.duration_ms = 120_000;
+        apply_calibration(&mut opts);
+        assert_eq!(opts.duration_ms, 120_000);
+    }
+
+    #[test]
     fn test_parse_dump_streams_separates_hook_frames_from_ciphertext() {
         // Две строки шифртекста сокета и одна уже открытая хуком (`flags=0x01`).
         // Опкод `0x1f` (body начинается с 1f) есть в списке известных.
@@ -1708,5 +1970,21 @@ mod tests {
         assert_eq!(parse_traffic("run: stop_reason=x"), None);
         assert_eq!(parse_traffic("traffic: packet_in=abc packet_out=1"), None);
         assert_eq!(parse_traffic("traffic: packet_in=1"), None);
+    }
+
+    #[test]
+    fn test_json_string_field_reads_attach_window_info() {
+        let line = "{\"status\":\"ok\",\"pid\":42,\"arch\":\"x86\",\"hwnd\":\"0x00120ab4\",\
+                    \"window_class\":\"LaunchUnrealUWindowsClient\",\"pipe\":\"\\\\.\\pipe\\x\"}";
+        assert_eq!(
+            json_string_field(line, "hwnd").as_deref(),
+            Some("0x00120ab4")
+        );
+        assert_eq!(
+            json_string_field(line, "window_class").as_deref(),
+            Some("LaunchUnrealUWindowsClient")
+        );
+        assert_eq!(json_string_field(line, "missing"), None);
+        assert_eq!(json_string_field("not json", "hwnd"), None);
     }
 }

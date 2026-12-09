@@ -270,6 +270,23 @@ impl StreamKind {
     }
 }
 
+/// Опкод пакета L2 из кадра (`u16 length` + тело).
+///
+/// `None`, если кадр короче трёх байт или заявленная длина не совпадает с
+/// фактической: битому полю длины нельзя доверять, и опкод из такого кадра не
+/// извлекается. Правило общее для адаптера (определение стадии) и probe
+/// (маскирование), чтобы оба опирались на одно определение.
+pub fn packet_opcode(raw: &[u8]) -> Option<u8> {
+    if raw.len() < 3 {
+        return None;
+    }
+    let claimed = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    if claimed != raw.len() {
+        return None;
+    }
+    Some(raw[2])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SessionPhase {
@@ -877,6 +894,89 @@ mod tests {
             assert_eq!(header.flags, FLAG_ACK_REQUIRED);
             assert_eq!(header.seq, seq);
             assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn golden_packet_in_frame_from_capture() {
+        // Кадр из прогона 0.1.193: игровой IN, `flags=0x01`, `raw` начинается
+        // с `u16 length` (0x0003) и опкода `0x38`. Байты зафиксированы явно,
+        // чтобы изменение раскладки кадра ломало контракт заметно (S2-IF-10).
+        let msg = Message::PacketIn {
+            tick_ms: 1,
+            stream: StreamKind::Game,
+            pkt_flags: PKT_DECRYPTED,
+            raw: vec![0x03, 0x00, 0x38],
+        };
+        let frame = msg.encode_frame(0, 1).expect("encode");
+        let expected: Vec<u8> = vec![
+            0x01, 0x25, // magic 0x2501
+            0x01, 0x00, // protocol v1
+            0x30, 0x00, // PacketIn
+            0x00, 0x00, // frame flags
+            0x01, 0x00, 0x00, 0x00, // seq
+            0x13, 0x00, 0x00, 0x00, // payload len 19
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // tick_ms
+            0x02, // stream = Game
+            0x01, // pkt_flags = PKT_DECRYPTED
+            0x00, 0x00, // reserved
+            0x03, 0x00, 0x00, 0x00, // raw_len
+            0x03, 0x00, 0x38, // raw
+        ];
+        assert_eq!(frame, expected);
+        let (header, decoded) = Message::decode_frame(&frame).expect("decode");
+        assert_eq!(header.kind, FrameKind::PacketIn);
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn packet_opcode_requires_matching_length() {
+        assert_eq!(packet_opcode(&[3, 0, 0x13]), Some(0x13));
+        // Заявленная длина не совпадает с фактической — доверять опкоду нельзя.
+        assert_eq!(packet_opcode(&[9, 9, 0x13]), None);
+        assert_eq!(packet_opcode(&[1, 0]), None);
+    }
+
+    #[test]
+    fn packet_frames_keep_stream_and_flags_matrix() {
+        // Матрица `stream × pkt_flags` для всех трёх пакетных кадров: ни поток,
+        // ни флаги не теряются и не подменяются при кодировании (S2-IF-10).
+        let streams = [StreamKind::Unknown, StreamKind::Login, StreamKind::Game];
+        let flags = [
+            0_u8,
+            PKT_DECRYPTED,
+            PKT_SYNTHETIC,
+            PKT_AUTH_STREAM,
+            PKT_DECRYPTED | PKT_SYNTHETIC | PKT_AUTH_STREAM,
+        ];
+        let raw = vec![0x04, 0x00, 0x2d, 0x76, 0x00, 0x00, 0x00];
+        for stream in streams {
+            for pkt_flags in flags {
+                let messages = [
+                    Message::PacketIn {
+                        tick_ms: 42,
+                        stream,
+                        pkt_flags,
+                        raw: raw.clone(),
+                    },
+                    Message::PacketOut {
+                        tick_ms: 43,
+                        stream,
+                        pkt_flags,
+                        raw: raw.clone(),
+                    },
+                    Message::SendPacket {
+                        stream,
+                        pkt_flags,
+                        raw: raw.clone(),
+                    },
+                ];
+                for msg in messages {
+                    let frame = msg.encode_frame(0, 7).expect("encode");
+                    let (_, decoded) = Message::decode_frame(&frame).expect("decode");
+                    assert_eq!(decoded, msg, "stream={stream:?} flags=0x{pkt_flags:02x}");
+                }
+            }
         }
     }
 

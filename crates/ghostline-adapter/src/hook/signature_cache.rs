@@ -342,6 +342,20 @@ impl AddressesCache {
     }
 }
 
+/// Имена тел `Engine.dll`, которые разрешено хранить в кэше адресов.
+///
+/// Кэш наполняется только результатами реальных сигнатур: placeholder-паттерны
+/// (`WSASend`, `SendPacket` и подобные) находили чужие тела, и адреса попадали в
+/// `addresses_cache.json` (прогон 0.1.193). Ограничение держит кэш в границах
+/// известных функций, даже если в сканер снова добавят сомнительную сигнатуру.
+pub const ADDRESS_CACHE_NAMES: [&str; 5] = [
+    "ReceivedRawPacket",
+    "SendRawBunch",
+    "FlushNet",
+    "SendBunch",
+    "ReadInput",
+];
+
 /// Пытается загрузить адреса из кэша и верифицировать прологи.
 /// Возвращает вектор (имя, RVA) для тех, что прошли верификацию.
 pub fn try_load_cached_addresses(
@@ -395,6 +409,9 @@ pub fn save_addresses_cache(
     let mut cache = AddressesCache::load(engine_sha256, profile_version);
     
     for (name, rva) in scan_results {
+        if !ADDRESS_CACHE_NAMES.contains(&name.as_str()) {
+            continue;
+        }
         let addr = layout.body(*rva);
         let mut buf = vec![0u8; 32];
         if crate::hook::runtime::read_bytes(addr, &mut buf) {

@@ -14,7 +14,10 @@ use backend::BackendMode;
 mod win {
     use super::*;
     use crate::backend::BackendMode;
-    use ghostline_proto::{ErrorCode, FrameHeader, MAX_FRAME_LEN, Message, pipe_name_for_pid};
+    use ghostline_proto::{
+        ErrorCode, FrameHeader, FrameKind, MAX_FRAME_LEN, Message, SessionPhase, StreamKind,
+        pipe_name_for_pid,
+    };
     use std::ptr::{null, null_mut};
     use std::thread;
     use std::time::Duration;
@@ -57,6 +60,14 @@ mod win {
             bytes_to_read: u32,
             bytes_read: *mut u32,
             overlapped: *mut c_void,
+        ) -> i32;
+        fn PeekNamedPipe(
+            pipe: isize,
+            buffer: *mut c_void,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            total_bytes_available: *mut u32,
+            bytes_left_this_message: *mut u32,
         ) -> i32;
         fn WriteFile(
             file: isize,
@@ -275,6 +286,12 @@ mod win {
         install_notes_logged: bool,
         /// Tick установления текущего соединения — для длительности сессии.
         connected_ms: u64,
+        /// Стадии сессии по наблюдаемым кадрам (`S2-IF-03/04`).
+        tracker: hook::session::SessionTracker,
+        /// Последнее увиденное поколение авторизационного соединения
+        /// (`S2-ER-09`): новое поколение — повторный вход, и запомненная
+        /// стадия мира к нему не относится.
+        auth_generation: u64,
         /// Запрошена остановка адаптера (команда `Stop` из pipe): после
         /// ответа `StopAck` serve-цикл завершится и хуки будут сняты.
         stop_requested: bool,
@@ -287,10 +304,9 @@ mod win {
         /// (`INV-GL-09`, `03` §5.4): режим может быть `engine_packet`, но профиль
         /// не совпасть или база не определиться — тогда честно отдаём `none`.
         fn capabilities(&self) -> u32 {
-            if self.bridge.is_some() {
-                self.mode.capabilities()
-            } else {
-                backend::BackendMode::None.capabilities()
+            match &self.bridge {
+                Some(bridge) => backend::capabilities_for(bridge.installed_hooks()),
+                None => backend::BackendMode::None.capabilities(),
             }
         }
     }
@@ -333,7 +349,8 @@ mod win {
             return Err(err);
         }
         log_line(&format!(
-            "started pipe={pipe_str} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}"
+            "started pipe={pipe_str} version={} protocol={PROTOCOL_VERSION} abi={ABI_VERSION} hwnd=0x{hwnd_val:x}",
+            env!("CARGO_PKG_VERSION")
         ));
         debug_assert_ne!(pipe, INVALID_HANDLE_VALUE);
 
@@ -381,6 +398,13 @@ mod win {
                 crate::diag::log_path()
             ));
 
+            // Точка входа в игровой поток для `SendPacket`: без неё канал
+            // отправки не объявляется (`S2-IF-05/07`). Окно из attach может
+            // оказаться заставкой, поэтому насос ставится на главное окно
+            // процесса и поддерживается стражем.
+            let send_pump = bridge.is_some() && hook::runtime::ensure_send_pump(hwnd_val);
+            log_line(&format!("send_pump active={send_pump}"));
+
             let mut state = SessionState {
                 generation: 0,
                 session_id: 0,
@@ -394,6 +418,8 @@ mod win {
                 last_debug_log_ms: 0,
                 install_notes_logged: false,
                 connected_ms: 0,
+                tracker: hook::session::SessionTracker::new(hook::profile::PHASE_MARKERS),
+                auth_generation: hook::runtime::auth_socket_generation(),
                 stop_requested: false,
             };
 
@@ -416,6 +442,7 @@ mod win {
                         unsafe { DisconnectNamedPipe(pipe) };
                         connected = false;
                     }
+                    hook::runtime::uninstall_send_pump();
                     if let Some(mut bridge) = state.bridge.take() {
                         bridge.uninstall();
                     }
@@ -441,6 +468,10 @@ mod win {
                         let tick = unsafe { GetTickCount64() } as u32;
                         state.session_id = (pid.rotate_left(7) ^ tick ^ state.generation).max(1);
                         state.event_seq = 0;
+                        // Стадию не сбрасываем: она описывает игровое
+                        // соединение, а не подключение потребителя. После
+                        // переподключения probe должен узнать текущую стадию,
+                        // а не начать с `Disconnected` при живом мире.
                         state.connected_ms = unsafe { GetTickCount64() };
                         // Наблюдения нового поколения разрешены только после
                         // подключения: события, накопленные до него, помечены
@@ -489,6 +520,27 @@ mod win {
                 }
 
                 // Non-blocking read of incoming request frames.
+                //
+                // Канал открыт в `PIPE_WAIT`: `ReadFile` блокируется до
+                // сообщения потребителя, и накопленные наблюдения ждали бы
+                // ближайшего `Ping` (до 1 с). Сначала проверяем наличие данных,
+                // поэтому цикл публикует кадры каждые 5 мс и не зависит от
+                // частоты сообщений потребителя.
+                let mut available = 0_u32;
+                let peeked = unsafe {
+                    PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut available, null_mut())
+                };
+                if peeked == 0 {
+                    let err = unsafe { GetLastError() };
+                    end_session(&mut state, &format!("peek_err={err}"));
+                    unsafe { DisconnectNamedPipe(pipe) };
+                    connected = false;
+                    continue;
+                }
+                if available == 0 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 let mut read = 0_u32;
                 let ok = unsafe {
                     ReadFile(
@@ -517,10 +569,28 @@ mod win {
                 let frame_slice = &buf[..read as usize];
                 match Message::decode_frame(frame_slice) {
                     Ok((header, msg)) => {
+                        // Кадр `Hello` открывает сессию потребителя: сразу после
+                        // `HelloAck` сообщаем текущую стадию, чтобы потребитель
+                        // не ждал первого пакета (`S2-IF-03`). Для нового
+                        // процесса это `Disconnected`, после переподключения —
+                        // фактическая стадия игрового соединения.
+                        let announce_phase = msg.kind() == FrameKind::Hello;
                         if !handle_message(pipe, pid, hwnd, &mut state, header, msg) {
                             end_session(&mut state, "write_failed");
                             unsafe { DisconnectNamedPipe(pipe) };
                             connected = false;
+                        } else if announce_phase {
+                            state.event_seq = state.event_seq.wrapping_add(1);
+                            let event = Message::SessionState {
+                                tick_ms: unsafe { GetTickCount64() },
+                                state: state.tracker.phase(),
+                                reason_code: 0,
+                            };
+                            if !write_frame(pipe, &event, state.event_seq) {
+                                end_session(&mut state, "write_failed");
+                                unsafe { DisconnectNamedPipe(pipe) };
+                                connected = false;
+                            }
                         }
                     }
                     Err(err) => {
@@ -576,12 +646,28 @@ mod win {
                 generation: state.generation,
                 session_id: state.session_id,
             },
-            Message::SendPacket { pkt_flags, raw, .. } => {
-                handle_send_packet(state, pkt_flags, raw, header.seq)
+            Message::SendPacket { stream, pkt_flags, raw, .. } => {
+                handle_send_packet(state, stream, pkt_flags, raw, header.seq)
             }
             Message::Stop { reason } => {
                 log_line(&format!("stop requested by client: {reason}"));
                 state.stop_requested = true;
+                // Сначала досылаем уже снятые наблюдения, затем сообщаем
+                // `Closing` и только после этого отвечаем `StopAck`: иначе
+                // хвост очереди попал бы в потери, а `Closing` оказался бы не
+                // последней стадией (`S2-IF-03`, прогон 0.1.194).
+                if !flush_observed(pipe, state) {
+                    return false;
+                }
+                if let Some(phase) = state.tracker.close() {
+                    state.event_seq = state.event_seq.wrapping_add(1);
+                    let event = Message::SessionState {
+                        tick_ms: unsafe { GetTickCount64() },
+                        state: phase,
+                        reason_code: 0,
+                    };
+                    let _ = write_frame(pipe, &event, state.event_seq);
+                }
                 Message::StopAck { ok: true }
             }
             _ => Message::Error {
@@ -675,6 +761,32 @@ mod win {
         true
     }
 
+    /// Досылает **все** накопленные наблюдения перед штатным завершением.
+    ///
+    /// Обычный проход [`publish_observed`] ограничен пачкой, чтобы не вытеснять
+    /// чтение запросов. На `Stop` это ограничение вредно: остаток очереди
+    /// учитывался как потерянный (прогон 0.1.194: `drained remaining IN=5`).
+    /// Здесь очередь опустошается до конца, но число проходов ограничено — при
+    /// непрерывном потоке завершение не должно зависать; настоящий остаток
+    /// учтёт [`end_session`].
+    fn flush_observed(pipe: isize, state: &mut SessionState) -> bool {
+        const MAX_PASSES: usize = 32;
+        for _ in 0..MAX_PASSES {
+            let pending = match state.bridge.as_ref() {
+                Some(bridge) => !bridge.ring_in().is_empty() || !bridge.ring_out().is_empty(),
+                None => return true,
+            };
+            if !pending {
+                return true;
+            }
+            if !publish_observed(pipe, state) {
+                return false;
+            }
+        }
+        log_line("stop: observation flush limit reached, rest counted as lost");
+        true
+    }
+
     /// Публикует пачку одного направления и учитывает все три исхода (шаг 6.3).
     ///
     /// Возвращает `false`, если запись в канал оборвалась. При этом весь
@@ -704,12 +816,75 @@ mod win {
         // заимствовать `state` изменяемо, пока живёт `bridge`.
         let mut seq = state.event_seq;
 
+        // Новое поколение авторизационного соединения — повторный вход. Стадию
+        // сбрасываем до разбора пачки: первый login-кадр нового сеанса должен
+        // прийти уже в контексте `Login`, а не прежнего `InGame` (`S2-ER-09`).
+        if direction == hook::debug::Direction::In {
+            let generation = hook::runtime::auth_socket_generation();
+            if generation != state.auth_generation {
+                state.auth_generation = generation;
+                if let Some(phase) = state.tracker.begin_new_login() {
+                    // Время берём у первого кадра пачки: событие обязано идти
+                    // перед ним и не «убегать» вперёд по `tick_ms`.
+                    let tick_ms = batch
+                        .first()
+                        .map(|packet| packet.tick_ms)
+                        .unwrap_or_else(|| unsafe { GetTickCount64() });
+                    log_line(&format!(
+                        "session state: {phase:?} (new auth generation={generation})"
+                    ));
+                    seq = seq.wrapping_add(1);
+                    let event = Message::SessionState {
+                        tick_ms,
+                        state: phase,
+                        reason_code: 0,
+                    };
+                    if !write_frame(pipe, &event, seq) {
+                        write_failed = true;
+                    }
+                }
+            }
+        }
+
         for packet in batch {
+            if write_failed {
+                break;
+            }
             if !backend::fits_observed_frame(packet.raw.len()) {
                 // Пакет длиннее кадра наблюдения — отбрасываем с явным счётчиком.
                 bridge.record_lost(direction);
                 seq = seq.wrapping_add(1);
                 continue;
+            }
+            // Стадия сессии идёт перед кадром, который её вызвал: потребитель
+            // сначала узнаёт фазу, затем видит пакет уже в её контексте
+            // (`S2-IF-03/12`).
+            if direction == hook::debug::Direction::In {
+                if let Some(phase) = state.tracker.observe(packet.pkt_flags, &packet.raw) {
+                    // Кадр-виновник перехода пишем в журнал адаптера: по нему
+                    // калибруются маркеры стадий (`PHASE_MARKERS`) без сверки
+                    // с внешними часами. `t=` в дампе и `[tick]` здесь — одна
+                    // и та же шкала `GetTickCount64`.
+                    let opcode = match ghostline_proto::packet_opcode(&packet.raw) {
+                        Some(value) => format!("{value:#04x}"),
+                        None => "-".to_owned(),
+                    };
+                    log_line(&format!(
+                        "session state: {phase:?} (stream={:?}, opcode={opcode}, len={})",
+                        packet.stream(),
+                        packet.raw.len()
+                    ));
+                    seq = seq.wrapping_add(1);
+                    let event = Message::SessionState {
+                        tick_ms: packet.tick_ms,
+                        state: phase,
+                        reason_code: 0,
+                    };
+                    if !write_frame(pipe, &event, seq) {
+                        write_failed = true;
+                        break;
+                    }
+                }
             }
             seq = seq.wrapping_add(1);
             let msg = match direction {
@@ -754,11 +929,16 @@ mod win {
         true
     }
 
-    /// Обрабатывает запрос `SendPacket`. На этапе A канал исходящей отправки
-    /// ещё не подтверждён эхо-тестом (`03` §7.3), поэтому возвращаем понятную
-    /// ошибку, а не рискуем вызвать движок.
+    /// Обрабатывает запрос `SendPacket`: проверяет кадр и ставит его в очередь
+    /// игрового потока. Отправка выполняется только из игрового потока в
+    /// подменённой `WndProc` (`INV-GL-11`, `03` §7.4).
+    ///
+    /// `stream` выбирает соединение и стадию: `Login` разрешён только на стадии
+    /// входа и уходит через `CAuthSocket::Send`, `Game` — только в мире через
+    /// `CClientSocket::Send` (`§2.4.3`).
     fn handle_send_packet(
         state: &SessionState,
+        stream: StreamKind,
         pkt_flags: u8,
         raw: Vec<u8>,
         seq: u32,
@@ -770,11 +950,113 @@ mod win {
                 message: "CAP_SEND_PACKET not enabled (no engine backend)".to_owned(),
             };
         }
-        let _ = (pkt_flags, raw);
-        Message::Error {
-            error_code: ErrorCode::CapabilityNotSupported as u32,
-            related_seq: seq,
-            message: "engine_packet: send path pending echo-test".to_owned(),
+        // `engine_packet` отправляет только открытые байты: иначе они ушли бы
+        // повторно зашифрованными и клиент разошёлся бы по протоколу.
+        if pkt_flags & ghostline_proto::PKT_DECRYPTED == 0 {
+            return Message::Error {
+                error_code: ErrorCode::InvalidPayload as u32,
+                related_seq: seq,
+                message: "engine_packet: SendPacket requires PKT_DECRYPTED".to_owned(),
+            };
+        }
+        // Поток определяется флагом `PKT_AUTH_STREAM`, а `stream` лишь дублирует
+        // его: расхождение отправило бы кадр не в то соединение.
+        let auth_flag = pkt_flags & ghostline_proto::PKT_AUTH_STREAM != 0;
+        let auth_stream = match stream {
+            StreamKind::Login => true,
+            StreamKind::Game => false,
+            StreamKind::Unknown => {
+                return Message::Error {
+                    error_code: ErrorCode::InvalidPayload as u32,
+                    related_seq: seq,
+                    message: "engine_packet: SendPacket has unknown stream".to_owned(),
+                };
+            }
+        };
+        if auth_flag != auth_stream {
+            return Message::Error {
+                error_code: ErrorCode::InvalidPayload as u32,
+                related_seq: seq,
+                message: "engine_packet: SendPacket stream and PKT_AUTH_STREAM disagree".to_owned(),
+            };
+        }
+        if let Err(err) = hook::packet::validate_client_send(&raw) {
+            return Message::Error {
+                error_code: ErrorCode::InvalidPayload as u32,
+                related_seq: seq,
+                message: format!("engine_packet: invalid SendPacket frame: {err:?}"),
+            };
+        }
+        // Стадия обязана совпасть с соединением (`§2.4.3`): login-кадр до
+        // выбора персонажа, игровой — только в мире. Иначе кадр ушёл бы в ещё
+        // не выбранный или уже закрытый сокет.
+        let phase = state.tracker.phase();
+        let expected_phase = if auth_stream {
+            SessionPhase::Login
+        } else {
+            SessionPhase::InGame
+        };
+        if phase != expected_phase {
+            return Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!(
+                    "engine_packet: SendPacket({stream:?}) requires {expected_phase:?}, current is {phase:?}"
+                ),
+            };
+        }
+        // `InGame` выставляется по `CharSelected`, но персонаж попадает в мир
+        // только после первого кадра мира. Отправка раньше уходит серверу от
+        // ещё не загруженного персонажа и теряется (прогон `0.1.204`, run A).
+        if !auth_stream && !state.tracker.world_ready() {
+            log_line("send_packet: rejected, character has not entered the world yet");
+            return Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: "engine_packet: SendPacket(Game) waits for the character to enter the world"
+                    .to_owned(),
+            };
+        }
+        let path_ready = if auth_stream {
+            hook::runtime::login_send_path_ready()
+        } else {
+            hook::runtime::send_path_ready()
+        };
+        if !path_ready {
+            return Message::Error {
+                error_code: ErrorCode::CapabilityNotSupported as u32,
+                related_seq: seq,
+                message: "engine_packet: send path not installed (no game thread pump or Send)"
+                    .to_owned(),
+            };
+        }
+        // Контекст объекта сокета снимается с живого кадра. Если его ещё нет,
+        // подтверждать постановку нельзя: drain не найдёт, куда отправлять.
+        let context_ready = if auth_stream {
+            hook::runtime::auth_context_ready()
+        } else {
+            hook::runtime::client_context_ready()
+        };
+        if !context_ready {
+            return Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!(
+                    "engine_packet: {} context is not captured yet",
+                    if auth_stream { "CAuthSocket" } else { "CClientSocket" }
+                ),
+            };
+        }
+        if !hook::runtime::enqueue_send_command(stream, raw) {
+            return Message::Error {
+                error_code: ErrorCode::SendQueueFull as u32,
+                related_seq: seq,
+                message: "engine_packet: send queue is full".to_owned(),
+            };
+        }
+        Message::SendPacketAck {
+            status: 0,
+            bridge_tick_ms: unsafe { GetTickCount64() },
         }
     }
 
@@ -913,6 +1195,7 @@ pub extern "C" fn GhostlineSetLogDir(dir: *const c_void) -> u32 {
         let slice = std::slice::from_raw_parts(wide, len);
         let text = String::from_utf16_lossy(slice);
         diag::set_log_dir(&text);
+        #[cfg(windows)]
         crate::hook::debug_logger::set_debug_log_dir(&text);
     }
     0
@@ -923,17 +1206,22 @@ pub extern "C" fn GhostlineSetLogDir(dir: *const c_void) -> u32 {
 /// Возврат: `0` — принято.
 #[unsafe(no_mangle)]
 pub extern "C" fn GhostlineSetDebug(packed: u32) -> u32 {
-    use crate::hook::debug_logger::{LogLevel, DebugConfig};
-    let enabled = (packed & 0xFFFF) != 0;
-    let level = match (packed >> 16) & 0xFFFF {
-        0 => LogLevel::Trace,
-        1 => LogLevel::Debug,
-        2 => LogLevel::Info,
-        3 => LogLevel::Warn,
-        4 => LogLevel::Error,
-        _ => LogLevel::Debug,
-    };
-    crate::hook::debug_logger::set_debug_config(DebugConfig { enabled, level });
+    #[cfg(windows)]
+    {
+        use crate::hook::debug_logger::{DebugConfig, LogLevel};
+        let enabled = (packed & 0xFFFF) != 0;
+        let level = match (packed >> 16) & 0xFFFF {
+            0 => LogLevel::Trace,
+            1 => LogLevel::Debug,
+            2 => LogLevel::Info,
+            3 => LogLevel::Warn,
+            4 => LogLevel::Error,
+            _ => LogLevel::Debug,
+        };
+        crate::hook::debug_logger::set_debug_config(DebugConfig { enabled, level });
+    }
+    #[cfg(not(windows))]
+    let _ = packed;
     0
 }
 

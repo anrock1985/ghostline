@@ -2,9 +2,11 @@
 //!
 //! Модуль делится на две части:
 //!
-//! - **Ядро без обязанностей ОС** (`engine`, `packet`, `events`, `profile`) —
-//!   арифметика адресов, разбор потока на пакеты, буферы событий и проверка
-//!   профиля. Тестируется на любой платформе (`cargo test`).
+//! - **Ядро без обязанностей ОС** (`engine`, `packet`, `events`, `profile`,
+//!   `session`, `debug`, `rtti`, `image`) — арифметика адресов, разбор потока
+//!   на пакеты, буферы событий, проверка профиля и стадии сессии, разрешение
+//!   vtable по RTTI. Тестируется на любой платформе
+//!   (`cargo test -p ghostline-adapter`).
 //! - **Платформенный слой `cfg(windows)`** (`win`, `runtime`) — установка
 //!   трамплинного хука и чтение памяти процесса.
 //!
@@ -28,20 +30,37 @@
 //! MinHook остаётся запасным вариантом, если пролог на живых телах окажется не
 //! стандартным.
 
-pub mod call_graph;
+// Ядро: не зависит от Windows и тестируется на хосте (`cargo test -p ghostline-adapter`).
 pub mod debug;
-pub mod debug_logger;
 pub mod engine;
 pub mod events;
-pub mod exports;
-pub mod imports;
-pub mod memory_dumper;
+pub mod image;
 pub mod packet;
 pub mod profile;
+pub mod rtti;
+pub mod session;
+
+// Платформенный слой плюс вспомогательные модули, которым нужны адреса
+// памяти процесса и системные вызовы Windows. На хосте не собираются.
+#[cfg(windows)]
+pub mod call_graph;
+#[cfg(windows)]
+pub mod debug_logger;
+#[cfg(windows)]
+pub mod exports;
+#[cfg(windows)]
+pub mod imports;
+#[cfg(windows)]
+pub mod memory_dumper;
+#[cfg(windows)]
 pub mod scanner;
+#[cfg(windows)]
 pub mod signature_cache;
+#[cfg(windows)]
 pub mod signature_debug;
+#[cfg(windows)]
 pub mod signature_learner;
+#[cfg(windows)]
 pub mod stack_walker;
 
 #[cfg(windows)]

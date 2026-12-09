@@ -245,11 +245,70 @@ sha256_of() {
     fi
 }
 
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+git_rev="$(compute_git_rev "$root_dir")"
+git_dirty=0
+if is_git_dirty "$root_dir"; then git_dirty=1; fi
+
+# README генерируется до манифеста: он тоже файл комплекта и должен быть
+# покрыт контрольной суммой.
+cat > "$dist/README.md" <<EOF
+# Комплект ghostline ${pkg_version}
+
+Готовый Windows-комплект для пассивного наблюдения игрового трафика \`l2.exe\`.
+Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
+
+| Поле | Значение |
+|---|---|
+| Назначение | Инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
+| Причина создания | Проверка снятия plaintext L2 и захвата входящих (IN) и исходящих (OUT) пакетов |
+| Дата подготовки | ${now} |
+| Версия комплекта | ${pkg_version} |
+| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта |
+
+## Состав комплекта
+
+| Файл | Назначение |
+|---|---|
+| \`ghostline-launcher.exe\` | **Единственный запускаемый файл.** Само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
+| \`ghostline.ini\` | Настройки запуска: путь к игре (\`game_path\`), длительность наблюдения, кадр эхо-теста (\`send_hex\`); по умолчанию \`C:\\L2CAT\\system\` |
+| \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
+| \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
+| \`SHA256SUMS.txt\` | Контрольные суммы файлов |
+
+Вспомогательные компоненты (\`ghostline-ctl.exe\`, \`ghostline-probe.exe\`,
+\`ghostline-loader-x86.exe\`, \`ghostline_adapter_x86.dll\`) **встроены внутрь**
+\`ghostline-launcher.exe\` и раскладываются в приватный временный каталог при запуске —
+отдельно их класть и запускать не нужно.
+
+## Запуск
+
+Двойной щелчок по \`ghostline-launcher.exe\` (UAC запрашивается автоматически).
+При необходимости лаунчер сам запускает \`l2.exe\` (**с правами администратора** —
+требование сервера) и сразу после появления процесса подключает адаптер — до
+ввода логина, без ручного Enter. Затем — меню необязательных режимов: очистка
+клиента (снять хуки) и затем стандартный запуск; режим «Расшифровать»
+(криптоанализ снятого дампа); режим «Калибровка входа» (длинное окно наблюдения
+с паузами). Без выбора через 3 секунды выполняется стандартный запуск. Путь к
+игре задаётся ключом \`game_path\` в \`ghostline.ini\`, флагом \`--game <path>\`
+или переменной \`GHOSTLINE_L2_PATH\`. Эхо-тест \`SendPacket\` задаётся ключом
+\`send_hex\` в \`ghostline.ini\`. Журналы пишутся в \`logs\\\`. Подробности — в
+\`INSTRUCTIONS.md\`.
+
+## Сборка
+
+Собрано из ревизии \`${git_rev}\` (dirty=${git_dirty}). Адаптер — \`i686-pc-windows-gnu\`,
+CLI — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
+EOF
+
+# Манифест покрывает все файлы комплекта, кроме самих метаданных
+# (`BUILD-INFO.txt` и `SHA256SUMS.txt`): иначе `manifest_sha256` ссылался бы
+# на файл, который сам себя содержит.
 echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini; do
+    for file in ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini README.md; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
         else
@@ -280,11 +339,6 @@ echo "Verifying manifest..."
 )
 
 # --- Метаданные комплекта ---------------------------------------------------
-now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-git_rev="$(compute_git_rev "$root_dir")"
-git_dirty=0
-if is_git_dirty "$root_dir"; then git_dirty=1; fi
-
 cat > "$dist/BUILD-INFO.txt" <<EOF
 name=ghostline
 purpose=Инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
@@ -298,53 +352,9 @@ rust_target_launcher=${launcher_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
+manifest_files=ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md
 files=ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
 embedded=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe
-EOF
-
-cat > "$dist/README.md" <<EOF
-# Комплект ghostline ${pkg_version}
-
-Готовый Windows-комплект для пассивного наблюдения игрового трафика \`l2.exe\`.
-Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
-
-| Поле | Значение |
-|---|---|
-| Назначение | Инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
-| Причина создания | Проверка снятия plaintext L2 и захвата входящих (IN) и исходящих (OUT) пакетов |
-| Дата подготовки | ${now} |
-| Версия комплекта | ${pkg_version} |
-| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта |
-
-## Состав комплекта
-
-| Файл | Назначение |
-|---|---|
-| \`ghostline-launcher.exe\` | **Единственный запускаемый файл.** Само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
-| \`ghostline.ini\` | Путь к игре для автозапуска (по умолчанию \`C:\\L2CAT\\system\`) |
-| \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
-| \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
-| \`SHA256SUMS.txt\` | Контрольные суммы файлов |
-
-Вспомогательные компоненты (\`ghostline-ctl.exe\`, \`ghostline-probe.exe\`,
-\`ghostline-loader-x86.exe\`, \`ghostline_adapter_x86.dll\`) **встроены внутрь**
-\`ghostline-launcher.exe\` и раскладываются в приватный временный каталог при запуске —
-отдельно их класть и запускать не нужно.
-
-## Запуск
-
-Двойной щелчок по \`ghostline-launcher.exe\` (UAC запрашивается автоматически).
-При необходимости лаунчер сам запускает \`l2.exe\` (**с правами администратора** —
-требование сервера) и ждёт, пока вы войдёте в мир. Затем — меню: стандартный запуск;
-очистка клиента (снять хуки) и затем стандартный запуск; режим «Расшифровать»
-(криптоанализ снятого дампа). Без выбора через 5 секунд выполняется стандартный
-запуск. Путь к игре задаётся файлом \`ghostline.ini\`, флагом \`--game <path>\` или
-переменной \`GHOSTLINE_L2_PATH\`. Журналы пишутся в \`logs\\\`. Подробности — в \`INSTRUCTIONS.md\`.
-
-## Сборка
-
-Собрано из ревизии \`${git_rev}\` (dirty=${git_dirty}). Адаптер — \`i686-pc-windows-gnu\`,
-CLI — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
 EOF
 
 # --- Шаги 2-3. Публикация каталога и архива --------------------------------

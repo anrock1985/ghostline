@@ -22,7 +22,7 @@
 //! операции.
 
 use ghostline_proto::{
-    ABI_VERSION, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, StreamKind,
+    ABI_VERSION, ErrorCode, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, SessionPhase, StreamKind,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -77,10 +77,22 @@ pub struct Options {
     pub run_id: Option<String>,
     /// Включать сырые байты (`hex=`) в дамп и префиксы в сводку.
     ///
-    /// **По умолчанию сырые байты пишутся** (решение владельца: прежний запрет
-    /// из `REQUIREMENT-DIAG-02` снят). Отключается флагом `--no-raw` — тогда
-    /// остаются только метаданные: время, направление, флаг и длина.
+    /// **По умолчанию сырые байты пишутся для обоих потоков.** Дампы содержат
+    /// реквизиты входа и ключи сессии, поэтому не публикуются и не попадают в
+    /// репозиторий. Отключается флагом `--no-raw` — тогда остаются только
+    /// метаданные: время, направление, флаг и длина.
     pub raw: bool,
+    /// Кадр для однократной отправки `SendPacket`.
+    ///
+    /// Нужен для обязательного эхо-теста (`03` §7.3): probe отправляет те же
+    /// байты, что клиент уже отправил сам, и по синтетическому `PacketOut` и
+    /// ответу сервера подтверждает путь отправки. Стадия ожидания зависит от
+    /// [`Self::send_stream`]: `Game` ждёт `InGame`, `Login` — вход до списка
+    /// персонажей. `None` — режим только наблюдения (в игру ничего не уходит).
+    pub send_hex: Option<Vec<u8>>,
+    /// Соединение для `send_hex`: игровое (`InGame`) или авторизационное
+    /// (`Login`). Задаётся `--send-stream login|game`, по умолчанию `Game`.
+    pub send_stream: StreamKind,
 }
 
 impl Options {
@@ -90,10 +102,34 @@ impl Options {
     }
 }
 
+/// Разбирает строку hex-байтов, допуская пробелы, `:` и `-` как разделители.
+///
+/// Используется `--send-hex`: человек копирует байты кадра из дампа, и формат
+/// копии не должен требовать ручной чистки.
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let mut digits = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() || ch == ':' || ch == '-' {
+            continue;
+        }
+        let digit = ch
+            .to_digit(16)
+            .ok_or_else(|| format!("--send-hex: не hex-цифра: {ch}"))?;
+        digits.push(digit as u8);
+    }
+    if digits.is_empty() {
+        return Err("--send-hex requires a value".to_owned());
+    }
+    if digits.len() % 2 != 0 {
+        return Err("--send-hex requires an even number of hex digits".to_owned());
+    }
+    Ok(digits.chunks_exact(2).map(|pair| (pair[0] << 4) | pair[1]).collect())
+}
+
 /// Разбирает аргументы после имени программы.
 ///
 /// Формат: `ghostline-probe watch --pid <PID> [--dump <file>] [--duration-ms <MS>]
-/// [--max-packets <N>] [--ping-ms <MS>] [--json]`.
+/// [--max-packets <N>] [--ping-ms <MS>] [--send-hex <HEX>] [--json]`.
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut iter = args.iter();
     let command = match iter.next().map(String::as_str) {
@@ -110,6 +146,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut json = false;
     let mut raw = true;
     let mut run_id: Option<String> = None;
+    let mut send_hex: Option<Vec<u8>> = None;
+    let mut send_stream = StreamKind::Game;
 
     let rest: Vec<&String> = iter.collect();
     let mut i = 0;
@@ -170,6 +208,23 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 let val = rest.get(i).ok_or("--ping-ms requires a value")?;
                 ping_ms = val.parse().map_err(|_| format!("invalid --ping-ms: {val}"))?;
             }
+            "--send-hex" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--send-hex requires a value")?;
+                if val.starts_with("--") {
+                    return Err("--send-hex requires a value".to_owned());
+                }
+                send_hex = Some(parse_hex_bytes(val)?);
+            }
+            "--send-stream" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--send-stream requires a value")?;
+                send_stream = match val.as_str() {
+                    "game" => StreamKind::Game,
+                    "login" => StreamKind::Login,
+                    other => return Err(format!("invalid --send-stream: {other}")),
+                };
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
         i += 1;
@@ -187,6 +242,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         json,
         raw,
         run_id,
+        send_hex,
+        send_stream,
     })
 }
 
@@ -257,6 +314,9 @@ pub struct WatchStats {
     pub last_rtt_ms: Option<u64>,
     pub last_error: Option<String>,
     pub samples: VecDeque<Sample>,
+    /// Последняя полученная стадия сессии и упорядоченная трасса переходов.
+    pub session_phase: Option<SessionPhase>,
+    pub session_trace: Vec<SessionPhase>,
     /// Причина штатного завершения; значима только при пустом `fatal_error`.
     pub stop_reason: StopReason,
     /// Запрошенная длительность (`--duration-ms`), иначе `None`.
@@ -285,6 +345,11 @@ pub struct WatchStats {
     /// Сколько пакетных событий пришло **до** подтверждённого рукопожатия и было
     /// отброшено, не попав в дамп текущей сессии (шаг 6.2 плана 12).
     pub events_before_ack: u64,
+    /// Длина `SendPacket`, которую probe отправил в мире (`None` — не
+    /// отправляли).
+    pub sent_packet: Option<usize>,
+    /// Статус полученного `SendPacketAck` (`None` — подтверждения не было).
+    pub send_ack: Option<u32>,
 }
 
 impl WatchStats {
@@ -332,7 +397,20 @@ impl WatchStats {
                 self.last_rtt_ms = Some(now_ms().saturating_sub(*client_tick_ms));
             }
             Message::WindowEvent { .. } => self.window_events += 1,
-            Message::SessionState { .. } => self.session_states += 1,
+            Message::SessionState { state, .. } => {
+                self.session_states += 1;
+                self.session_phase = Some(*state);
+                // Трассу печатаем без повторов подряд: повторное объявление
+                // текущей стадии (например, при подключении потребителя) не
+                // является переходом.
+                if self.session_trace.last() != Some(state) {
+                    const MAX_TRACE: usize = 16;
+                    if self.session_trace.len() == MAX_TRACE {
+                        self.session_trace.remove(0);
+                    }
+                    self.session_trace.push(*state);
+                }
+            }
             Message::Error {
                 error_code,
                 related_seq,
@@ -343,6 +421,11 @@ impl WatchStats {
                     "{} related_seq={related_seq}: {message}",
                     error_code
                 ));
+            }
+            Message::SendPacketAck { status, .. } => {
+                // Транспортное подтверждение отправки — обязательное
+                // доказательство эхо-теста (`03` §7.3, `§2.4.4`).
+                self.send_ack = Some(*status);
             }
             Message::PacketIn {
                 tick_ms,
@@ -357,7 +440,15 @@ impl WatchStats {
                 } else {
                     self.packet_in += 1;
                     self.in_bytes += raw.len() as u64;
-                    self.record_packet("IN", *tick_ms, *stream, *pkt_flags, raw, dump, opts.raw)?;
+                    self.record_packet(
+                        "IN",
+                        *tick_ms,
+                        *stream,
+                        *pkt_flags,
+                        raw,
+                        dump,
+                        opts.raw,
+                    )?;
                 }
             }
             Message::PacketOut {
@@ -371,7 +462,15 @@ impl WatchStats {
                 } else {
                     self.packet_out += 1;
                     self.out_bytes += raw.len() as u64;
-                    self.record_packet("OUT", *tick_ms, *stream, *pkt_flags, raw, dump, opts.raw)?;
+                    self.record_packet(
+                        "OUT",
+                        *tick_ms,
+                        *stream,
+                        *pkt_flags,
+                        raw,
+                        dump,
+                        opts.raw,
+                    )?;
                 }
             }
             // Прочие сообщения в режиме наблюдения не важны.
@@ -484,7 +583,11 @@ impl WatchStats {
     /// Многострочная сводка прогона.
     pub fn format_summary(&self, opts: &Options) -> String {
         let mut out = String::new();
-        out.push_str(&format!("probe: watch pid={}\n", opts.pid));
+        out.push_str(&format!(
+            "probe: watch pid={} version={}\n",
+            opts.pid,
+            env!("CARGO_PKG_VERSION")
+        ));
         out.push_str(&self.caps_line());
         out.push('\n');
         out.push_str(&format!(
@@ -514,6 +617,14 @@ impl WatchStats {
                 .map(|msg| format!(" last=\"{msg}\""))
                 .unwrap_or_default()
         ));
+        if !self.session_trace.is_empty() {
+            let trace: Vec<&str> = self
+                .session_trace
+                .iter()
+                .map(|phase| session_phase_name(*phase))
+                .collect();
+            out.push_str(&format!("session: {}\n", trace.join(" -> ")));
+        }
         out.push_str(&format!(
             "run: stop_reason={} requested_ms={} elapsed_ms={} connect_ms={} close_ms={}\n",
             self.stop_reason.as_str(),
@@ -545,6 +656,27 @@ impl WatchStats {
             out.push_str(&format!(
                 "events_before_ack: {} (отброшены до рукопожатия)\n",
                 self.events_before_ack
+            ));
+        }
+        if let Some(len) = self.sent_packet {
+            let ack = self
+                .send_ack
+                .map(|status| status.to_string())
+                .unwrap_or_else(|| "no-ack".to_owned());
+            out.push_str(&format!("send: frame_len={len} ack_status={ack}\n"));
+        } else if opts.send_hex.is_some() {
+            // Кадр не ушёл: обычно прогон закончился до нужной стадии или канал
+            // отправки не объявился. Стадия объясняет, чего не хватило.
+            let phase = self
+                .session_phase
+                .map(session_phase_name)
+                .unwrap_or("unknown");
+            let expected = match opts.send_stream {
+                StreamKind::Login => "Login",
+                _ => "InGame",
+            };
+            out.push_str(&format!(
+                "send: не отправлен (нужна стадия {expected}, текущая {phase})\n"
             ));
         }
 
@@ -616,14 +748,29 @@ impl WatchStats {
             Some(id) => format!("\"{}\"", escape_json(id)),
             None => "null".to_owned(),
         };
+        let session_phase = self
+            .session_phase
+            .map(|phase| (phase as u8).to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let sent_packet = self
+            .sent_packet
+            .map(|len| len.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let send_ack = self
+            .send_ack
+            .map(|status| status.to_string())
+            .unwrap_or_else(|| "null".to_owned());
         format!(
-            "{{\"status\":\"{status}\",\"command\":\"watch\",\"pid\":{},\"hello_ack\":{},\
-\"protocol\":{protocol},\"abi\":{abi},\"capabilities\":{capabilities},\"host_pid\":{host_pid},\
-\"generation\":{generation},\"session_id\":{session_id},\"packet_in\":{},\"packet_out\":{},\
+            "{{\"status\":\"{status}\",\"command\":\"watch\",\"version\":\"{}\",\"pid\":{},\
+\"hello_ack\":{},\"protocol\":{protocol},\"abi\":{abi},\"capabilities\":{capabilities},\
+\"host_pid\":{host_pid},\"generation\":{generation},\"session_id\":{session_id},\
+\"session_phase\":{session_phase},\"packet_in\":{},\"packet_out\":{},\
 \"in_bytes\":{},\"out_bytes\":{},\"window_events\":{},\"session_states\":{},\"pings\":{},\
 \"pongs\":{},\"rtt_ms\":{rtt},\"errors\":{},\"decode_errors\":{},\"requested_ms\":{requested},\
 \"elapsed_ms\":{},\"connect_ms\":{},\"close_ms\":{},\"stop_reason\":\"{}\",\"run_id\":{run_id},\
-\"events_before_ack\":{},\"transport_close_ms\":{},\"external_elapsed_ms\":{}{message}}}",
+\"events_before_ack\":{},\"sent_packet\":{sent_packet},\"send_ack\":{send_ack},\
+\"transport_close_ms\":{},\"external_elapsed_ms\":{}{message}}}",
+            env!("CARGO_PKG_VERSION"),
             opts.pid,
             self.hello_ack.is_some(),
             self.packet_in,
@@ -696,10 +843,68 @@ fn next_wakeup(deadline: Option<Instant>, next_ping: Option<Instant>) -> Option<
     }
 }
 
+/// Отправляет `Stop` и дочитывает ответ вместе с досланными наблюдениями.
+///
+/// Останавливается на `StopAck`, EOF, ошибке транспорта или по короткому
+/// собственному дедлайну (500 мс). Присланные кадры учитываются обычным
+/// [`WatchStats::on_message`], поэтому попавший в хвост `PacketIn`/`PacketOut`
+/// не теряется.
+fn drain_after_stop<T: Transport>(
+    transport: &mut T,
+    stats: &mut WatchStats,
+    buf: &mut Vec<u8>,
+    dump: &mut Option<&mut dyn Write>,
+    opts: &Options,
+    seq: u32,
+) -> io::Result<()> {
+    let stop = Message::Stop {
+        reason: stats.stop_reason.as_str().to_owned(),
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    if transport.send(&encode(&stop, seq)?, Some(deadline)).is_err() {
+        return Ok(());
+    }
+
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match transport.recv(buf, Some(deadline)) {
+            Ok(0) => break,
+            Ok(_) => match Message::decode_frame(buf) {
+                Ok((_header, msg)) => {
+                    if matches!(msg, Message::StopAck { .. }) {
+                        break;
+                    }
+                    let outcome = match dump.as_mut() {
+                        Some(writer) => stats.on_message(&msg, opts, Some(&mut **writer)),
+                        None => stats.on_message(&msg, opts, None),
+                    };
+                    if outcome.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    stats.decode_errors += 1;
+                    stats.last_error = Some(err.to_string());
+                }
+            },
+            Err(err) if err.raw_os_error() == Some(ERROR_NO_DATA) => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Гоняет наблюдение по транспорту и возвращает накопленную статистику.
 ///
 /// Отправляет `Hello`, затем читает кадры до истечения `--duration-ms`, до
 /// `--max-packets` или до закрытия канала. Периодически шлёт `Ping`.
+/// Перед закрытием канала отправляет `Stop`, чтобы адаптер дослал хвост
+/// накопленных наблюдений и не учёл его как потерянный.
 ///
 /// Дедлайн — **одно** абсолютное время, вычисленное до отправки `Hello`; оно
 /// передаётся и в отправку, и в чтение, поэтому фактическое время наблюдения
@@ -736,6 +941,20 @@ pub fn run_watch<T: Transport>(
 
     let mut buf = Vec::with_capacity(MAX_FRAME_LEN);
     let mut last_frame: Option<Instant> = None;
+    let mut send_pending = opts.send_hex.clone();
+    // Стадия и флаг кадра зависят от выбранного соединения: login-кадр
+    // отправляется на входе до списка персонажей и обязан нести
+    // `PKT_AUTH_STREAM`, игровой — только в мире.
+    let send_phase = match opts.send_stream {
+        StreamKind::Login => SessionPhase::Login,
+        _ => SessionPhase::InGame,
+    };
+    let send_flags = if opts.send_stream == StreamKind::Login {
+        ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM
+    } else {
+        ghostline_proto::PKT_DECRYPTED
+    };
+    let mut next_send_attempt = start;
     loop {
         if let Some(dl) = deadline
             && Instant::now() >= dl
@@ -786,6 +1005,65 @@ pub fn run_watch<T: Transport>(
                         if stats.fatal_error.is_some() {
                             break;
                         }
+                        // Эхо-тест (`03` §7.3): ровно один кадр, только в мире и
+                        // когда канал отправки уже может его принять. До `InGame`
+                        // адаптер отвечает `SESSION_NOT_READY`, до установки
+                        // оконного насоса — `CAPABILITY_NOT_SUPPORTED`; оба отказа
+                        // кадр в очередь не ставят, поэтому попытку повторяем.
+                        let send_due = send_pending.is_some()
+                            && stats.hello_ack.is_some()
+                            && stats.session_phase == Some(send_phase)
+                            && stats.send_ack.is_none()
+                            && Instant::now() >= next_send_attempt;
+                        if send_due
+                            && let Some(raw) = send_pending.clone()
+                        {
+                            let payload_len = raw.len();
+                            seq = seq.wrapping_add(1);
+                            // Подтверждение и отказ приходят отдельными кадрами;
+                            // повтор через секунду не дублирует кадр, потому что
+                            // `SendPacketAck` останавливает отправку.
+                            next_send_attempt = Instant::now() + Duration::from_millis(1000);
+                            let frame = Message::SendPacket {
+                                stream: opts.send_stream,
+                                pkt_flags: send_flags,
+                                raw,
+                            };
+                            match encode(&frame, seq) {
+                                Ok(bytes) => match transport.send(&bytes, deadline) {
+                                    Ok(()) => {
+                                        stats.sent_packet = Some(payload_len);
+                                    }
+                                    Err(err) => {
+                                        stats.fatal_error =
+                                            Some(format!("отправка SendPacket: {err}"));
+                                        break;
+                                    }
+                                },
+                                Err(err) => {
+                                    stats.fatal_error =
+                                        Some(format!("кодирование SendPacket: {err}"));
+                                    break;
+                                }
+                            }
+                        }
+                        // Явный отказ адаптера. Повторяем только отказы,
+                        // связанные с ещё не готовым каналом: до `InGame` это
+                        // `SESSION_NOT_READY`, до установки насоса —
+                        // `CAPABILITY_NOT_SUPPORTED`. Неверная длина или стадия
+                        // кадра повтором не лечатся, и такой кадр нужно
+                        // исправлять, а не отправлять снова.
+                        if let Message::Error { error_code, .. } = &msg
+                            && send_pending.is_some()
+                            && stats.send_ack.is_none()
+                            && matches!(
+                                *error_code,
+                                code if code == ErrorCode::SessionNotReady as u32
+                                    || code == ErrorCode::CapabilityNotSupported as u32
+                            )
+                        {
+                            next_send_attempt = Instant::now() + Duration::from_millis(1000);
+                        }
                     }
                     Err(err) => {
                         stats.decode_errors += 1;
@@ -823,6 +1101,23 @@ pub fn run_watch<T: Transport>(
     }
 
     stats.elapsed_ms = start.elapsed().as_millis() as u64;
+
+    // Штатный Stop до закрытия канала: адаптер досылает накопленные
+    // наблюдения и только затем отвечает StopAck. Без Stop конец сеанса
+    // (закрытие probe) превращал хвост очереди в учтённые потери — прогон
+    // 0.1.193 дал IN=8 OUT=5 на завершении. Досыл идёт после расчёта
+    // `elapsed_ms`, чтобы не раздувать окно наблюдения.
+    if stats.fatal_error.is_none() && stats.hello_ack.is_some() {
+        drain_after_stop(
+            transport,
+            &mut stats,
+            &mut buf,
+            &mut dump,
+            opts,
+            seq.wrapping_add(1),
+        )?;
+    }
+
     // `close_ms` — сколько времени прошло от последнего принятого кадра до
     // завершения наблюдения: по нему видно «молчание» канала в конце окна.
     stats.close_ms = match last_frame {
@@ -861,6 +1156,17 @@ fn stream_name(stream: StreamKind) -> &'static str {
         StreamKind::Unknown => "unknown",
         StreamKind::Login => "login",
         StreamKind::Game => "game",
+    }
+}
+
+/// Имя стадии сессии для журнала и сводки probe.
+fn session_phase_name(phase: SessionPhase) -> &'static str {
+    match phase {
+        SessionPhase::Disconnected => "Disconnected",
+        SessionPhase::Login => "Login",
+        SessionPhase::CharSelect => "CharSelect",
+        SessionPhase::InGame => "InGame",
+        SessionPhase::Closing => "Closing",
     }
 }
 
@@ -1045,6 +1351,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_send_hex_with_separators() {
+        let args = ["watch", "--pid", "4242", "--send-hex", "0D:00-38  aa"]
+            .map(String::from)
+            .to_vec();
+        let opts = parse_args(&args).unwrap();
+        assert_eq!(opts.send_hex, Some(vec![0x0D, 0x00, 0x38, 0xAA]));
+    }
+
+    #[test]
+    fn rejects_bad_send_hex() {
+        for bad in ["", "0", "0g", "---"] {
+            let args = ["watch", "--pid", "4242", "--send-hex", bad]
+                .map(String::from)
+                .to_vec();
+            assert!(parse_args(&args).is_err(), "принят некорректный hex: {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_send_stream_and_defaults_to_game() {
+        let default = parse_args(&["watch", "--pid", "4242"].map(String::from).to_vec()).unwrap();
+        assert_eq!(default.send_stream, StreamKind::Game);
+        let login = parse_args(
+            &[
+                "watch",
+                "--pid",
+                "4242",
+                "--send-stream",
+                "login",
+            ]
+            .map(String::from)
+            .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(login.send_stream, StreamKind::Login);
+        let bad = parse_args(
+            &[
+                "watch",
+                "--pid",
+                "4242",
+                "--send-stream",
+                "other",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
     fn full_flags_are_parsed() {
         let args = [
             "watch",
@@ -1135,6 +1491,91 @@ mod tests {
         let stats = run_watch(&mut transport, &opts, None).unwrap();
         assert_eq!(stats.stop_reason, StopReason::PeerClosed);
         assert!(stats.fatal_error.is_none());
+    }
+
+    #[test]
+    fn watch_sends_one_packet_after_ack_and_records_ack() {
+        let ack = Message::SendPacketAck {
+            status: 0,
+            bridge_tick_ms: 77,
+        }
+        .encode_frame(0, 3)
+        .unwrap();
+        let in_game = Message::SessionState {
+            tick_ms: 1,
+            state: SessionPhase::InGame,
+            reason_code: 0,
+        }
+        .encode_frame(0, 2)
+        .unwrap();
+        let mut transport = MockTransport {
+            peer_closed: true,
+            ..MockTransport::default()
+        };
+        transport.incoming.push_back(valid_ack_frame());
+        transport.incoming.push_back(in_game);
+        transport.incoming.push_back(ack);
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.send_hex = Some(vec![0x03, 0x00, 0x38]);
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+
+        // Первый кадр — Hello, второй — однократный SendPacket после `InGame`.
+        assert!(transport.sent.len() >= 2);
+        let packet = Message::decode_frame(&transport.sent[1]).unwrap().1;
+        match packet {
+            Message::SendPacket {
+                stream,
+                pkt_flags,
+                raw,
+            } => {
+                assert_eq!(stream, StreamKind::Game);
+                assert_eq!(pkt_flags, ghostline_proto::PKT_DECRYPTED);
+                assert_eq!(raw, vec![0x03, 0x00, 0x38]);
+            }
+            other => panic!("ожидался SendPacket, пришло {other:?}"),
+        }
+        assert_eq!(stats.sent_packet, Some(3));
+        assert_eq!(stats.send_ack, Some(0));
+        assert!(stats.format_summary(&opts).contains("send: frame_len=3 ack_status=0"));
+        assert!(stats.to_json(&opts).contains("\"sent_packet\":3"));
+    }
+
+    #[test]
+    fn watch_waits_for_in_game_before_sending() {
+        let mut transport = MockTransport {
+            peer_closed: true,
+            ..MockTransport::default()
+        };
+        transport.incoming.push_back(valid_ack_frame());
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.send_hex = Some(vec![0x03, 0x00, 0x38]);
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+
+        // До `InGame` кадр не уходит: адаптер отклонил бы его по стадии.
+        assert_eq!(stats.sent_packet, None);
+        assert_eq!(stats.send_ack, None);
+        let sent_packets = transport
+            .sent
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    Message::decode_frame(frame).map(|(_, msg)| msg),
+                    Ok(Message::SendPacket { .. })
+                )
+            })
+            .count();
+        assert_eq!(sent_packets, 0);
+        assert!(
+            stats
+                .format_summary(&opts)
+                .contains("send: не отправлен")
+        );
     }
 
     #[test]
@@ -1352,6 +1793,94 @@ mod tests {
         let dump_text = String::from_utf8(dump).unwrap();
         assert!(dump_text.contains("len=3 hex=030038"));
         assert!(stats.format_summary(&opts).contains("prefix=030038"));
+    }
+
+    #[test]
+    fn login_stream_bytes_are_written_without_mask() {
+        // Маскировки нет (решение владельца): login-кадр пишется в дамп как есть,
+        // включая hex и префикс сводки. Защита — в том, что дампы не попадают
+        // в репозиторий и не публикуются.
+        let login = b"LOGIN=admin\0PASSWORD=secret".to_vec();
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 1,
+                stream: StreamKind::Login,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                raw: login.clone(),
+            }
+            .encode_frame(0, 1)
+            .unwrap(),
+        );
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+
+        let mut dump = Vec::new();
+        let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
+        let dump_text = String::from_utf8(dump).unwrap();
+        assert!(dump_text.contains(&format!(
+            "IN stream=login flags=0x05 len={} hex={}",
+            login.len(),
+            hex(&login)
+        )));
+        let prefix = &login[..login.len().min(SUMMARY_PREFIX_BYTES)];
+        assert!(
+            stats
+                .format_summary(&opts)
+                .contains(&format!("prefix={}", hex(prefix)))
+        );
+        assert_eq!(stats.packet_in, 1);
+    }
+
+    #[test]
+    fn session_state_frames_are_traced_in_order() {
+        // Порядок событий (S2-IF-12): стадия приходит до пакета, который её
+        // вызвал; повторное объявление той же стадии не создаёт переход.
+        let mut transport = MockTransport::default();
+        transport.incoming.push_back(valid_ack_frame());
+        for (seq, phase) in [
+            (1, SessionPhase::Login),
+            (2, SessionPhase::Login),
+            (3, SessionPhase::InGame),
+        ] {
+            transport.incoming.push_back(
+                Message::SessionState {
+                    tick_ms: seq as u64,
+                    state: phase,
+                    reason_code: 0,
+                }
+                .encode_frame(0, seq)
+                .unwrap(),
+            );
+        }
+        transport.incoming.push_back(
+            Message::PacketIn {
+                tick_ms: 4,
+                stream: StreamKind::Game,
+                pkt_flags: ghostline_proto::PKT_DECRYPTED,
+                raw: vec![0x03, 0x00, 0x38],
+            }
+            .encode_frame(0, 4)
+            .unwrap(),
+        );
+
+        let mut opts = opts_example();
+        opts.ping_ms = 0;
+        opts.max_packets = Some(1);
+
+        let stats = run_watch(&mut transport, &opts, None).unwrap();
+        assert_eq!(stats.session_states, 3);
+        assert_eq!(
+            stats.session_trace,
+            vec![SessionPhase::Login, SessionPhase::InGame]
+        );
+        assert_eq!(stats.packet_in, 1);
+        let summary = stats.format_summary(&opts);
+        assert!(summary.contains("session: Login -> InGame"));
+        assert!(stats.to_json(&opts).contains("\"session_phase\":3"));
     }
 
     #[test]

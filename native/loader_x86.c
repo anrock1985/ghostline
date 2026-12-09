@@ -10,6 +10,8 @@ typedef struct {
     DWORD pid;
     HWND hwnd;
     long long best_area;
+    wchar_t class_name[256];
+    wchar_t title[512];
 } EnumData;
 
 static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
@@ -32,6 +34,9 @@ static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
     if (area > data->best_area) {
         data->best_area = area;
         data->hwnd = hwnd;
+        GetClassNameW(hwnd, data->class_name, ARRAYSIZE(data->class_name));
+        wcsncpy(data->title, title, ARRAYSIZE(data->title) - 1);
+        data->title[ARRAYSIZE(data->title) - 1] = L'\0';
     }
     return TRUE;
 }
@@ -197,8 +202,13 @@ int wmain(int argc, wchar_t **argv)
         remote_base = remote_module;
     }
 
-    EnumData window = {pid, NULL, 0};
-    for (int attempt = 0; attempt < 50 && window.hwnd == NULL; ++attempt) {
+    EnumData window;
+    memset(&window, 0, sizeof(window));
+    window.pid = pid;
+    // Ранний запуск: главное окно может появиться позже инъекции. Ждём до 30 с
+    // (300 × 100 мс), чтобы не отказывать клиенту, который ещё показывает
+    // заставку. Класс и заголовок выбранного окна печатаются для S2-ER-02.
+    for (int attempt = 0; attempt < 300 && window.hwnd == NULL; ++attempt) {
         EnumWindows(EnumWindowsProc, (LPARAM)&window);
         if (window.hwnd == NULL) {
             Sleep(100);
@@ -209,6 +219,11 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(process);
         return 1;
     }
+    printf("window_class=");
+    print_utf8(window.class_name);
+    printf(" window_title=");
+    print_utf8(window.title);
+    printf("\n");
 
     HMODULE local_module = LoadLibraryExW(abs_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
     if (local_module == NULL) {
@@ -344,7 +359,9 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 
-    printf("Attach successful pid=%lu hwnd=%p base=0x%08lx\n", pid, (void *)window.hwnd, remote_base);
+    printf("Attach successful pid=%lu hwnd=%p class=", pid, (void *)window.hwnd);
+    print_utf8(window.class_name);
+    printf(" base=0x%08lx\n", remote_base);
     CloseHandle(process);
     return 0;
 }
