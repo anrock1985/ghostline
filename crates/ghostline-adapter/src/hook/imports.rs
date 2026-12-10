@@ -39,7 +39,7 @@ pub struct ImportSlot {
 ///
 /// `original_thunks_rva == 0` означает **bound import**: имена импортов в образе
 /// отсутствуют, а `first_thunk_rva` (IAT) содержит уже разрешённые адреса
-/// функций. Так устроена `Engine.dll` (`docs/stage1/07-static-results.md` §7.2),
+/// функций. Так устроена `Engine.dll` (`docs/archive/stage1/07-static-results.md` §7.2),
 /// поэтому поиск слота по имени для неё невозможен в принципе.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImportDescriptor {

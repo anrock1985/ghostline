@@ -1,0 +1,25 @@
+digraph auth_flow {
+  graph [rankdir=TB, nodesep=0.4, ranksep=0.45, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#f2f5f9"];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.7];
+
+  start [label="Loginsettings готовы", fillcolor="#e8f0fb"];
+  auth [label="AuthLogin\nRequestAuthLogin(user, password)"];
+  loginok [label="LoginOk 0x03\nзапомнить id1/id2"];
+  list [label="RequestServerList 0x05\n(если включено)"];
+  servers [label="ServerList 0x04\nвыбрать server_id"];
+  srvlogin [label="ServerLogin\nRequestServerLogin(serverId, ip, port)"];
+  playok [label="PlayOk\nстадия CharSelect"];
+  chars [label="CharacterSelection 0x13\nвыбрать имя или слот"];
+  selected [label="CharacterSelected 0x15\nзапомнить object_id"];
+  reserve [label="резерв через 5 с\nEnterWorld 0x03"];
+  world [label="свой персонаж в мире\nстадия InGame"];
+  fail [label="SessionEvent::Error\nстадия сохраняется", fillcolor="#fbe9e2"];
+
+  start -> auth -> loginok -> list -> servers -> srvlogin -> playok -> chars -> selected;
+  chars -> fail [label="имя не найдено", style=dashed];
+  selected -> reserve [label="клиент медлит", style=dashed];
+  selected -> world [label="клиент вошёл сам"];
+  reserve -> world;
+  fail -> auth [label="повтор при Login", style=dotted, constraint=false];
+}

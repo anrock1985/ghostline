@@ -1,0 +1,20 @@
+digraph topology {
+  graph [rankdir=LR, nodesep=0.5, ranksep=0.7, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#4a5a6a", fillcolor="#f2f5f9"];
+  edge [fontname="Helvetica", fontsize=10, color="#4a5a6a", arrowsize=0.8];
+
+  app [label="Внешнее приложение\nпринимает решения", fillcolor="#e8f0fb"];
+  agent [label="ghostline-agent.exe\nканал управления · сессии"];
+  c1 [label="l2.exe\nсессия 1", fillcolor="#eef7ee"];
+  c2 [label="l2.exe\nсессия 2", fillcolor="#eef7ee"];
+  cn [label="l2.exe\nсессия N", fillcolor="#eef7ee"];
+  server [label="Игровые серверы", shape=box3d, fillcolor="#f0f0f0"];
+
+  app -> agent [dir=both, label="0x2502\nзапросы · события"];
+  agent -> c1 [dir=both, label="своя сессия"];
+  agent -> c2 [dir=both];
+  agent -> cn [dir=both, style=dashed, label="…"];
+  c1 -> server [dir=both, label="TCP"];
+  c2 -> server [dir=both];
+  cn -> server [dir=both, style=dashed];
+}

@@ -3,8 +3,8 @@
 //!
 //! Модуль сознательно **без `cfg(windows)`**: вся арифметика и проверки
 //! тестируются на хосте, а платформенная часть (чтение памяти) живёт в
-//! `runtime.rs`. Константы — из `docs/stage1/07-static-results.md` §6 и
-//! `docs/stage1/09-inside-engine-bp-x32dbg.md` §4.5/§4.9.
+//! `runtime.rs`. Константы — из `docs/archive/stage1/07-static-results.md` §6 и
+//! `docs/archive/stage1/09-inside-engine-bp-x32dbg.md` §4.5/§4.9.
 //!
 //! # Почему база берётся из IAT `l2.exe`
 //!

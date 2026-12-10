@@ -1,0 +1,63 @@
+digraph message_flow {
+  graph [rankdir=TB, nodesep=0.6, ranksep=0.3, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#eef3f9", width=2.6];
+  edge [fontname="Helvetica", fontsize=9, color="#3f5d7a", arrowsize=0.8];
+
+  head_c [label="Внешнее приложение", fillcolor="#dbe8f7"];
+  head_a [label="ghostline-agent", fillcolor="#e5f4ea"];
+  { rank=same; head_c; head_a; }
+
+  c1 [label="открыть канал\nи повторить при BUSY"];
+  a1 [label="принять соединение"];
+  c2 [label="Hello { protocol, abi }"];
+  a2 [label="проверить версию"];
+  a3 [label="HelloAck { capabilities }"];
+  c3 [label="проверить маску"];
+  c4 [label="LaunchClient { settings }"];
+  a4 [label="запустить процесс\nподключить клиента\nначать вход"];
+  a5 [label="LaunchAck { session_id, pid }"];
+  c5 [label="запомнить session_id"];
+  a6 [label="SessionEvent\nPhaseChanged InGame"];
+  c6 [label="готов к командам"];
+  c7 [label="QueryWorld · Command"];
+  a7 [label="собрать снимок\nвыполнить команду"];
+  a8 [label="WorldSnapshot · CommandAck\nSessionEvent World"];
+  c8 [label="обновить модель"];
+  c9 [label="CloseClient"];
+  a9 [label="выход и завершение\nпроцесса"];
+  a10 [label="CloseAck"];
+  c10 [label="удалить session_id"];
+
+  { rank=same; c1; a1; }
+  { rank=same; c2; a2; }
+  { rank=same; a3; c3; }
+  { rank=same; c4; a4; }
+  { rank=same; a5; c5; }
+  { rank=same; a6; c6; }
+  { rank=same; c7; a7; }
+  { rank=same; a8; c8; }
+  { rank=same; c9; a9; }
+  { rank=same; a10; c10; }
+
+  head_c -> c1 [style=invis];
+  head_a -> a1 [style=invis];
+  c1 -> a1 [label=" connect "];
+  a1 -> c2 [label=" принято "];
+  c2 -> a2 [label=" Hello "];
+  a2 -> a3 [style=invis];
+  a3 -> c3 [label=" HelloAck "];
+  c3 -> c4 [style=invis];
+  c4 -> a4 [label=" LaunchClient "];
+  a4 -> a5 [style=invis];
+  a5 -> c5 [label=" LaunchAck "];
+  c5 -> a6 [style=invis];
+  a6 -> c6 [label=" событие "];
+  c6 -> c7 [style=invis];
+  c7 -> a7 [label=" запрос "];
+  a7 -> a8 [style=invis];
+  a8 -> c8 [label=" ответ / событие "];
+  c8 -> c9 [style=invis];
+  c9 -> a9 [label=" CloseClient "];
+  a9 -> a10 [style=invis];
+  a10 -> c10 [label=" CloseAck "];
+}

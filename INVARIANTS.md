@@ -10,7 +10,7 @@
 |---|---|
 | [INV-GL-04](#inv-gl-04) | Формат кодека и обе спецификации IPC должны оставаться согласованными. Несовместимое изменение бинарного формата требует новой версии протокола. |
 
-[Спецификация ghostline](docs/protocol-v1.md) · [Спецификация eidolon](https://github.com/anrock1985/eidolon/blob/master/docs/architecture/07-ghostline-contract.md) · [Кодек](crates/ghostline-proto/src/lib.rs)
+[Спецификация IPC v1](docs/ghostline/04-ipc-v1.md) · [Спецификация eidolon](https://github.com/anrock1985/eidolon/blob/master/docs/architecture/07-ghostline-contract.md) · [Кодек](crates/ghostline-proto/src/lib.rs)
 
 ## Инварианты каталогов
 
@@ -33,7 +33,7 @@
 | [Статический отчёт](tools/collect/INVARIANTS.md) | [INV-GL-18](tools/collect/INVARIANTS.md#inv-gl-18), [INV-GL-33](tools/collect/INVARIANTS.md#inv-gl-33) |
 | [Локальный контрольный прогон](tools/collect/test/INVARIANTS.md) | [INV-GL-19](tools/collect/test/INVARIANTS.md#inv-gl-19) |
 | [Статус сценариев](tools/collect/x64dbg/INVARIANTS.md) | [INV-GL-20](tools/collect/x64dbg/INVARIANTS.md#inv-gl-20) |
-| [Исходники исследовательских диаграмм](docs/research/INVARIANTS.md) | [INV-GL-21](docs/research/INVARIANTS.md#inv-gl-21) |
+| [Исходники исследовательских диаграмм](docs/archive/research/INVARIANTS.md) | [INV-GL-21](docs/archive/research/INVARIANTS.md#inv-gl-21) |
 
 > `INV-GL-22` (отрицательные проверки этапа 0) снят вместе с архивным стендом
 > `archive/stage0`: стенд исключён, гарантии этапа 0 остаются в истории Git.
@@ -41,7 +41,7 @@
 
 ## Предложения этапа 1
 
-В § 14 плана этапа 1 зарезервированы [INV-GL-07](docs/stage1/03-injection-and-control-flow.md#inv-gl-07), [INV-GL-08](docs/stage1/03-injection-and-control-flow.md#inv-gl-08), [INV-GL-09](docs/stage1/03-injection-and-control-flow.md#inv-gl-09), [INV-GL-10](docs/stage1/03-injection-and-control-flow.md#inv-gl-10), [INV-GL-11](docs/stage1/03-injection-and-control-flow.md#inv-gl-11), [INV-GL-12](docs/stage1/03-injection-and-control-flow.md#inv-gl-12). При принятии предложения его ID переходит к модулю реализации после проверки поведения.
+В § 14 плана этапа 1 зарезервированы [INV-GL-07](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-07), [INV-GL-08](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-08), [INV-GL-09](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-09), [INV-GL-10](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-10), [INV-GL-11](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-11), [INV-GL-12](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-12). При принятии предложения его ID переходит к модулю реализации после проверки поведения.
 
 ## Инварианты этапа 0
 
@@ -49,4 +49,4 @@
 
 | Область | ID и определения |
 |---|---|
-| [Диаграмма приёмки](docs/stage0/INVARIANTS.md) | [INV-PLAN-IPC-01](docs/stage0/INVARIANTS.md#inv-plan-ipc-01), [INV-PLAN-IPC-02](docs/stage0/INVARIANTS.md#inv-plan-ipc-02) |
+| [Диаграмма приёмки](docs/archive/stage0/INVARIANTS.md) | [INV-PLAN-IPC-01](docs/archive/stage0/INVARIANTS.md#inv-plan-ipc-01), [INV-PLAN-IPC-02](docs/archive/stage0/INVARIANTS.md#inv-plan-ipc-02) |

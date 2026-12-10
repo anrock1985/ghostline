@@ -1,0 +1,25 @@
+digraph session_lifecycle {
+  graph [rankdir=LR, ranksep=0.7, nodesep=0.5, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#4a5a6a", fillcolor="#f2f5f9", penwidth=1.2, width=1.5];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.8];
+
+  start [shape=circle, label="", width=0.18, fillcolor="#4a5a6a", style=filled];
+  disconnected [label="0 · Disconnected", fillcolor="#eeeeee"];
+  login [label="1 · Login", fillcolor="#e8f0fb"];
+  charselect [label="2 · CharSelect", fillcolor="#f7f2e0"];
+  ingame [label="3 · InGame", fillcolor="#e5f4ea"];
+  closing [label="4 · Closing", fillcolor="#f7e7df"];
+  done [shape=doublecircle, label="", width=0.2, fillcolor="#4a5a6a", style=filled];
+
+  start -> disconnected [label="канал открыт"];
+  disconnected -> login [label="auth-соединение"];
+  login -> charselect [label="PlayOk / список\nперсонажей"];
+  charselect -> ingame [label="свой персонаж\nв мире"];
+  ingame -> charselect [label="Logout / Removed", constraint=false];
+  ingame -> closing [label="штатная остановка"];
+  charselect -> closing [label="штатная остановка", constraint=false];
+  login -> closing [label="штатная остановка", constraint=false];
+  closing -> done;
+  ingame -> disconnected [label="разрыв канала", style=dashed, constraint=false];
+  disconnected -> done [label="StopAck", style=dashed];
+}

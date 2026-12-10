@@ -1,0 +1,39 @@
+digraph world_update {
+  graph [rankdir=LR, nodesep=0.45, ranksep=0.6, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#f2f5f9"];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.7];
+
+  frame [label="серверный кадр\nS→C", fillcolor="#f3f3f3"];
+  decrypt [label="приём кадра\nклиентом"];
+  decode [label="разбор кадра\nв событие мира"];
+  apply [label="применение к модели\nслияние и правила"];
+
+  subgraph cluster_state {
+    label="Состояние сессии";
+    fontsize=10; fontcolor="#33475b"; style="rounded,dashed"; color="#8ea3b8";
+    own [label="own_id · entered_world"];
+    phase [label="phase · generation"];
+    actors [label="actors\nobject_id → Actor", fillcolor="#eef7ee"];
+    items [label="items\nobject_id → Item", fillcolor="#f7f2e8"];
+    target [label="target_id"];
+  }
+
+  events [label="SessionEvent::World\n(только смоделированные)", fillcolor="#e8f0fb"];
+  snapshot [label="QueryWorld →\nWorldSnapshot", fillcolor="#e8f0fb"];
+  client [label="модель приложения", fillcolor="#e8f0fb"];
+
+  frame -> decrypt -> decode -> apply;
+  apply -> own;
+  apply -> phase;
+  apply -> actors;
+  apply -> items;
+  apply -> target;
+  apply -> events;
+  events -> client;
+  actors -> snapshot;
+  items -> snapshot;
+  own -> snapshot;
+  phase -> snapshot;
+  target -> snapshot;
+  snapshot -> client;
+}

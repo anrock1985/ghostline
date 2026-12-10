@@ -1,0 +1,50 @@
+digraph ipc_exchange {
+  graph [rankdir=TB, nodesep=0.6, ranksep=0.3, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#eef3f9", width=2.5];
+  edge [fontname="Helvetica", fontsize=9, color="#3f5d7a", arrowsize=0.8];
+
+  head_l [label="Клиент канала", fillcolor="#dbe8f7"];
+  head_r [label="Адаптер в l2.exe", fillcolor="#e5f4ea"];
+  { rank=same; head_l; head_r; }
+
+  l1 [label="открыть\n\\\\.\\pipe\\ghostline-<pid>"];
+  r1 [label="создать канал\nPIPE_WAIT, message mode"];
+  l2 [label="Hello\nprotocol=1 · abi=1 · pid"];
+  r2 [label="проверить версию\nи собрать capabilities"];
+  r3 [label="HelloAck\ncapabilities · pid · hwnd"];
+  l3 [label="запомнить маску\nспособностей"];
+  r4 [label="SessionState\nтекущая стадия"];
+  l4 [label="готов к работе"];
+  l5 [label="Ping · Snapshot · SetMarker\nSendPacket"];
+  r5 [label="обработать запрос"];
+  r6 [label="Pong · SnapshotAck · PacketIn\nPacketOut · SendPacketAck"];
+  l6 [label="сопоставить по seq\nи обновить модель"];
+  l7 [label="Stop"];
+  r7 [label="ответить StopAck\nснять перехваты"];
+  l8 [label="закрыть канал"];
+
+  { rank=same; l1; r1; }
+  { rank=same; l2; r2; }
+  { rank=same; r3; l3; }
+  { rank=same; r4; l4; }
+  { rank=same; l5; r5; }
+  { rank=same; r6; l6; }
+  { rank=same; l7; r7; }
+
+  head_l -> l1 [style=invis];
+  head_r -> r1 [style=invis];
+  l1 -> r1 [label=" connect "];
+  r1 -> l2 [label=" принято "];
+  l2 -> r2 [label=" Hello "];
+  r2 -> r3 [style=invis];
+  r3 -> l3 [label=" HelloAck "];
+  l3 -> r4 [style=invis];
+  r4 -> l4 [label=" SessionState "];
+  l4 -> l5 [style=invis];
+  l5 -> r5 [label=" запрос "];
+  r5 -> r6 [style=invis];
+  r6 -> l6 [label=" ответ / событие "];
+  l6 -> l7 [style=invis];
+  l7 -> r7 [label=" Stop "];
+  r7 -> l8 [label=" StopAck "];
+}

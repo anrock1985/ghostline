@@ -1,0 +1,42 @@
+digraph architecture {
+  graph [rankdir=TB, splines=ortho, nodesep=0.45, ranksep=0.55, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#4a5a6a", fillcolor="#f2f5f9", penwidth=1.2];
+  edge [fontname="Helvetica", fontsize=10, color="#4a5a6a", arrowsize=0.8];
+
+  subgraph cluster_app {
+    label="Внешнее приложение";
+    fontsize=12; fontcolor="#33475b"; style="rounded,dashed"; color="#8ea3b8";
+    app [label="eidolon и аналоги\nпринимает решения", fillcolor="#e8f0fb"];
+  }
+
+  subgraph cluster_agent {
+    label="ghostline-agent.exe (x64)";
+    fontsize=12; fontcolor="#33475b"; style="rounded"; color="#8ea3b8";
+    pipe_srv [label="управляющий канал\n\\\\.\\pipe\\ghostline-agent"];
+    bus [label="шина событий\nSessionEvent"];
+    sess1 [label="поток сессии 1\nвход · мир · команды"];
+    sess2 [label="поток сессии 2\nвход · мир · команды"];
+    tools [label="встроенные инструменты\nctl · loader · adapter"];
+  }
+
+  subgraph cluster_game {
+    label="l2.exe (x86)";
+    fontsize=12; fontcolor="#33475b"; style="rounded"; color="#8ea3b8";
+    dll [label="ghostline_adapter_x86.dll\nканал \\\\.\\pipe\\ghostline-<pid>", fillcolor="#eef7ee"];
+    engine [label="Engine.dll\nобмен · шифрование", fillcolor="#f7f2e8"];
+  }
+
+  server [label="Игровой и авторизационный сервер", shape=box3d, fillcolor="#f0f0f0"];
+
+  app -> pipe_srv [label="control 0x2502"];
+  pipe_srv -> bus [dir=both, label="запросы / события"];
+  bus -> sess1;
+  bus -> sess2;
+  sess1 -> tools [style=dashed, label="attach"];
+  sess2 -> tools [style=dashed];
+  tools -> dll [label="загрузка"];
+  sess1 -> dll [label="IPC 0x2501", constraint=false];
+  sess2 -> dll [constraint=false];
+  dll -> engine [dir=both, label="перехват"];
+  engine -> server [dir=both, label="TCP"];
+}

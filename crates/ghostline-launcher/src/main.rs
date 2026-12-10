@@ -1075,7 +1075,7 @@ pub fn parse_dump_streams(content: &str) -> DumpStreams {
 }
 
 /// Криптоанализ снятого дампа: сколько тел уже похожи на plaintext и можно ли
-/// расшифровать поток моделью GameCrypt (см. `docs/stage1/14-decrypted-capture.md`).
+/// расшифровать поток моделью GameCrypt (см. `docs/archive/stage1/14-decrypted-capture.md`).
 ///
 /// Порядок шагов повторяет то, как это делается вручную:
 /// 1. если задан 16-байтный ключ — применить его к началу каждого направления

@@ -1,0 +1,34 @@
+digraph signature_scan {
+  graph [rankdir=TB, nodesep=0.45, ranksep=0.4, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#f2f5f9"];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.7];
+
+  start [label="scan_engine_bodies(layout)", fillcolor="#e8f0fb"];
+  cache [label="addresses_cache.json\nSHA-256 + версия профиля", shape=note, fillcolor="#fffbe6"];
+  hit [label="все адреса из кэша\nпроверить пролог", fillcolor="#e5f4ea"];
+  set [label="собрать SignatureSet\nкэш → хардкод → RVA"];
+  regs [label="VirtualQuery\nтолько исполняемые регионы"];
+  order [label="сортировать регионы\nпо близости к expected RVA"];
+  window [label="окно ±4 КиБ\nвокруг expected RVA"];
+  full [label="полный регион\nчанки 256 КиБ · перекрытие 256 Б"];
+  verify [label="полный паттерн\nи маска 0xFF"];
+  delta [label="отклонение RVA\n≤ 8 МиБ"];
+  timeout [label="10 с на сигнатуру\n 4 чанка на регион"];
+  save [label="сохранить\naddresses_cache.json", shape=note, fillcolor="#fffbe6"];
+  done [label="список (name, rva)", fillcolor="#e5f4ea"];
+  fail [label="отказ: RVA профиля\nпосле проверки пролога\nили без хука", fillcolor="#fbe9e2"];
+
+  start -> cache;
+  cache -> hit [label="совпало"];
+  hit -> done;
+  cache -> set [label="нет / частично"];
+  set -> regs -> order -> window -> verify;
+  window -> full [label="не найдено"];
+  full -> verify;
+  verify -> delta [label="найдено"];
+  delta -> save [label="в пределах"];
+  delta -> fail [label="больше предела"];
+  full -> timeout [style=dotted];
+  fail -> done [label="кандидат из профиля", style=dashed];
+  save -> done;
+}

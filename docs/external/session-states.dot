@@ -1,0 +1,25 @@
+digraph session_states {
+  graph [rankdir=LR, ranksep=0.75, nodesep=0.5, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#4a5a6a", penwidth=1.2, width=1.65];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.8];
+
+  start [shape=circle, label="", width=0.18, style=filled, fillcolor="#4a5a6a"];
+  disconnected [label="Disconnected\n0", fillcolor="#eeeeee"];
+  login [label="Login\n1", fillcolor="#e8f0fb"];
+  charselect [label="CharSelect\n2", fillcolor="#f7f2e0"];
+  ingame [label="InGame\n3", fillcolor="#e5f4ea"];
+  closing [label="Closing\n4", fillcolor="#f7e7df"];
+  done [shape=doublecircle, label="", width=0.2, style=filled, fillcolor="#4a5a6a"];
+
+  start -> disconnected [label="агент подключён"];
+  disconnected -> login [label="PhaseChanged"];
+  login -> charselect [label="PhaseChanged"];
+  charselect -> ingame [label="PhaseChanged\nсвой персонаж в мире"];
+  ingame -> charselect [label="выход из мира", constraint=false];
+  ingame -> disconnected [label="разрыв", style=dashed, constraint=false];
+  ingame -> closing [label="CloseClient"];
+  charselect -> closing [label="CloseClient", constraint=false];
+  login -> closing [label="CloseClient", constraint=false];
+  closing -> done;
+  disconnected -> done [style=dashed];
+}

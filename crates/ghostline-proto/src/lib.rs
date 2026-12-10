@@ -1151,7 +1151,7 @@ mod tests {
     /// репозитории, поэтому проверка идёт на хосте без Windows (`S2-IF-10`).
     #[test]
     fn contract_doc_covers_codec_constants() {
-        const DOC: &str = include_str!("../../../docs/protocol-v1.md");
+        const DOC: &str = include_str!("../../../docs/ghostline/04-ipc-v1.md");
         let doc_lower = DOC.to_lowercase();
 
         assert!(doc_lower.contains(&format!("0x{MAGIC:04x}")), "magic отсутствует в спецификации");

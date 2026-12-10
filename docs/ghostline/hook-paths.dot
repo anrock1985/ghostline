@@ -1,0 +1,36 @@
+digraph hook_paths {
+  graph [rankdir=LR, splines=spline, nodesep=0.4, ranksep=0.6, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.25];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#4a5a6a", fillcolor="#f2f5f9"];
+  edge [fontname="Helvetica", fontsize=9, color="#4a5a6a", arrowsize=0.7];
+
+  subgraph cluster_recv {
+    label="Приём (S→C)";
+    fontsize=11; fontcolor="#2f5d3a"; style="rounded,dashed"; color="#8fbf9a";
+    net_in [label="сокет\nшифртекст", fillcolor="#f3f3f3"];
+    decrypt [label="штатная расшифровка\nGameCrypt / Blowfish"];
+    h74c [label="обёртка +0x74\nCClientSocket", fillcolor="#e5f4ea"];
+    h74a [label="обёртка +0x74\nCAuthSocket", fillcolor="#e5f4ea"];
+    game_body [label="тело 0x120E60\nигровой поток"];
+    auth_body [label="тело 0x102F50\nauth-поток"];
+    plain_in [label="открытый кадр\nPacketIn", fillcolor="#dff0e4"];
+  }
+
+  subgraph cluster_send {
+    label="Отправка (C→S)";
+    fontsize=11; fontcolor="#5d3a2f"; style="rounded,dashed"; color="#c9a38f";
+    game_out [label="игра формирует\nкадр", fillcolor="#f3f3f3"];
+    crypt_cell [label="ячейка vtable\n+0x78", fillcolor="#f7e7df"];
+    auth_cell [label="ячейка vtable\n+0x80", fillcolor="#f7e7df"];
+    crypt_game [label="тело шифра\n0x101FD0"];
+    crypt_auth [label="тело 0x103140"];
+    plain_out [label="открытый кадр\nPacketOut", fillcolor="#fbe9e2"];
+    net_out [label="сокет\nшифртекст", fillcolor="#f3f3f3"];
+  }
+
+  net_in -> decrypt -> h74c -> game_body -> plain_in;
+  decrypt -> h74a -> auth_body -> plain_in;
+  game_out -> crypt_cell -> crypt_game -> net_out;
+  game_out -> auth_cell -> crypt_auth -> net_out;
+  game_out -> plain_out [style=dashed, label="детур до шифра"];
+  net_out -> net_in [style=invis];
+}
