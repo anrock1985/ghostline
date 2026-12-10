@@ -1,0 +1,30 @@
+[package]
+name = "ghostline-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ghostline-proto = { path = "../ghostline-proto" }
+ghostline-l2 = { path = "../ghostline-l2" }
+ghostline-probe = { path = "../ghostline-probe" }
+ctrlc = "3.4"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = [
+    "errhandlingapi",
+    "fileapi",
+    "handleapi",
+    "memoryapi",
+    "minwinbase",
+    "namedpipeapi",
+    "processthreadsapi",
+    "securitybaseapi",
+    "sddl",
+    "shellapi",
+    "synchapi",
+    "winbase",
+    "winnt",
+    "winuser",
+    "ws2tcpip",
+] }

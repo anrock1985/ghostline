@@ -99,19 +99,26 @@ struct Options {
     auto_login_server: u8,
     /// Слот персонажа для `CharacterSelected`.
     auto_login_slot: u32,
-    /// Отправлять `RequestServerLogin` из probe (эксперимент).
+    /// Отправлять `RequestServerLogin` из probe (резервный путь; основной —
+    /// клиентский вызов в игровом потоке).
     auto_login_synthetic_server_login: bool,
     /// Просить адаптер вызвать клиентский `RequestServerLogin` (по умолчанию
     /// выключено до подтверждения на живом прогоне).
     auto_login_engine_server_login: bool,
     /// Отправлять `RequestServerList` из probe, не дожидаясь подтверждения
-    /// соглашения (эксперимент).
+    /// соглашения (основной путь автоматического входа).
     auto_login_synthetic_server_list: bool,
-    /// Задержка перед каждым синтетическим кадром автовхода.
+    /// Пауза перед первой попыткой каждого шага автовхода.
     ///
-    /// Клиент не отправляет шаги входа мгновенно, и слишком ранний кадр сервер
-    /// отвергает (`0.1.208`). Пауза 5 с даёт медленной машине время
-    /// отрисовать экран.
+    /// Быстрой машине достаточно нескольких сотен миллисекунд; адресный вход
+    /// ждёт готовности клиента в адаптере и этой паузы не использует.
+    auto_login_initial_delay_ms: u64,
+    /// Предел экспоненциальной паузы при повторах шагов автовхода.
+    ///
+    /// Первая попытка ждёт `auto_login_initial_delay_ms`, каждая следующая —
+    /// вдвое дольше, пока пауза не достигнет этого предела. Слишком ранний
+    /// кадр сервер отвергает (`0.1.208`), поэтому на медленной машине запас
+    /// остаётся 5 с.
     auto_login_packet_delay_ms: u64,
     /// Логин для автоматического входа (пусто — экран входа остаётся человеку).
     auto_login_user: String,
@@ -236,18 +243,56 @@ fn relaunch_as_admin(args: &[String]) -> ExitCode {
 #[cfg(not(windows))]
 fn relaunch_as_admin(_args: &[String]) -> ExitCode { ExitCode::from(1) }
 
+/// Ключи командной строки, значения которых нельзя писать в журнал.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SECRET_ARGUMENTS: [&str; 2] = ["--auto-login-user", "--auto-login-password"];
+
+/// Переменная окружения, через которую probe получает пароль автовхода.
+const AUTO_LOGIN_PASSWORD_ENV: &str = "GHOSTLINE_AUTO_LOGIN_PASSWORD";
+
+/// Собирает командную строку для журнала, заменяя значения реквизитов.
+///
+/// Сам запуск получает настоящие аргументы: функция нужна только для текста
+/// журнала, чтобы логин и пароль не оседали в `run-*.log`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn redacted_command_line(args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(args.len());
+    let mut hide_value = false;
+    for arg in args {
+        if hide_value {
+            parts.push("***".to_owned());
+            hide_value = false;
+            continue;
+        }
+        parts.push((*arg).to_owned());
+        hide_value = SECRET_ARGUMENTS.contains(arg);
+    }
+    parts.join(" ")
+}
+
 /// Запуск дочернего процесса БЕЗ консоли (CREATE_NO_WINDOW), с захватом stdout/stderr
 #[cfg(windows)]
-fn run_hidden(exe_dir: &Path, exe_name: &str, args: &[&str], logger: &mut Logger) -> Result<(i32, String, String), String> {
+fn run_hidden(
+    exe_dir: &Path,
+    exe_name: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    logger: &mut Logger,
+) -> Result<(i32, String, String), String> {
     let exe_path = exe_dir.join(exe_name);
     let mut cmd = Command::new(&exe_path);
     cmd.args(args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
 
-    logger.info(&format!("Запуск (скрытый): {} {}", exe_name, args.join(" ")));
+    logger.info(&format!(
+        "Запуск (скрытый): {} {}",
+        exe_name,
+        redacted_command_line(args)
+    ));
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {}", e))?;
 
@@ -280,7 +325,13 @@ fn run_hidden(exe_dir: &Path, exe_name: &str, args: &[&str], logger: &mut Logger
 }
 
 #[cfg(not(windows))]
-fn run_hidden(_exe_dir: &Path, _exe_name: &str, _args: &[&str], _logger: &mut Logger) -> Result<(i32, String, String), String> {
+fn run_hidden(
+    _exe_dir: &Path,
+    _exe_name: &str,
+    _args: &[&str],
+    _envs: &[(&str, &str)],
+    _logger: &mut Logger,
+) -> Result<(i32, String, String), String> {
     Err("run_hidden only on Windows".to_owned())
 }
 
@@ -600,8 +651,15 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
                     opts.auto_login_synthetic_server_list = flag;
                 }
             }
-            // Пауза перед каждым синтетическим кадром автовхода: экран клиента
-            // должен успеть отрисоваться, иначе сервер отвергает кадр (`0.1.208`).
+            // Пауза перед первой попыткой шага автовхода. Повтор после отказа
+            // удваивает её до `auto_login_packet_delay_ms`.
+            "auto_login_initial_delay_ms" => {
+                if let Ok(delay) = value.trim().parse::<u64>() {
+                    opts.auto_login_initial_delay_ms = delay;
+                }
+            }
+            // Предел паузы при повторах шагов автовхода: экран клиента должен
+            // успеть отрисоваться, иначе сервер отвергает кадр (`0.1.208`).
             "auto_login_packet_delay_ms" => {
                 if let Ok(delay) = value.trim().parse::<u64>() {
                     opts.auto_login_packet_delay_ms = delay;
@@ -1197,7 +1255,7 @@ fn run_cleanup(logger: &mut Logger, tools_dir: &Path) -> bool {
     logger.info("Режим остановки: снимаем хуки с Engine.dll...");
     let pid_str = client_pid.to_string();
     let stop_args = vec!["stop", "--pid", &pid_str, "--json"];
-    let (stop_code, stop_out, stop_err) = match run_hidden(tools_dir, "ghostline-ctl.exe", &stop_args, logger) {
+    let (stop_code, stop_out, stop_err) = match run_hidden(tools_dir, "ghostline-ctl.exe", &stop_args, &[], logger) {
         Ok(r) => r,
         Err(e) => {
             logger.error(&format!("ERR-GL-024 — stop failed: {}", e));
@@ -1392,7 +1450,7 @@ fn main() -> ExitCode {
     let attach_args = vec![
         "attach", "--pid", &pid_str, "--backend", backend_str, "--log-dir", &logs_str, "--json",
     ];
-    let (attach_code, attach_out, attach_err) = match run_hidden(&tools_dir, "ghostline-ctl.exe", &attach_args, &mut logger) {
+    let (attach_code, attach_out, attach_err) = match run_hidden(&tools_dir, "ghostline-ctl.exe", &attach_args, &[], &mut logger) {
         Ok(r) => r,
         Err(e) => {
             logger.error(&format!("ERR-GL-024 — attach failed: {}", e));
@@ -1462,7 +1520,6 @@ fn main() -> ExitCode {
     // Шаг 4: Наблюдение (probe скрытый)
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let probe_dump = logs_dir.join(format!("watch-{}.log", stamp));
-    let run_id = stamp.clone();
 
     // Исходящие (OUT) снимаются на сокетном слое через IAT send/sendto.
     // Inline-зонды тел Engine.dll по умолчанию выключены (нестабильны без
@@ -1473,6 +1530,17 @@ fn main() -> ExitCode {
     logger.info("Ручной Enter не требуется: хуки уже стоят, окно наблюдения открыто.");
     if calibration {
         logger.info("Кадры перехода стадии будут записаны в журнал адаптера (строка session state:).");
+    } else if opts.auto_login {
+        logger.info("Ручной вход не нужен: адаптер и probe проходят вход и входят в мир сами.");
+        if !opts.auto_login_user.is_empty() && opts.auto_login_password.is_empty() {
+            logger.error(
+                "Пароль автовхода пуст: заполните auto_login_password в ghostline.ini, иначе сервер отклонит вход.",
+            );
+        } else if !opts.auto_login_user.is_empty() {
+            logger.info(
+                "Пароль передаётся probe переменной окружения GHOSTLINE_AUTO_LOGIN_PASSWORD, в командной строке его нет.",
+            );
+        }
     } else {
         logger.info("Введите логин и пароль СЕЙЧАС, если вы ещё не вошли.");
         logger.info("Затем выполняйте действия в игре: шаг, таргет NPC, скилл, чат...");
@@ -1498,6 +1566,7 @@ fn main() -> ExitCode {
         "--dump", &dump_str,
         "--run-id", &run_id_str,
     ];
+    let mut probe_env: Vec<(&str, &str)> = Vec::new();
     if opts.no_raw {
         probe_args.push("--no-raw");
         logger.info("NO-RAW: в дамп пишутся только метаданные (без hex=)");
@@ -1518,6 +1587,7 @@ fn main() -> ExitCode {
     }
     let auto_login_server = opts.auto_login_server.to_string();
     let auto_login_slot = opts.auto_login_slot.to_string();
+    let auto_login_initial_delay_ms = opts.auto_login_initial_delay_ms.to_string();
     let auto_login_packet_delay_ms = opts.auto_login_packet_delay_ms.to_string();
     let auto_login_type = opts.auto_login_type.to_string();
     if opts.auto_login {
@@ -1526,15 +1596,20 @@ fn main() -> ExitCode {
         probe_args.push(&auto_login_server);
         probe_args.push("--auto-login-slot");
         probe_args.push(&auto_login_slot);
+        probe_args.push("--auto-login-initial-delay-ms");
+        probe_args.push(&auto_login_initial_delay_ms);
         probe_args.push("--auto-login-packet-delay-ms");
         probe_args.push(&auto_login_packet_delay_ms);
         if !opts.auto_login_user.is_empty() {
             probe_args.push("--auto-login-user");
             probe_args.push(&opts.auto_login_user);
-            probe_args.push("--auto-login-password");
-            probe_args.push(&opts.auto_login_password);
+            // Пароль идёт переменной окружения: так он не виден в списке
+            // процессов и не попадает в журнал запуска.
+            probe_args.push("--auto-login-password-env");
+            probe_args.push(AUTO_LOGIN_PASSWORD_ENV);
             probe_args.push("--auto-login-type");
             probe_args.push(&auto_login_type);
+            probe_env.push((AUTO_LOGIN_PASSWORD_ENV, opts.auto_login_password.as_str()));
         }
         if opts.auto_login_synthetic_server_login {
             probe_args.push("--auto-login-synthetic-server-login");
@@ -1546,11 +1621,21 @@ fn main() -> ExitCode {
             probe_args.push("--auto-login-synthetic-server-list");
         }
         logger.info(&format!(
-            "AUTO-LOGIN: probe проходит шаги входа пакетами, пауза {} мс; слот={}, server id={}",
-            opts.auto_login_packet_delay_ms, opts.auto_login_slot, opts.auto_login_server
+            "AUTO-LOGIN: probe проходит шаги входа пакетами, первая пауза {} мс, предел {} мс; слот={}, server id={}",
+            opts.auto_login_initial_delay_ms,
+            opts.auto_login_packet_delay_ms,
+            opts.auto_login_slot,
+            opts.auto_login_server
         ));
+        let credentials_ready = !opts.auto_login_user.is_empty();
         if opts.auto_login_synthetic_server_list {
-            logger.info("Выберите сохранённый аккаунт двойным щелчком.");
+            if credentials_ready {
+                logger.info(
+                    "Ничего не нажимайте: адаптер сам вызовет RequestAuthLogin, затем probe запросит список серверов и выберет сервер клиентским RequestServerLogin.",
+                );
+            } else {
+                logger.info("Выберите сохранённый аккаунт двойным щелчком.");
+            }
             if opts.auto_login_engine_server_login {
                 logger.info(
                     "Probe сам запросит список серверов и попросит клиент выбрать сервер; персонажа и вход в мир probe выполнит сам.",
@@ -1560,11 +1645,17 @@ fn main() -> ExitCode {
                     "Probe сам запросит список серверов; затем выберите сервер одним щелчком — персонажа и вход в мир probe выполнит сам.",
                 );
             }
+        } else if credentials_ready {
+            logger.info(
+                "Ничего не нажимайте: адаптер сам вызовет RequestAuthLogin, дальше probe входит сам.",
+            );
         } else {
             logger.info("Выберите сохранённый аккаунт двойным щелчком; дальше probe входит сам.");
         }
         if opts.auto_login_synthetic_server_list {
-            logger.info("ЭКСПЕРИМЕНТ: probe сам отправит RequestServerList, не дожидаясь соглашения.");
+            logger.info(
+                "AUTO-LOGIN: probe сам отправит RequestServerList после LoginOk, не дожидаясь соглашения.",
+            );
         }
         if opts.auto_login_engine_server_login {
             logger.info(
@@ -1572,7 +1663,9 @@ fn main() -> ExitCode {
             );
         }
         if opts.auto_login_synthetic_server_login {
-            logger.info("ЭКСПЕРИМЕНТ: probe сам отправит RequestServerLogin.");
+            logger.info(
+                "AUTO-LOGIN (резервный путь): probe сам отправит RequestServerLogin.",
+            );
         }
         if opts.auto_login_user.is_empty() {
             logger.info(
@@ -1584,7 +1677,7 @@ fn main() -> ExitCode {
             );
         }
     }
-    let (probe_code, probe_out, probe_err) = match run_hidden(&tools_dir, "ghostline-probe.exe", &probe_args, &mut logger) {
+    let (probe_code, probe_out, probe_err) = match run_hidden(&tools_dir, "ghostline-probe.exe", &probe_args, &probe_env, &mut logger) {
         Ok(r) => r,
         Err(e) => {
             logger.error(&format!("ERR-GL-024 — probe failed: {}", e));
@@ -1759,6 +1852,7 @@ fn default_options() -> Options {
         auto_login_synthetic_server_login: false,
         auto_login_engine_server_login: false,
         auto_login_synthetic_server_list: false,
+        auto_login_initial_delay_ms: 500,
         auto_login_packet_delay_ms: 5000,
         auto_login_user: String::new(),
         auto_login_password: String::new(),
@@ -1882,6 +1976,15 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
             "--auto-login-synthetic-server-list" => {
                 opts.auto_login_synthetic_server_list = true;
             }
+            "--auto-login-initial-delay-ms" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--auto-login-initial-delay-ms requires a value")?;
+                opts.auto_login_initial_delay_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-initial-delay-ms: {val}"))?;
+            }
             "--auto-login-packet-delay-ms" => {
                 i += 1;
                 let val = args
@@ -1958,15 +2061,16 @@ fn print_usage() {
     println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
     println!("  --send-hex <HEX>     Один раз отправить кадр SendPacket (эхо-тест)");
     println!("  --send-stream <s>    Соединение для send-hex: game (default) или login");
-    println!("  --auto-login         Самому пройти шаги входа пакетами и войти в мир (после выбора аккаунта)");
-    println!("  --auto-login-server <N>  serverId для синтетического RequestServerLogin (эксперимент)");
+    println!("  --auto-login         Самому пройти вход пакетами и войти в мир (логин/пароль из ini)");
+    println!("  --auto-login-server <N>  serverId для синтетического RequestServerLogin (резервный путь)");
     println!("  --auto-login-slot <N>    Слот персонажа для автовхода (default: 1)");
-    println!("  --auto-login-synthetic-server-login  Отправлять RequestServerLogin из probe (эксперимент)");
+    println!("  --auto-login-synthetic-server-login  Отправлять RequestServerLogin из probe (резервный путь)");
     println!("  --auto-login-engine-server-login     Выбор сервера клиентским RequestServerLogin (игровой поток)");
-    println!("  --auto-login-synthetic-server-list   Отправлять RequestServerList из probe до соглашения (эксперимент)");
-    println!("  --auto-login-packet-delay-ms <MS>    Пауза перед каждым синтетическим кадром (default: 5000)");
+    println!("  --auto-login-synthetic-server-list   Отправлять RequestServerList из probe после LoginOk (основной путь)");
+    println!("  --auto-login-packet-delay-ms <MS>    Предел паузы при повторах шагов входа (default: 5000)");
     println!("  --auto-login-user <LOGIN>            Логин для клиентского RequestAuthLogin");
-    println!("  --auto-login-password <PASS>         Пароль для клиентского RequestAuthLogin");
+    println!("  --auto-login-password <PASS>         Пароль для клиентского RequestAuthLogin (в журнал не пишется)");
+    println!("  --auto-login-password-env <NAME>     Имя переменной окружения с паролем (использует лаунчер)");
     println!("  --auto-login-type <N>                Третий параметр RequestAuthLogin (default: 0)");
     println!("  --raw                Принято для совместимости: сырые байты пишутся по умолчанию");
     println!("  --no-raw             Не писать сырые байты (только метаданные)");
@@ -2182,15 +2286,17 @@ mod tests {
         assert!(!opts.auto_login);
         assert_eq!(opts.auto_login_server, 1);
         assert_eq!(opts.auto_login_slot, 1);
+        assert_eq!(opts.auto_login_initial_delay_ms, 500);
         assert_eq!(opts.auto_login_packet_delay_ms, 5000);
         assert!(!opts.auto_login_synthetic_server_list);
         apply_ini_content(
             &mut opts,
-            "[launcher]\nauto_login=1\nauto_login_server=4\nauto_login_slot=2\nauto_login_packet_delay_ms=2000\nauto_login_synthetic_server_list=1\n",
+            "[launcher]\nauto_login=1\nauto_login_server=4\nauto_login_slot=2\nauto_login_initial_delay_ms=300\nauto_login_packet_delay_ms=2000\nauto_login_synthetic_server_list=1\n",
         );
         assert!(opts.auto_login);
         assert_eq!(opts.auto_login_server, 4);
         assert_eq!(opts.auto_login_slot, 2);
+        assert_eq!(opts.auto_login_initial_delay_ms, 300);
         assert_eq!(opts.auto_login_packet_delay_ms, 2000);
         assert!(opts.auto_login_synthetic_server_list);
 
@@ -2201,6 +2307,8 @@ mod tests {
             "7",
             "--auto-login-slot",
             "3",
+            "--auto-login-initial-delay-ms",
+            "250",
             "--auto-login-packet-delay-ms",
             "1200",
             "--auto-login-synthetic-server-list",
@@ -2211,6 +2319,7 @@ mod tests {
         assert!(opts.auto_login);
         assert_eq!(opts.auto_login_server, 7);
         assert_eq!(opts.auto_login_slot, 3);
+        assert_eq!(opts.auto_login_initial_delay_ms, 250);
         assert_eq!(opts.auto_login_packet_delay_ms, 1200);
         assert!(opts.auto_login_synthetic_server_list);
 
@@ -2322,5 +2431,25 @@ mod tests {
         );
         assert_eq!(json_string_field(line, "missing"), None);
         assert_eq!(json_string_field("not json", "hwnd"), None);
+    }
+
+    #[test]
+    fn test_redacted_command_line_hides_credentials() {
+        // Журнал запуска не должен содержать логин и пароль автовхода.
+        let args = [
+            "watch",
+            "--auto-login-user",
+            "account",
+            "--auto-login-password",
+            "secret",
+            "--json",
+        ];
+        let line = redacted_command_line(&args);
+        assert!(!line.contains("account"));
+        assert!(!line.contains("secret"));
+        assert_eq!(
+            line,
+            "watch --auto-login-user *** --auto-login-password *** --json"
+        );
     }
 }

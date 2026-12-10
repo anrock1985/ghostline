@@ -856,6 +856,31 @@ static AUTH_LOGIN_BODY_ADDR: AtomicU32 = AtomicU32::new(0);
 /// живут на стеке `WndProc` и освобождаются после вызова.
 static AUTH_LOGIN_REQUEST: Mutex<Option<AuthLoginRequest>> = Mutex::new(None);
 
+/// Когда запрос автовхода поставлен в очередь (мс `GetTickCount64`).
+///
+/// От этой точки считается ожидание готовности клиента: быстрый клиент
+/// проходит проверку за сотни миллисекунд, медленный — за несколько секунд.
+static AUTH_LOGIN_REQUESTED_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Один фоновый наблюдатель на запрос: опрашивает объект и окно, затем будит
+/// игровой поток. Повторный запуск не создаёт второй поток.
+static AUTH_LOGIN_WAITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// `this` живого `UNetworkHandler`, найденный потоком ожидания.
+///
+/// Игровой поток использует его без повторного полного сканирования адресного
+/// пространства; адрес всё равно перепроверяется по vtable перед вызовом.
+static AUTH_LOGIN_READY_HANDLER: AtomicU32 = AtomicU32::new(0);
+
+/// Предел ожидания живого `UNetworkHandler`; дальше вход отменяется.
+const AUTH_LOGIN_READY_TIMEOUT_MS: u64 = 20_000;
+/// Паузы между проверками готовности.
+///
+/// Полное сканирование адресного пространства дорого, а клиент в это время
+/// загружается. Поэтому проверки идут с ростом паузы: сразу, через 0.5, 1.5,
+/// 3.5, 7.5 и 11.5 с. Быстрый клиент находится на первой проверке, медленный
+/// получает несколько попыток без постоянной нагрузки.
+const AUTH_LOGIN_POLL_SCHEDULE_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 4_000];
+
 /// `this` объекта `UGameEngine`, снятый при подтверждении выбора сервера
 /// (`OnAuthServerSelectSuccess`).
 ///
@@ -1121,7 +1146,11 @@ fn log_login_bodies(
     const HEAD: usize = 0x60;
     for needle in NEEDLES {
         let Some(entry) = entries.iter().find(|entry| entry.name.contains(needle)) else {
-            diag::log_line(&format!("login_body[{label}]: {needle} не найден"));
+            // Часть имён необязательна для входа: печатаем нейтрально, чтобы
+            // отсутствие диагностического экспорта не выглядело ошибкой.
+            diag::log_line(&format!(
+                "login_body[{label}]: {needle} отсутствует в таблице экспортов (необязательное имя)"
+            ));
             continue;
         };
         let body =
@@ -1166,7 +1195,7 @@ fn log_login_bodies(
     }
     if connect_printed == 0 {
         diag::log_line(&format!(
-            "login_body[{label}]: Connect@CAuthSocket не найден"
+            "login_body[{label}]: Connect@CAuthSocket отсутствует в таблице экспортов (необязательное имя)"
         ));
     }
 }
@@ -1562,11 +1591,25 @@ fn log_unh_instances(reason: &str) {
 /// именно в него.
 #[cfg(target_arch = "x86")]
 fn find_server_login_handler(reason: &str) -> Option<u32> {
+    find_server_login_handler_impl(reason, true)
+}
+
+/// Тихий вариант сканера для опроса готовности: не пишет журнал на каждой
+/// проверке, пока объект ещё не появился.
+#[cfg(target_arch = "x86")]
+fn find_server_login_handler_quiet() -> Option<u32> {
+    find_server_login_handler_impl("auth", false)
+}
+
+#[cfg(target_arch = "x86")]
+fn find_server_login_handler_impl(reason: &str, verbose: bool) -> Option<u32> {
     let vtable_va = UNETWORKHANDLER_VTABLE_VA.load(Ordering::SeqCst);
     if vtable_va == 0 {
-        diag::log_line(&format!(
-            "server_login: instances={reason} — vtable UNetworkHandler неизвестна"
-        ));
+        if verbose {
+            diag::log_line(&format!(
+                "server_login: instances={reason} — vtable UNetworkHandler неизвестна"
+            ));
+        }
         return None;
     }
     let secondary_va = UNETWORKHANDLER_SECONDARY_VTABLE_VA.load(Ordering::SeqCst);
@@ -1576,7 +1619,9 @@ fn find_server_login_handler(reason: &str) -> Option<u32> {
     for instance in candidates {
         let mut head = [0_u8; SERVER_LOGIN_HANDLER_HEAD];
         if !read_bytes(instance, &mut head) {
-            described.push(format!("0x{instance:08x}(unreadable)"));
+            if verbose {
+                described.push(format!("0x{instance:08x}(unreadable)"));
+            }
             continue;
         }
         let word = |offset: usize| -> u32 {
@@ -1591,13 +1636,15 @@ fn find_server_login_handler(reason: &str) -> Option<u32> {
         let secondary_ok = secondary_va != 0
             && word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET) == secondary_va;
         let marker_ok = word(SERVER_LOGIN_HANDLER_MARKER_OFFSET) == SERVER_LOGIN_HANDLER_MARKER;
-        described.push(format!(
-            "0x{instance:08x}(primary={primary_ok} secondary={secondary_ok} marker={marker_ok} \
-             +04=0x{:08x} +08=0x{:08x} +34=0x{:08x})",
-            word(4),
-            word(8),
-            word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET)
-        ));
+        if verbose {
+            described.push(format!(
+                "0x{instance:08x}(primary={primary_ok} secondary={secondary_ok} marker={marker_ok} \
+                 +04=0x{:08x} +08=0x{:08x} +34=0x{:08x})",
+                word(4),
+                word(8),
+                word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET)
+            ));
+        }
         if !primary_ok || !secondary_ok || !marker_ok {
             continue;
         }
@@ -1609,19 +1656,25 @@ fn find_server_login_handler(reason: &str) -> Option<u32> {
             best = Some(instance);
         }
     }
-    diag::log_line(&format!(
-        "server_login: instances={reason} vtable=0x{vtable_va:08x} \
-         secondary=0x{secondary_va:08x} count={} [{}]",
-        described.len(),
-        described.join(", ")
-    ));
+    if verbose {
+        diag::log_line(&format!(
+            "server_login: instances={reason} vtable=0x{vtable_va:08x} \
+             secondary=0x{secondary_va:08x} count={} [{}]",
+            described.len(),
+            described.join(", ")
+        ));
+    }
     match best {
         Some(instance) => {
-            diag::log_line(&format!("server_login: выбран 0x{instance:08x}"));
+            if verbose {
+                diag::log_line(&format!("server_login: выбран 0x{instance:08x}"));
+            }
             Some(instance)
         }
         None => {
-            diag::log_line("server_login: подходящий объект не найден");
+            if verbose {
+                diag::log_line("server_login: подходящий объект не найден");
+            }
             None
         }
     }
@@ -1699,6 +1752,30 @@ fn execute_server_login_request() {
     ));
 }
 
+/// Проверяет, что по адресу всё ещё лежит объект `UNetworkHandler` логина.
+///
+/// Поток ожидания находит объект, не засоряя журнал; игровой поток получает
+/// адрес и перед вызовом перепроверяет vtable, secondary vtable и маркер:
+/// объект мог быть уничтожен, если клиент пересоздал сессию.
+#[cfg(target_arch = "x86")]
+fn auth_login_handler_is_live(handler: u32) -> bool {
+    let vtable_va = UNETWORKHANDLER_VTABLE_VA.load(Ordering::SeqCst);
+    if handler == 0 || vtable_va == 0 {
+        return false;
+    }
+    let address = handler as usize;
+    if read_u32_checked(address) != Some(vtable_va) {
+        return false;
+    }
+    let secondary_va = UNETWORKHANDLER_SECONDARY_VTABLE_VA.load(Ordering::SeqCst);
+    if secondary_va != 0
+        && read_u32_checked(address + SERVER_LOGIN_SECONDARY_VTABLE_OFFSET) != Some(secondary_va)
+    {
+        return false;
+    }
+    read_u32_checked(address + SERVER_LOGIN_HANDLER_MARKER_OFFSET) == Some(SERVER_LOGIN_HANDLER_MARKER)
+}
+
 /// Вызывает клиентский `RequestAuthLogin` в игровом потоке.
 ///
 /// Исполняется только из подменённой `WndProc`, как и выбор сервера: тело
@@ -1731,12 +1808,22 @@ fn execute_auth_login_request() {
         ));
         return;
     }
-    let Some(handler) = find_server_login_handler("auth") else {
+    let ready = AUTH_LOGIN_READY_HANDLER.load(Ordering::SeqCst);
+    let handler = if ready != 0 && auth_login_handler_is_live(ready) {
         diag::log_line(&format!(
-            "auth_login: tid={tid} объект UNetworkHandler не найден — вход отменён"
+            "auth_login: tid={tid} this=0x{ready:08x} подтверждён потоком ожидания"
         ));
-        return;
+        ready
+    } else {
+        let Some(found) = find_server_login_handler("auth") else {
+            diag::log_line(&format!(
+                "auth_login: tid={tid} объект UNetworkHandler не найден — вход отменён"
+            ));
+            return;
+        };
+        found
     };
+    AUTH_LOGIN_READY_HANDLER.store(0, Ordering::SeqCst);
 
     let user: Vec<u16> = request.user.encode_utf16().chain(std::iter::once(0)).collect();
     let password: Vec<u16> = request
@@ -2709,10 +2796,17 @@ fn publish_socket_chunk(direction: Direction, chunk: &[u8], socket: u32) {
     };
     let asm = assembler.get_or_init(|| Mutex::new(packet::PacketAssembler::new()));
     let Ok(mut guard) = asm.try_lock() else {
+        // Занятость накопителя (второй сокетный поток в том же направлении) —
+        // тоже потеря: считаем её явно, иначе `lost=0` перестаёт быть правдой.
+        debug().record_lost(direction);
         return;
     };
-    let Ok(packets) = guard.push(chunk) else {
-        return;
+    let packets = match guard.push(chunk) {
+        Ok(packets) => packets,
+        Err(_) => {
+            debug().record_lost(direction);
+            return;
+        }
     };
     drop(guard);
     let Some(ring) = ring else {
@@ -3050,14 +3144,15 @@ pub fn request_server_login(server_id: u32, ip: u32, port: u32) -> Result<(), &'
 /// Метод принимает логин и пароль указателями на UTF-16 и третий параметр типа
 /// входа. Вызов делает `WndProc`, потому что `RequestAuthLogin` работает с
 /// объектом `UNetworkHandler` и auth-сокетом из игрового потока (`INV-GL-11`).
+///
+/// Готовность клиента проверяет фоновый поток: ждать фиксированные секунды не
+/// нужно, `RequestAuthLogin` выполняется, как только появился живой
+/// `UNetworkHandler`, а главное окно клиента стало доступно.
 pub fn request_auth_login(
     user: &str,
     password: &str,
     login_type: u32,
 ) -> Result<(), &'static str> {
-    if !pump_window_ready() {
-        return Err("оконный насос не готов");
-    }
     if user.is_empty() {
         return Err("не задан логин автовхода");
     }
@@ -3078,15 +3173,14 @@ pub fn request_auth_login(
             password: password.to_owned(),
             login_type,
         });
-        let hwnd = SEND_PUMP_HWND.load(Ordering::SeqCst) as *mut c_void;
-        if hwnd.is_null() || unsafe { PostMessageW(hwnd, WM_GHOSTLINE_AUTH_LOGIN, 0, 0) } == 0 {
-            *pending = None;
-            return Err("не удалось разбудить игровой поток");
-        }
+        drop(pending);
+        AUTH_LOGIN_READY_HANDLER.store(0, Ordering::SeqCst);
+        AUTH_LOGIN_REQUESTED_AT_MS.store(now_ms(), Ordering::SeqCst);
         diag::log_line(&format!(
-            "auth_login: запрос поставлен user_len={} login_type={login_type}",
+            "auth_login: запрос поставлен user_len={} login_type={login_type}, ожидаю готовность клиента",
             user.chars().count()
         ));
+        start_auth_login_waiter();
         Ok(())
     }
     #[cfg(not(target_arch = "x86"))]
@@ -3094,6 +3188,118 @@ pub fn request_auth_login(
         let _ = (user, password, login_type);
         Err("RequestAuthLogin доступен только в x86-сборке")
     }
+}
+
+/// Запускает фоновое ожидание готовности клиента к `RequestAuthLogin`.
+///
+/// Один поток на запрос: `request_auth_login` отклоняет второй запрос, пока
+/// первый не выполнен, поэтому дополнительной синхронизации не нужно.
+#[cfg(target_arch = "x86")]
+fn start_auth_login_waiter() {
+    if AUTH_LOGIN_WAITER_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("ghostline-auth-login".to_owned())
+        .spawn(|| {
+            register_own_thread();
+            auth_login_waiter_loop();
+            AUTH_LOGIN_WAITER_ACTIVE.store(false, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        AUTH_LOGIN_WAITER_ACTIVE.store(false, Ordering::SeqCst);
+        diag::log_line("auth_login: поток ожидания не запустился — пробую сразу");
+        post_auth_login_wakeup();
+    }
+}
+
+/// Ждёт появления живого `UNetworkHandler` и готового окна, затем будит
+/// игровой поток.
+#[cfg(target_arch = "x86")]
+fn auth_login_waiter_loop() {
+    let requested_at = AUTH_LOGIN_REQUESTED_AT_MS.load(Ordering::SeqCst);
+    let mut schedule_index = 0_usize;
+    loop {
+        wait_while_frozen();
+        if !auth_login_request_pending() {
+            diag::log_line("auth_login: запрос снят до готовности клиента");
+            return;
+        }
+        let elapsed = now_ms().saturating_sub(requested_at);
+        let window_ready = pump_window_ready();
+        let handler = find_server_login_handler_quiet();
+        let handler_text = handler
+            .map(|address| format!("0x{address:08x}"))
+            .unwrap_or_else(|| "нет".to_owned());
+        diag::log_line(&format!(
+            "auth_login: проверка готовности elapsed={elapsed}ms handler={handler_text} \
+             window={window_ready}"
+        ));
+
+        if let Some(handler) = handler
+            && window_ready
+        {
+            // Адрес публикуем до пробуждения: игровой поток читает его сразу
+            // после обработки сообщения и не должен снова сканировать память.
+            AUTH_LOGIN_READY_HANDLER.store(handler, Ordering::SeqCst);
+            if post_auth_login_wakeup() {
+                diag::log_line(&format!(
+                    "auth_login: готовность наступила через {elapsed} мс, \
+                     запрос передан игровому потоку"
+                ));
+                return;
+            }
+            AUTH_LOGIN_READY_HANDLER.store(0, Ordering::SeqCst);
+            diag::log_line("auth_login: окно сменилось во время ожидания, продолжаю");
+        }
+
+        if elapsed >= AUTH_LOGIN_READY_TIMEOUT_MS {
+            let cancelled = take_auth_login_request();
+            diag::log_line(&format!(
+                "auth_login: готовность не наступила за {elapsed} мс \
+                 (handler={handler_text} window={window_ready}) — вход отменён cancelled={cancelled}"
+            ));
+            return;
+        }
+
+        let delay = AUTH_LOGIN_POLL_SCHEDULE_MS
+            .get(schedule_index)
+            .copied()
+            .unwrap_or(4_000);
+        schedule_index += 1;
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+}
+
+/// Есть ли ещё не выполненный запрос автовхода.
+#[cfg(target_arch = "x86")]
+fn auth_login_request_pending() -> bool {
+    match AUTH_LOGIN_REQUEST.lock() {
+        Ok(pending) => pending.is_some(),
+        Err(poisoned) => poisoned.into_inner().is_some(),
+    }
+}
+
+/// Снимает невыполненный запрос автовхода; `true`, если он был.
+#[cfg(target_arch = "x86")]
+fn take_auth_login_request() -> bool {
+    match AUTH_LOGIN_REQUEST.lock() {
+        Ok(mut pending) => pending.take().is_some(),
+        Err(poisoned) => {
+            let mut pending = poisoned.into_inner();
+            pending.take().is_some()
+        }
+    }
+}
+
+/// Будит игровой поток для выполнения запроса.
+#[cfg(target_arch = "x86")]
+fn post_auth_login_wakeup() -> bool {
+    let hwnd = SEND_PUMP_HWND.load(Ordering::SeqCst) as *mut c_void;
+    if hwnd.is_null() {
+        return false;
+    }
+    (unsafe { PostMessageW(hwnd, WM_GHOSTLINE_AUTH_LOGIN, 0, 0) }) != 0
 }
 
 /// Снят ли живой `CClientSocket*` с хуков приёма/шифра.

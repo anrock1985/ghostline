@@ -233,6 +233,19 @@ echo "Building ghostline-launcher (встраивает ctl/probe/loader/adapter
 )
 cp "$launcher_dir/ghostline-launcher.exe" "$dist/ghostline-launcher.exe"
 
+# 5. Агент высокоуровневого управления: собирается той же целью, что CLI, и
+#    ВСТРАИВАЕТ ctl/загрузчик/адаптер так же, как лаунчер. Внешнее приложение
+#    запускает только `ghostline-agent.exe` и общается с ним по каналу.
+echo "Building ghostline-agent (встраивает ctl/loader/adapter)..."
+(
+    cd "$root_dir"
+    GHOSTLINE_EMBED_CTL="$tools/ghostline-ctl.exe" \
+    GHOSTLINE_EMBED_LOADER="$tools/ghostline-loader-x86.exe" \
+    GHOSTLINE_EMBED_ADAPTER="$tools/ghostline_adapter_x86.dll" \
+    cargo build --release -p ghostline-agent $cli_target
+)
+cp "$cli_dir/ghostline-agent.exe" "$dist/ghostline-agent.exe"
+
 cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
 cp "$root_dir/packaging/ghostline.ini" "$dist/ghostline.ini"
 
@@ -255,13 +268,14 @@ if is_git_dirty "$root_dir"; then git_dirty=1; fi
 cat > "$dist/README.md" <<EOF
 # Комплект ghostline ${pkg_version}
 
-Готовый Windows-комплект для пассивного наблюдения игрового трафика \`l2.exe\`.
+Готовый Windows-комплект для управления игровым клиентом \`l2.exe\`:
+высокоуровневый агент для внешних приложений и ручной лаунчер для проверки.
 Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
 
 | Поле | Значение |
 |---|---|
-| Назначение | Инжект адаптера в \`l2.exe\` и наблюдение потока (backend \`engine_packet\`) |
-| Причина создания | Проверка снятия plaintext L2 и захвата входящих (IN) и исходящих (OUT) пакетов |
+| Назначение | Управление \`l2.exe\` и наблюдение потока: агент по каналу, лаунчер вручную (backend \`engine_packet\`) |
+| Причина создания | Внешний высокоуровневый интерфейс (запуск, вход, команды, мир, ошибки) и проверка снятия plaintext L2 |
 | Дата подготовки | ${now} |
 | Версия комплекта | ${pkg_version} |
 | Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта |
@@ -270,35 +284,42 @@ cat > "$dist/README.md" <<EOF
 
 | Файл | Назначение |
 |---|---|
-| \`ghostline-launcher.exe\` | **Единственный запускаемый файл.** Само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
-| \`ghostline.ini\` | Настройки запуска: путь к игре (\`game_path\`), длительность наблюдения, кадр эхо-теста (\`send_hex\`); по умолчанию \`C:\\L2CAT\\system\` |
+| \`ghostline-agent.exe\` | **Высокоуровневый агент.** Запускает клиентов, выполняет вход/релогин, команды, отдаёт состояние мира по именованному каналу |
+| \`ghostline-launcher.exe\` | Ручной запуск: само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
+| \`ghostline.ini\` | Настройки ручного лаунчера: путь к игре (\`game_path\`), длительность наблюдения, кадр эхо-теста (\`send_hex\`); по умолчанию \`C:\\L2CAT\\system\` |
 | \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
 | \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
 | \`SHA256SUMS.txt\` | Контрольные суммы файлов |
 
 Вспомогательные компоненты (\`ghostline-ctl.exe\`, \`ghostline-probe.exe\`,
 \`ghostline-loader-x86.exe\`, \`ghostline_adapter_x86.dll\`) **встроены внутрь**
-\`ghostline-launcher.exe\` и раскладываются в приватный временный каталог при запуске —
-отдельно их класть и запускать не нужно.
+\`ghostline-agent.exe\` и \`ghostline-launcher.exe\` и раскладываются в приватный
+временный каталог при запуске — отдельно их класть и запускать не нужно.
 
 ## Запуск
 
-Двойной щелчок по \`ghostline-launcher.exe\` (UAC запрашивается автоматически).
-При необходимости лаунчер сам запускает \`l2.exe\` (**с правами администратора** —
-требование сервера) и сразу после появления процесса подключает адаптер — до
-ввода логина, без ручного Enter. Затем — меню необязательных режимов: очистка
-клиента (снять хуки) и затем стандартный запуск; режим «Расшифровать»
-(криптоанализ снятого дампа); режим «Калибровка входа» (длинное окно наблюдения
-с паузами). Без выбора через 3 секунды выполняется стандартный запуск. Путь к
-игре задаётся ключом \`game_path\` в \`ghostline.ini\`, флагом \`--game <path>\`
-или переменной \`GHOSTLINE_L2_PATH\`. Эхо-тест \`SendPacket\` задаётся ключом
-\`send_hex\` в \`ghostline.ini\`. Журналы пишутся в \`logs\\\`. Подробности — в
-\`INSTRUCTIONS.md\`.
+Внешнее приложение (например, бот \`eidolon\`) запускает \`ghostline-agent.exe\`,
+подключается к именованному каналу \`\\\\.\\pipe\\ghostline-agent\` и работает по
+управляющему протоколу: запуск клиента, вход персонажа, релогин, команды,
+снимки и события мира, ошибки. Контракт и примеры — в документации
+\`ghostline\`.
+
+Для ручной проверки: двойной щелчок по \`ghostline-launcher.exe\` (UAC
+запрашивается автоматически). При необходимости лаунчер сам запускает
+\`l2.exe\` (**с правами администратора** — требование сервера) и сразу после
+появления процесса подключает адаптер — до ввода логина, без ручного Enter.
+Затем — меню необязательных режимов: очистка клиента (снять хуки) и затем
+стандартный запуск; режим «Расшифровать» (криптоанализ снятого дампа); режим
+«Калибровка входа» (длинное окно наблюдения с паузами). Без выбора через 3
+секунды выполняется стандартный запуск. Путь к игре задаётся ключом \`game_path\`
+в \`ghostline.ini\`, флагом \`--game <path>\` или переменной \`GHOSTLINE_L2_PATH\`.
+Эхо-тест \`SendPacket\` задаётся ключом \`send_hex\` в \`ghostline.ini\`. Журналы
+пишутся в \`logs\\\`. Подробности — в \`INSTRUCTIONS.md\`.
 
 ## Сборка
 
 Собрано из ревизии \`${git_rev}\` (dirty=${git_dirty}). Адаптер — \`i686-pc-windows-gnu\`,
-CLI — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
+CLI и агент — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
 EOF
 
 # Манифест покрывает все файлы комплекта, кроме самих метаданных
@@ -308,7 +329,7 @@ echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini README.md; do
+    for file in ghostline-agent.exe ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini README.md; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
         else
@@ -341,7 +362,7 @@ echo "Verifying manifest..."
 # --- Метаданные комплекта ---------------------------------------------------
 cat > "$dist/BUILD-INFO.txt" <<EOF
 name=ghostline
-purpose=Инжект адаптера в l2.exe и наблюдение потока (backend engine_packet)
+purpose=Высокоуровневое управление l2.exe и наблюдение потока (backend engine_packet)
 version=${pkg_version}
 date=${now}
 git_rev=${git_rev}
@@ -349,11 +370,12 @@ git_dirty=${git_dirty}
 rust_target_adapter=i686-pc-windows-gnu
 rust_target_cli=${cli_target_name}
 rust_target_launcher=${launcher_target_name}
+rust_target_agent=${cli_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
-manifest_files=ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md
-files=ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
+manifest_files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md
+files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
 embedded=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe
 EOF
 

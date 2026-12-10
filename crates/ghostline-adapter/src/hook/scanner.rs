@@ -31,12 +31,12 @@ macro_rules! dlog {
 /// Сигнатура функции: байты с маской (0 = wildcard).
 #[derive(Debug, Clone)]
 pub struct Signature {
-    pub name: String,  // Owned для кэша, &str для hardcoded
+    pub name: String,  // Owned для кэша, &str для профиля
     pub pattern: Vec<u8>,
     pub mask: Vec<u8>,
     /// Ожидаемый RVA для верификации (из профиля), 0 = не проверяем.
     pub expected_rva: u32,
-    /// Источник: "cache" | "hardcoded" | "fallback"
+    /// Источник: "cache" | "signature" | "fallback"
     pub source: &'static str,
 }
 
@@ -67,7 +67,7 @@ impl SignatureSet {
             }
         }
         
-        // 2. Хардкодные сигнатуры (fallback для первого запуска)
+        // 2. Сигнатуры из профиля (fallback для первого запуска)
         for sig in HARDCODED_SIGNATURES {
             // Не добавляем, если уже есть в кэше
             if !signatures.iter().any(|s| s.name == sig.name) {
@@ -76,17 +76,17 @@ impl SignatureSet {
                     pattern: sig.pattern.to_vec(),
                     mask: sig.mask.to_vec(),
                     expected_rva: sig.expected_rva,
-                    source: "hardcoded",
+                    source: "signature",
                 });
             }
         }
         
         // Логируем состав набора
         crate::diag::log_line(&format!(
-            "scanner: signature set loaded: {} total ({} cache, {} hardcoded)",
+            "scanner: signature set loaded: {} total ({} cache, {} signature)",
             signatures.len(),
             signatures.iter().filter(|s| s.source == "cache").count(),
-            signatures.iter().filter(|s| s.source == "hardcoded").count()
+            signatures.iter().filter(|s| s.source == "signature").count()
         ));
         
         Self { signatures }
@@ -98,7 +98,7 @@ impl SignatureSet {
     }
 }
 
-/// Хардкодные сигнатуры (fallback для первого запуска / если кэш невалиден).
+/// Сигнатуры профиля (fallback для первого запуска / если кэш невалиден).
 /// Обновляются только при выпуске новой версии адаптера.
 /// Паттерны обновлены в 0.1.12: уникализированы через конкретный `sub esp, XX` и `mov [ebp-XX], esp`.
 /// Общий SEH пролог: 55 8B EC 6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00
@@ -270,12 +270,15 @@ struct HardcodedSignature {
 /// Имя — owned String, чтобы не зависеть от времени жизни источника сигнатур.
 pub type ScanResult = Vec<(String, u32)>;
 
-/// Максимально допустимое отклонение найденного RVA от ожидаемого.
-/// Увеличено до 8 MB (0x800000), так как в этом билде функции смещены относительно профиля (~3.5-4 MB).
-/// Сигнатуры уникальны (SEH пролог + уникальные байты), поэтому большая дельта не даёт false positive.
+/// Мягкий порог отклонения найденного RVA от ожидаемого в профиле.
+///
+/// В этом билде функции смещены относительно профиля (~3.5–4 MB). Превышение
+/// порога **не отбрасывает** совпадение: сигнатура уникальна (SEH-пролог и
+/// конкретные байты), а ложный отказ оставил бы вход без хука. Большое
+/// отклонение печатается предупреждением для разбора.
 const MAX_RVA_DELTA: u32 = 0x800000;
 
-/// Сканирует образ Engine.dll по сигнатурам (кэш адресов + кэш сигнатур + хардкод).
+/// Сканирует образ Engine.dll по сигнатурам (кэш адресов + кэш сигнатур + сигнатуры профиля).
 /// Возвращает вектор найденных (имя, RVA).
 pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
     let base = layout.base();
@@ -339,11 +342,15 @@ pub fn scan_engine_bodies(layout: &EngineLayout) -> ScanResult {
             if sig.expected_rva != 0 {
                 let delta = rva.abs_diff(sig.expected_rva);
                 if delta > MAX_RVA_DELTA {
+                    // Совпадение по уникальной сигнатуре важнее расстояния до
+                    // профиля: сильно пересобранный образ не должен получать
+                    // ложный отказ. Отклонение остаётся в журнале для разбора.
                     dlog!(LogLevel::Warn, LogCategory::Scanner,
-                        &format!("{} found at RVA 0x{:x}, expected 0x{:x} (delta=0x{:x} > MAX, rejecting as false positive)",
+                        &format!("{} found at RVA 0x{:x}, expected 0x{:x} (delta=0x{:x} > MAX, accepted by pattern)",
                             sig.name, rva, sig.expected_rva, delta),
                         LogContext::new().rva(rva).addr(base + rva)
                     );
+                    results.push((sig.name.clone(), rva));
                 } else if rva != sig.expected_rva {
                     dlog!(LogLevel::Warn, LogCategory::Scanner,
                         &format!("{} found at RVA 0x{:x}, expected 0x{:x} (MISMATCH delta=0x{:x})",

@@ -1,6 +1,7 @@
 //! Zero-dependency binary codec for the `ghostline` v1 IPC contract (`magic = 0x2501`).
 
 /// Инструменты криптоанализа игрового протокола L2 (общие для адаптера и лаунчера).
+pub mod control;
 pub mod l2crypt;
 
 use std::fmt;

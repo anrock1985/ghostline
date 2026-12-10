@@ -4,15 +4,19 @@
 //! (`INV-GL-11`, `03` §6.4). Поэтому детур только складывает событие в буфер и
 //! сразу возвращается. IPC-поток забирает накопленное и отправляет кадры.
 //!
-//! Оба буфера **не ждут**: продюсер использует `try_lock`, поэтому никогда не
-//! блокируется. Если буфер в этот момент занят или переполнен, наблюдение
-//! отбрасывается и увеличивается счётчик потерь — это явный сигнал, а не
-//! молчаливая пропажа (ср. правило про дыры в `event_seq`). Модуль без
-//! `cfg(windows)`: логика буферов тестируется на хосте.
+//! Кольцо наблюдений **не ждёт**: продюсер пишет в свободную ячейку без
+//! мьютекса, поэтому занятость потребителя не приводит к потере. Отбрасывается
+//! только наблюдение, для которого нет свободной ячейки, и счётчик `dropped`
+//! растёт — это явный сигнал, а не молчаливая пропажа (ср. правило про дыры в
+//! `event_seq`). Очередь команд отправки использует обычный мьютекс: её
+//! продюсер — IPC-поток, а не детур. Модуль без `cfg(windows)`: логика буферов
+//! тестируется на хосте.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ghostline_proto::StreamKind;
 
@@ -52,17 +56,22 @@ impl ObservedPacket {
     }
 }
 
-/// Буфер наблюдений фиксированной ёмкости с неблокирующим продюсером.
+/// Очередь наблюдений фиксированной ёмкости без блокировок на стороне
+/// продюсера.
 ///
-/// Продюсер (детур) вызывает [`try_push`](Self::try_push): при занятом мьютексе
-/// или переполнении наблюдение отбрасывается, счётчик `dropped` растёт. Потребитель
-/// (IPC-поток) вызывает [`drain`](Self::drain), забирая до `max` наблюдений.
+/// Реализована как bounded MPMC-очередь Виюкова: продюсер занимает свободную
+/// ячейку через `compare_exchange` и не зависит от того, держит ли потребитель
+/// очередь. Наблюдение отбрасывается только при переполнении; счётчик
+/// `dropped` растёт. Потребитель (IPC-поток) вызывает
+/// [`drain`](Self::drain), забирая до `max` наблюдений.
 pub struct PacketRing {
-    /// Наблюдение хранится вместе с номером поколения сеанса, при котором оно
-    /// попало в очередь (шаг 6.2 плана 12). Так событие, пришедшее одновременно
-    /// с отключением, нельзя задним числом приписать новому наблюдателю.
-    inner: Mutex<VecDeque<(u64, ObservedPacket)>>,
-    capacity: usize,
+    /// Ячейки кольца. `sequence` доказывает, что запись в `entry` завершена
+    /// (или что ячейка свободна), поэтому чтение и запись не пересекаются.
+    slots: Box<[RingSlot]>,
+    mask: usize,
+    /// Позиция следующей записи; `dequeue` — позиция следующего чтения.
+    enqueue: AtomicUsize,
+    dequeue: AtomicUsize,
     dropped: AtomicU64,
     published: AtomicU64,
     /// Поколение, которым помечаются новые наблюдения. Ставится потребителем
@@ -70,12 +79,40 @@ pub struct PacketRing {
     epoch: AtomicU64,
 }
 
+/// Ячейка очереди: номер последовательности и место под наблюдение.
+struct RingSlot {
+    sequence: AtomicUsize,
+    entry: UnsafeCell<MaybeUninit<(u64, ObservedPacket)>>,
+}
+
+// SAFETY: доступ к `entry` разрешён только владельцу ячейки, которого
+// доказывает `sequence` (см. `try_push`/`drain`).
+unsafe impl Send for RingSlot {}
+unsafe impl Sync for RingSlot {}
+
+// SAFETY: очередь сама синхронизирует ячейки; `ObservedPacket` — `Send`.
+unsafe impl Send for PacketRing {}
+unsafe impl Sync for PacketRing {}
+
 impl PacketRing {
     /// Буфер вместимостью `capacity` наблюдений.
+    ///
+    /// Ёмкость округляется вверх до степени двойки: этого требует маска
+    /// кольца. `PacketRing::with_capacity(4096)` даёт ровно 4096 ячеек.
     pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1).next_power_of_two();
+        let slots = (0..capacity)
+            .map(|index| RingSlot {
+                sequence: AtomicUsize::new(index),
+                entry: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            inner: Mutex::new(VecDeque::with_capacity(capacity)),
-            capacity: capacity.max(1),
+            slots,
+            mask: capacity - 1,
+            enqueue: AtomicUsize::new(0),
+            dequeue: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             published: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -93,24 +130,40 @@ impl PacketRing {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Складывает наблюдение, не блокируясь. Возвращает `false`, если оно
-    /// отброшено (мьютекс занят или буфер полон). Наблюдение помечается
-    /// текущим поколением очереди.
+    /// Складывает наблюдение, не блокируясь. Возвращает `false`, только если
+    /// буфер полон. Наблюдение помечается текущим поколением очереди.
     pub fn try_push(&self, packet: ObservedPacket) -> bool {
         let epoch = self.epoch.load(Ordering::SeqCst);
-        match self.inner.try_lock() {
-            Ok(mut guard) => {
-                if guard.len() >= self.capacity {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    return false;
+        let mut position = self.enqueue.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[position & self.mask];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            // Разница в `isize` корректна и при переполнении счётчика позиций.
+            let distance = sequence as isize - position as isize;
+            if distance == 0 {
+                match self.enqueue.compare_exchange_weak(
+                    position,
+                    position.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: ячейка занята этим продюсером до публикации
+                        // последовательности; другие потоки её не читают.
+                        unsafe { (*slot.entry.get()).write((epoch, packet)) };
+                        slot.sequence
+                            .store(position.wrapping_add(1), Ordering::Release);
+                        self.published.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(actual) => position = actual,
                 }
-                guard.push_back((epoch, packet));
-                self.published.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            Err(_) => {
+            } else if distance < 0 {
+                // Ячейка ещё занята записью прошлого круга — очередь полна.
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
+                return false;
+            } else {
+                position = self.enqueue.load(Ordering::Relaxed);
             }
         }
     }
@@ -122,28 +175,56 @@ impl PacketRing {
     /// (шаг 6.2 плана 12).
     pub fn drain(&self, max: usize) -> Vec<ObservedPacket> {
         let current = self.epoch.load(Ordering::SeqCst);
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        let mut kept = VecDeque::with_capacity(guard.len());
-        for (packet_epoch, packet) in guard.drain(..) {
+        while out.len() < max {
+            let Some((packet_epoch, packet)) = self.pop_front() else {
+                break;
+            };
             if packet_epoch == current {
-                if out.len() < max {
-                    out.push(packet);
-                } else {
-                    kept.push_back((packet_epoch, packet));
-                }
+                out.push(packet);
             } else {
                 // Событие прежнего поколения: это потеря старого сеанса.
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        *guard = kept;
         out
     }
 
-    /// Сколько наблюдений отброшено из-за занятости/переполнения.
+    /// Забирает одно наблюдение из головы очереди, если оно уже опубликовано.
+    fn pop_front(&self) -> Option<(u64, ObservedPacket)> {
+        let mut position = self.dequeue.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[position & self.mask];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            let distance = sequence as isize - position.wrapping_add(1) as isize;
+            if distance == 0 {
+                match self.dequeue.compare_exchange_weak(
+                    position,
+                    position.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: последовательность подтвердила, что запись
+                        // завершена; ячейка теперь принадлежит потребителю.
+                        let entry = unsafe { (*slot.entry.get()).assume_init_read() };
+                        let next_sequence =
+                            position.wrapping_add(self.mask).wrapping_add(1);
+                        slot.sequence.store(next_sequence, Ordering::Release);
+                        return Some(entry);
+                    }
+                    Err(actual) => position = actual,
+                }
+            } else if distance < 0 {
+                // Очередь пуста: следующая запись ещё не опубликована.
+                return None;
+            } else {
+                position = self.dequeue.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Сколько наблюдений отброшено из-за переполнения.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -153,14 +234,35 @@ impl PacketRing {
         self.published.load(Ordering::Relaxed)
     }
 
-    /// Текущая заполненность буфера.
+    /// Текущая заполненность буфера (приблизительно: учитывает и записи,
+    /// которые продюсер уже занял, но ещё не опубликовал).
     pub fn len(&self) -> usize {
-        self.inner.try_lock().map(|g| g.len()).unwrap_or(0)
+        let enqueue = self.enqueue.load(Ordering::Relaxed);
+        let dequeue = self.dequeue.load(Ordering::Relaxed);
+        enqueue.wrapping_sub(dequeue)
     }
 
     /// Пуст ли буфер (по возможности без ожидания).
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl Drop for PacketRing {
+    fn drop(&mut self) {
+        // Потребителей уже нет: освобождаем опубликованные, но не прочитанные
+        // наблюдения. Ячейки, которые никто не занимал, остаются пустыми.
+        loop {
+            let position = *self.dequeue.get_mut();
+            let slot = &self.slots[position & self.mask];
+            if slot.sequence.load(Ordering::Relaxed) != position.wrapping_add(1) {
+                break;
+            }
+            // SAFETY: последовательность подтверждает завершённую запись, и
+            // очередь больше не используется.
+            unsafe { (*slot.entry.get()).assume_init_drop() };
+            *self.dequeue.get_mut() = position.wrapping_add(1);
+        }
     }
 }
 
@@ -458,5 +560,41 @@ mod tests {
         assert_eq!(ring_out.drain(2).len(), 2);
         assert_eq!(ring_in.len(), 3);
         assert_eq!(ring_out.len(), 3);
+    }
+
+    #[test]
+    fn ring_does_not_drop_while_consumer_is_busy() {
+        // Главная причина потерь `0.1.221`/`0.1.222`: продюсер получал отказ
+        // `try_lock`, пока потребитель разбирал очередь. Очередь без мьютекса
+        // обязана принять все наблюдения, если для них есть свободные ячейки.
+        use std::sync::Arc;
+        use std::thread;
+
+        let ring = Arc::new(PacketRing::with_capacity(1024));
+        let producer_count = 4;
+        let per_producer = 100;
+        let mut producers = Vec::new();
+        for producer in 0..producer_count {
+            let ring = Arc::clone(&ring);
+            producers.push(thread::spawn(move || {
+                for index in 0..per_producer {
+                    let tick = (producer * per_producer + index) as u64;
+                    assert!(ring.try_push(ObservedPacket::new(tick, 1, vec![index as u8])));
+                }
+            }));
+        }
+
+        let mut received = 0;
+        while producers.iter().any(|handle| !handle.is_finished()) {
+            received += ring.drain(16).len();
+        }
+        for handle in producers {
+            handle.join().expect("продюсер завершился");
+        }
+        received += ring.drain(usize::MAX).len();
+
+        assert_eq!(received, producer_count * per_producer);
+        assert_eq!(ring.dropped(), 0);
+        assert_eq!(ring.published(), received as u64);
     }
 }

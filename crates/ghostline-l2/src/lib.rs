@@ -1,0 +1,164 @@
+//! Кодек игрового протокола Lineage 2 Interlude для высокоуровневого слоя
+//! `ghostline`.
+//!
+//! Крейт ничего не знает о транспорте и процессе клиента: он собирает
+//! клиентские кадры (`client`) и разбирает серверные (`server`). Это позволяет
+//! проверять протокол на синтетических кадрах без Windows и без запущенного
+//! `l2.exe`.
+//!
+//! Модель мира намеренно «плоская»: события сообщают наблюдаемые факты
+//! (`ActorAppeared`, `ActorMoved`, `Status`), а накопление состояния и правила
+//! (кто мой персонаж, что считать целью) живут в `ghostline-agent`.
+
+pub mod client;
+pub mod server;
+pub mod wire;
+
+pub use client::*;
+pub use server::{LoginEvent, ServerEvent, WorldEvent};
+pub use wire::{DecodeError, Reader, body, frame, opcode, put_utf16};
+
+/// Позиция персонажа или объекта в мире.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Position {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+impl Position {
+    pub const fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+/// Категория объекта в мире.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActorKind {
+    Player = 1,
+    Npc = 2,
+    Item = 3,
+}
+
+impl ActorKind {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Player),
+            2 => Some(Self::Npc),
+            3 => Some(Self::Item),
+            _ => None,
+        }
+    }
+}
+
+/// Наблюдаемое состояние объекта мира.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Actor {
+    pub object_id: u32,
+    pub kind: ActorKind,
+    pub name: String,
+    pub title: String,
+    pub level: u16,
+    pub position: Position,
+    pub heading: i32,
+    pub hp: u32,
+    pub max_hp: u32,
+    pub mp: u32,
+    pub max_mp: u32,
+    pub pvp_flag: u8,
+    pub karma: i32,
+    pub dead: bool,
+    pub running: bool,
+    pub attackable: bool,
+}
+
+impl Actor {
+    pub fn new(object_id: u32, kind: ActorKind) -> Self {
+        Self {
+            object_id,
+            kind,
+            name: String::new(),
+            title: String::new(),
+            level: 0,
+            position: Position::default(),
+            heading: 0,
+            hp: 0,
+            max_hp: 0,
+            mp: 0,
+            max_mp: 0,
+            pvp_flag: 0,
+            karma: 0,
+            dead: false,
+            running: false,
+            attackable: false,
+        }
+    }
+}
+
+/// Предмет в инвентаре или на земле.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub object_id: u32,
+    pub item_id: u32,
+    pub count: u32,
+    pub slot: u16,
+    pub kind: u8,
+    pub equipped: bool,
+    pub enchant: u16,
+    pub body_part: u32,
+}
+
+/// Запись изменения инвентаря.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum InventoryChange {
+    Add = 1,
+    Modify = 2,
+    Remove = 3,
+}
+
+impl InventoryChange {
+    pub fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Add),
+            2 => Some(Self::Modify),
+            3 => Some(Self::Remove),
+            _ => None,
+        }
+    }
+}
+
+/// Изменение одной ячейки инвентаря.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryEntry {
+    pub change: InventoryChange,
+    pub item: Item,
+}
+
+/// Персонаж в списке выбора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterSummary {
+    pub slot: u32,
+    pub name: String,
+    pub object_id: u32,
+    pub login_name: String,
+}
+
+/// Сервер в списке авторизации.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub id: u32,
+    pub ip: u32,
+    pub port: u32,
+    /// Загрузка сервера в процентах, как её прислал сервер (0, если неизвестно).
+    pub load: u16,
+}
+
+/// Попадание из серверного `Attack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttackHit {
+    pub target_id: u32,
+    pub damage: u32,
+    pub flags: u8,
+}

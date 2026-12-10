@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "ghostline-adapter"
-version = "0.1.219"
+version = "0.1.227"
 dependencies = [
  "ghostline-proto",
  "serde",
@@ -142,15 +142,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostline-agent"
+version = "0.1.227"
+dependencies = [
+ "ctrlc",
+ "ghostline-l2",
+ "ghostline-probe",
+ "ghostline-proto",
+ "winapi",
+]
+
+[[package]]
 name = "ghostline-ctl"
-version = "0.1.219"
+version = "0.1.227"
 dependencies = [
  "ghostline-proto",
 ]
 
 [[package]]
+name = "ghostline-l2"
+version = "0.1.227"
+
+[[package]]
 name = "ghostline-launcher"
-version = "0.1.219"
+version = "0.1.227"
 dependencies = [
  "chrono",
  "ctrlc",
@@ -161,15 +176,17 @@ dependencies = [
 
 [[package]]
 name = "ghostline-probe"
-version = "0.1.219"
+version = "0.1.227"
 dependencies = [
  "ghostline-proto",
- "winapi",
 ]
 
 [[package]]
 name = "ghostline-proto"
-version = "0.1.219"
+version = "0.1.227"
+dependencies = [
+ "ghostline-l2",
+]
 
 [[package]]
 name = "iana-time-zone"

@@ -1,0 +1,247 @@
+//! Клиентские кадры Interlude, которые высокоуровневый слой отправляет вместо
+//! человека.
+//!
+//! Схемы взяты из каталога сообщений целевой хроники и сверены с живыми OUT
+//! кадрами (`runs/`): смещения и размеры полей совпадают.
+
+use crate::Position;
+use crate::wire::{DecodeError, frame, put_utf16};
+
+fn build(opcode: u8, body: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    frame(opcode, body)
+}
+
+fn put_position(out: &mut Vec<u8>, position: Position) {
+    out.extend_from_slice(&position.x.to_le_bytes());
+    out.extend_from_slice(&position.y.to_le_bytes());
+    out.extend_from_slice(&position.z.to_le_bytes());
+}
+
+/// `MoveBackwardToLocation` (`0x01`): точка назначения, исходная точка и способ
+/// движения (1 — мышью).
+pub fn move_to(
+    destination: Position,
+    origin: Position,
+    move_by_mouse: u32,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(28);
+    put_position(&mut body, destination);
+    put_position(&mut body, origin);
+    body.extend_from_slice(&move_by_mouse.to_le_bytes());
+    build(0x01, &body)
+}
+
+/// `Say2` (`0x38`): текст, тип чата и адресат.
+///
+/// Наблюдаемый кадр клиента содержит завершающий ноль текста, `i32` типа и
+/// завершающий ноль адресата. Адресат пустой для общего чата.
+pub fn say(chat_type: i32, text: &str, target: &str) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(text.len() * 2 + target.len() * 2 + 8);
+    put_utf16(&mut body, text);
+    body.extend_from_slice(&chat_type.to_le_bytes());
+    // Живой клиент не дописывает завершающий ноль пустого адресата: кадр
+    // `Say2` без цели короче на два байта. Непустой адресат пишется строкой.
+    if !target.is_empty() {
+        put_utf16(&mut body, target);
+    }
+    build(0x38, &body)
+}
+
+/// `Action` (`0x04`): взаимодействие с объектом.
+pub fn action(object_id: u32, origin: Position, shift_flag: u8) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(17);
+    body.extend_from_slice(&object_id.to_le_bytes());
+    put_position(&mut body, origin);
+    body.push(shift_flag);
+    build(0x04, &body)
+}
+
+/// `Attack` (`0x0A`): обычная атака объекта.
+pub fn attack(object_id: u32, origin: Position, shift_flag: u8) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(17);
+    body.extend_from_slice(&object_id.to_le_bytes());
+    put_position(&mut body, origin);
+    body.push(shift_flag);
+    build(0x0A, &body)
+}
+
+/// `RequestMagicSkillUse` (`0x2F`): применение навыка по текущей цели.
+pub fn use_skill(
+    skill_id: u32,
+    ctrl_pressed: bool,
+    shift_pressed: bool,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(6);
+    body.extend_from_slice(&skill_id.to_le_bytes());
+    body.push(u8::from(ctrl_pressed));
+    body.push(u8::from(shift_pressed));
+    build(0x2F, &body)
+}
+
+/// `RequestTargetCancel` (`0x37`): снять цель.
+pub fn target_cancel(unselect: u16) -> Result<Vec<u8>, DecodeError> {
+    build(0x37, &unselect.to_le_bytes())
+}
+
+/// `EnterWorld` (`0x03`) без блока целевой сборки.
+///
+/// Штатный вход в мир клиент выполняет сам после `CharSelected`; этот кадр —
+/// резервный путь, когда клиент не отправил свой.
+pub fn enter_world() -> Result<Vec<u8>, DecodeError> {
+    build(0x03, &[])
+}
+
+/// `LogoutRequest` (`0x09`).
+pub fn logout() -> Result<Vec<u8>, DecodeError> {
+    build(0x09, &[])
+}
+
+/// `RequestRestart` (`0x46`).
+pub fn restart() -> Result<Vec<u8>, DecodeError> {
+    build(0x46, &[])
+}
+
+/// `RequestRestartPoint` (`0x6D`).
+pub fn restart_point(point: u32) -> Result<Vec<u8>, DecodeError> {
+    build(0x6D, &point.to_le_bytes())
+}
+
+/// `ValidatePosition` (`0x48`): подтверждение позиции после движения.
+pub fn validate_position(
+    position: Position,
+    heading: i32,
+    data: i32,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(20);
+    put_position(&mut body, position);
+    body.extend_from_slice(&heading.to_le_bytes());
+    body.extend_from_slice(&data.to_le_bytes());
+    build(0x48, &body)
+}
+
+/// `UseItem` (`0x14`).
+pub fn use_item(object_id: u32) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&object_id.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    build(0x14, &body)
+}
+
+/// `RequestItemList` (`0x0F`).
+pub fn request_item_list() -> Result<Vec<u8>, DecodeError> {
+    build(0x0F, &[])
+}
+
+/// `RequestSocialAction` (`0x1B`).
+pub fn request_social_action(action: u32) -> Result<Vec<u8>, DecodeError> {
+    build(0x1B, &action.to_le_bytes())
+}
+
+/// `ChangeWaitType` (`0x1D`): 0 — сидеть, 1 — встать.
+pub fn change_wait_type(wait_type: u32) -> Result<Vec<u8>, DecodeError> {
+    build(0x1D, &wait_type.to_le_bytes())
+}
+
+/// `ChangeMoveType` (`0x1C`): 0 — идти, 1 — бежать.
+pub fn change_move_type(move_type: u32) -> Result<Vec<u8>, DecodeError> {
+    build(0x1C, &move_type.to_le_bytes())
+}
+
+/// `CharSelected` (`0x0D`) для выбора персонажа в слоте.
+pub fn char_selected(slot: u32) -> Result<Vec<u8>, DecodeError> {
+    let mut body = vec![0u8; 18];
+    body[0..4].copy_from_slice(&slot.to_le_bytes());
+    build(0x0D, &body)
+}
+
+/// `RequestServerList` (`0x05`) или `RequestServerLogin` (`0x02`).
+pub fn login_request(opcode: u8, ids: (u32, u32), server_id: u8) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(9);
+    body.extend_from_slice(&ids.0.to_le_bytes());
+    body.extend_from_slice(&ids.1.to_le_bytes());
+    body.push(server_id);
+    build(opcode, &body)
+}
+
+/// `ProtocolVersion` (`0x00`): версия протокола и 256 нулевых байт.
+pub fn protocol_version(version: u32) -> Result<Vec<u8>, DecodeError> {
+    let mut body = vec![0u8; 260];
+    body[0..4].copy_from_slice(&version.to_le_bytes());
+    build(0x00, &body)
+}
+
+/// `RequestKeyMapping` (`0xD0`, подопкод `0x0008`) целевой сборки.
+pub fn request_key_mapping() -> Result<Vec<u8>, DecodeError> {
+    build(0xD0, &0x0008u16.to_le_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn move_matches_live_client_frame_layout() {
+        let destination = Position::new(0x6eb0, 0x2abd, -0x10a3);
+        let origin = Position::new(0x6ea8, 0x2aa8, -0x1089);
+        let frame = move_to(destination, origin, 1).unwrap();
+        assert_eq!(frame.len(), 31);
+        assert_eq!(&frame[..3], &[31, 0, 0x01]);
+        assert_eq!(
+            hex(&frame[3..]),
+            "b06e0000bd2a00005defffffa86e0000a82a000077efffff01000000"
+        );
+    }
+
+    #[test]
+    fn say_matches_live_client_frame() {
+        let frame = say(0, "ghostline-203=run1", "").unwrap();
+        assert_eq!(
+            hex(&frame),
+            "2d0038670068006f00730074006c0069006e0065002d003200300033003d00720075006e003100000000000000"
+        );
+    }
+
+    #[test]
+    fn action_and_attack_use_one_byte_shift_flag() {
+        let origin = Position::new(0x6eb3, 0x2ab3, -0x1089);
+        assert_eq!(
+            hex(&action(0x100028e1, origin, 0).unwrap()),
+            "140004e1280010b36e0000b32a000077efffff00"
+        );
+        let attack = attack(0x100028e1, origin, 1).unwrap();
+        assert_eq!(attack.len(), 20);
+        assert_eq!(attack[2], 0x0A);
+        assert_eq!(*attack.last().unwrap(), 1);
+    }
+
+    #[test]
+    fn char_selected_is_slot_plus_padding() {
+        let frame = char_selected(0).unwrap();
+        assert_eq!(frame.len(), 21);
+        assert_eq!(hex(&frame[..7]), "15000d00000000");
+    }
+
+    #[test]
+    fn login_request_repeats_probe_layout() {
+        let frame = login_request(0x05, (0x11223344, 0x55667788), 1).unwrap();
+        assert_eq!(hex(&frame), "0c0005443322118877665501");
+    }
+
+    #[test]
+    fn say_keeps_target_for_whisper() {
+        let frame = say(2, "hi", "Pawn").unwrap();
+        let text = "hi".encode_utf16().count() * 2 + 2;
+        assert_eq!(frame.len(), 3 + text + 4 + "Pawn".len() * 2 + 2);
+        assert!(hex(&frame).ends_with("5000610077006e000000"));
+    }
+
+    #[test]
+    fn overlong_text_is_rejected_not_truncated() {
+        let long = "a".repeat(40_000);
+        assert!(say(0, &long, "").is_err());
+    }
+}

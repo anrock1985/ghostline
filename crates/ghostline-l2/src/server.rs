@@ -1,0 +1,826 @@
+//! Разбор серверных кадров Interlude в события мира и входа.
+//!
+//! Декодер намеренно не ведёт состояние: он лишь превращает кадр в факт
+//! (`кто появился`, `куда пошёл`, `что сказали`). Накопление и правила — в
+//! `ghostline-agent`.
+
+use crate::wire::{DecodeError, Reader, body};
+use crate::{
+    Actor, ActorKind, AttackHit, CharacterSummary, InventoryChange, InventoryEntry, Item, Position,
+    ServerInfo,
+};
+
+/// Событие авторизационного соединения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginEvent {
+    KeyInit { key: u64 },
+    LoginOk { id1: u32, id2: u32 },
+    ServerList { servers: Vec<ServerInfo> },
+    PlayOk { id1: u32, id2: u32 },
+    CharacterSelection { characters: Vec<CharacterSummary> },
+    CharacterSelected { name: String, object_id: u32 },
+    LoginFailed { reason: u32 },
+    Unknown { opcode: u8, frame: Vec<u8> },
+}
+
+/// Событие игрового соединения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldEvent {
+    /// Сервер подтвердил выбор персонажа (`0x15`, игровое соединение).
+    CharacterSelected {
+        name: String,
+        object_id: u32,
+    },
+    CharacterInfo {
+        actor: Actor,
+    },
+    UserInfo {
+        actor: Actor,
+    },
+    NpcInfo {
+        actor: Actor,
+    },
+    ItemAppeared {
+        actor: Actor,
+        item_id: u32,
+        count: u32,
+    },
+    Moved {
+        object_id: u32,
+        position: Position,
+    },
+    Stopped {
+        object_id: u32,
+        position: Position,
+        heading: i32,
+    },
+    Teleported {
+        object_id: u32,
+        position: Position,
+    },
+    Removed {
+        object_id: u32,
+    },
+    Status {
+        object_id: u32,
+        attributes: Vec<(u32, u32)>,
+    },
+    Attack {
+        attacker_id: u32,
+        target_id: u32,
+        damage: u32,
+        flags: u8,
+        position: Position,
+        hits: Vec<AttackHit>,
+    },
+    Die {
+        object_id: u32,
+    },
+    Revive {
+        object_id: u32,
+    },
+    WaitTypeChanged {
+        object_id: u32,
+        wait_type: u32,
+        position: Position,
+    },
+    TargetSelected {
+        object_id: u32,
+        target_id: u32,
+        position: Position,
+    },
+    TargetUnselected {
+        object_id: u32,
+        position: Position,
+    },
+    SkillUse {
+        object_id: u32,
+        target_id: u32,
+        skill_id: u32,
+        skill_level: u32,
+        hit_time: u32,
+        reuse_delay: u32,
+        position: Position,
+    },
+    SkillLaunched {
+        object_id: u32,
+        skill_id: u32,
+        skill_level: u32,
+        failed: bool,
+        target_id: u32,
+    },
+    Chat {
+        object_id: u32,
+        chat_type: i32,
+        name: String,
+        text: String,
+    },
+    SystemMessage {
+        message_id: u32,
+        params: Vec<String>,
+    },
+    InventoryUpdate {
+        entries: Vec<InventoryEntry>,
+    },
+    ItemList {
+        items: Vec<Item>,
+    },
+    Logout,
+    Unknown {
+        opcode: u8,
+        frame: Vec<u8>,
+    },
+}
+
+/// Разобранный серверный кадр.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    Login(LoginEvent),
+    World(WorldEvent),
+}
+
+/// Разбирает серверный кадр игрового соединения.
+///
+/// Список персонажей (`0x13`) сервер присылает уже по игровому соединению,
+/// поэтому для этой сессии он относится к шагам входа, а не к модели мира.
+pub fn decode_game(frame: &[u8]) -> Result<ServerEvent, DecodeError> {
+    if crate::opcode(frame).ok() == Some(0x13) {
+        return decode_login(frame).map(ServerEvent::Login);
+    }
+    decode_world(frame).map(ServerEvent::World)
+}
+
+/// Разбирает серверный кадр login-соединения.
+pub fn decode_login(frame: &[u8]) -> Result<LoginEvent, DecodeError> {
+    let body = body(frame)?;
+    let mut reader = Reader::new(body);
+    let opcode = reader.u8()?;
+    match opcode {
+        0x00 => {
+            reader.skip(1)?;
+            let key = reader.u64()?;
+            Ok(LoginEvent::KeyInit { key })
+        }
+        0x03 => Ok(LoginEvent::LoginOk {
+            id1: reader.u32()?,
+            id2: reader.u32()?,
+        }),
+        0x07 => Ok(LoginEvent::PlayOk {
+            id1: reader.u32()?,
+            id2: reader.u32()?,
+        }),
+        0x04 => {
+            let count = usize::from(reader.u8()?);
+            reader.skip(1)?;
+            let mut servers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = u32::from(reader.u8()?);
+                let ip = reader.u32()?;
+                let port = reader.u32()?;
+                let tail = reader.take(12)?;
+                // Загрузка сервера — первое служебное поле записи; ноль
+                // означает «не сообщена».
+                let load = u16::from(tail[0]) | (u16::from(tail[1]) << 8);
+                servers.push(ServerInfo { id, ip, port, load });
+            }
+            Ok(LoginEvent::ServerList { servers })
+        }
+        0x13 => {
+            let count = usize::try_from(reader.u32()?)
+                .map_err(|_| DecodeError::new("список персонажей: слишком много записей"))?;
+            if count > 65 {
+                return Err(DecodeError::new(format!(
+                    "список персонажей: неправдоподобное число слотов {count}"
+                )));
+            }
+            let mut characters = Vec::with_capacity(count);
+            for slot in 0..count {
+                let name = reader.utf16()?;
+                let object_id = reader.u32()?;
+                let login_name = reader.utf16()?;
+                // Фиксированный блок слота между серверами одинаков: внешность,
+                // характеристики и служебные поля. Для выбора персонажа он не
+                // нужен, но занимает ровно 293 байта.
+                reader.skip(293)?;
+                characters.push(CharacterSummary {
+                    slot: slot as u32,
+                    name,
+                    object_id,
+                    login_name,
+                });
+            }
+            Ok(LoginEvent::CharacterSelection { characters })
+        }
+        0x15 => {
+            let name = reader.utf16()?;
+            let object_id = reader.u32()?;
+            Ok(LoginEvent::CharacterSelected { name, object_id })
+        }
+        0x01 | 0x06 | 0x14 => Ok(LoginEvent::LoginFailed {
+            reason: reader.u32()?,
+        }),
+        other => Ok(LoginEvent::Unknown {
+            opcode: other,
+            frame: frame.to_vec(),
+        }),
+    }
+}
+
+/// Разбирает серверный кадр игрового соединения.
+pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
+    let body = body(frame)?;
+    let mut reader = Reader::new(body);
+    let opcode = reader.u8()?;
+    match opcode {
+        0x03 => {
+            let position = read_position(&mut reader)?;
+            let heading = reader.i32()?;
+            let object_id = reader.u32()?;
+            let name = reader.utf16()?;
+            let mut actor = Actor::new(object_id, ActorKind::Player);
+            actor.position = position;
+            actor.heading = heading;
+            actor.name = name;
+            Ok(WorldEvent::CharacterInfo { actor })
+        }
+        0x04 => {
+            let position = read_position(&mut reader)?;
+            let heading = reader.i32()?;
+            let object_id = reader.u32()?;
+            let name = reader.utf16()?;
+            reader.skip(4)?; // race
+            reader.skip(4)?; // sex
+            reader.skip(4)?; // class
+            let level = reader.u32()?;
+            reader.skip(8)?; // exp
+            for _ in 0..6 {
+                reader.skip(4)?; // STR..MEN
+            }
+            let max_hp = reader.u32()?;
+            let hp = reader.u32()?;
+            let max_mp = reader.u32()?;
+            let mp = reader.u32()?;
+            let mut actor = Actor::new(object_id, ActorKind::Player);
+            actor.position = position;
+            actor.heading = heading;
+            actor.name = name;
+            actor.level = u16::try_from(level).unwrap_or(u16::MAX);
+            actor.max_hp = max_hp;
+            actor.hp = hp;
+            actor.max_mp = max_mp;
+            actor.mp = mp;
+            Ok(WorldEvent::UserInfo { actor })
+        }
+        0x16 => {
+            let object_id = reader.u32()?;
+            reader.skip(4)?; // npc type
+            let attackable = reader.u32()? != 0;
+            let position = read_position(&mut reader)?;
+            let heading = reader.i32()?;
+            let mut actor = Actor::new(object_id, ActorKind::Npc);
+            actor.position = position;
+            actor.heading = heading;
+            actor.attackable = attackable;
+            Ok(WorldEvent::NpcInfo { actor })
+        }
+        0x0B => {
+            let object_id = reader.u32()?;
+            let item_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            reader.skip(4)?; // stackable
+            let count = reader.u32()?;
+            let mut actor = Actor::new(object_id, ActorKind::Item);
+            actor.position = position;
+            Ok(WorldEvent::ItemAppeared {
+                actor,
+                item_id,
+                count,
+            })
+        }
+        0x0C => {
+            reader.skip(4)?; // player id
+            let object_id = reader.u32()?;
+            let item_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            reader.skip(4)?; // stackable
+            let count = reader.u32()?;
+            let mut actor = Actor::new(object_id, ActorKind::Item);
+            actor.position = position;
+            Ok(WorldEvent::ItemAppeared {
+                actor,
+                item_id,
+                count,
+            })
+        }
+        0x15 => Ok(WorldEvent::CharacterSelected {
+            name: reader.utf16()?,
+            object_id: reader.u32()?,
+        }),
+        0x01 => {
+            let object_id = reader.u32()?;
+            let destination = read_position(&mut reader)?;
+            Ok(WorldEvent::Moved {
+                object_id,
+                position: destination,
+            })
+        }
+        0x47 => {
+            let object_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            let heading = reader.i32()?;
+            Ok(WorldEvent::Stopped {
+                object_id,
+                position,
+                heading,
+            })
+        }
+        0x28 => {
+            let object_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            Ok(WorldEvent::Teleported {
+                object_id,
+                position,
+            })
+        }
+        0x12 => Ok(WorldEvent::Removed {
+            object_id: reader.u32()?,
+        }),
+        0x0E => {
+            let object_id = reader.u32()?;
+            let count = reader.u32()?;
+            if count > 1024 {
+                return Err(DecodeError::new(format!(
+                    "StatusUpdate: неправдоподобное число атрибутов {count}"
+                )));
+            }
+            let mut attributes = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                attributes.push((reader.u32()?, reader.u32()?));
+            }
+            Ok(WorldEvent::Status {
+                object_id,
+                attributes,
+            })
+        }
+        0x05 => {
+            let attacker_id = reader.u32()?;
+            let target_id = reader.u32()?;
+            let damage = reader.u32()?;
+            let flags = reader.u8()?;
+            let position = read_position(&mut reader)?;
+            let hit_count = usize::from(reader.u16()?);
+            if hit_count > 256 {
+                return Err(DecodeError::new(format!(
+                    "Attack: неправдоподобное число попаданий {hit_count}"
+                )));
+            }
+            let mut hits = Vec::with_capacity(hit_count);
+            for _ in 0..hit_count {
+                hits.push(AttackHit {
+                    target_id: reader.u32()?,
+                    damage: reader.u32()?,
+                    flags: reader.u8()?,
+                });
+            }
+            Ok(WorldEvent::Attack {
+                attacker_id,
+                target_id,
+                damage,
+                flags,
+                position,
+                hits,
+            })
+        }
+        0x06 => Ok(WorldEvent::Die {
+            object_id: reader.u32()?,
+        }),
+        0x07 => Ok(WorldEvent::Revive {
+            object_id: reader.u32()?,
+        }),
+        0x2F => {
+            let object_id = reader.u32()?;
+            let wait_type = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            Ok(WorldEvent::WaitTypeChanged {
+                object_id,
+                wait_type,
+                position,
+            })
+        }
+        0x29 => {
+            let object_id = reader.u32()?;
+            let target_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            Ok(WorldEvent::TargetSelected {
+                object_id,
+                target_id,
+                position,
+            })
+        }
+        0x2A => {
+            let object_id = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            Ok(WorldEvent::TargetUnselected {
+                object_id,
+                position,
+            })
+        }
+        0x48 => {
+            let object_id = reader.u32()?;
+            let target_id = reader.u32()?;
+            let skill_id = reader.u32()?;
+            let skill_level = reader.u32()?;
+            let hit_time = reader.u32()?;
+            let reuse_delay = reader.u32()?;
+            let position = read_position(&mut reader)?;
+            Ok(WorldEvent::SkillUse {
+                object_id,
+                target_id,
+                skill_id,
+                skill_level,
+                hit_time,
+                reuse_delay,
+                position,
+            })
+        }
+        0x76 => {
+            let object_id = reader.u32()?;
+            let skill_id = reader.u32()?;
+            let skill_level = reader.u32()?;
+            let failed = reader.u32()? != 0;
+            let target_id = reader.u32()?;
+            Ok(WorldEvent::SkillLaunched {
+                object_id,
+                skill_id,
+                skill_level,
+                failed,
+                target_id,
+            })
+        }
+        0x4A => Ok(WorldEvent::Chat {
+            object_id: reader.u32()?,
+            chat_type: reader.i32()?,
+            name: reader.utf16()?,
+            text: reader.utf16()?,
+        }),
+        0x64 => {
+            let message_id = reader.u32()?;
+            let count = reader.u32()?;
+            if count > 64 {
+                return Err(DecodeError::new(format!(
+                    "SystemMessage: неправдоподобное число параметров {count}"
+                )));
+            }
+            let mut params = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                params.push(read_system_param(&mut reader)?);
+            }
+            Ok(WorldEvent::SystemMessage { message_id, params })
+        }
+        0x27 => {
+            let count = usize::from(reader.u16()?);
+            let change = InventoryChange::from_u16(reader.u16()?)
+                .ok_or_else(|| DecodeError::new("InventoryUpdate: неизвестный тип изменения"))?;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                entries.push(InventoryEntry {
+                    change,
+                    item: read_item(&mut reader, 0)?,
+                });
+            }
+            Ok(WorldEvent::InventoryUpdate { entries })
+        }
+        0x1B => {
+            reader.skip(2)?; // window
+            let count = usize::from(reader.u16()?);
+            let mut items = Vec::with_capacity(count);
+            for slot in 0..count {
+                items.push(read_item(&mut reader, slot as u16)?);
+            }
+            Ok(WorldEvent::ItemList { items })
+        }
+        0x7E => Ok(WorldEvent::Logout),
+        other => Ok(WorldEvent::Unknown {
+            opcode: other,
+            frame: frame.to_vec(),
+        }),
+    }
+}
+
+fn read_position(reader: &mut Reader<'_>) -> Result<Position, DecodeError> {
+    Ok(Position {
+        x: reader.i32()?,
+        y: reader.i32()?,
+        z: reader.i32()?,
+    })
+}
+
+fn read_item(reader: &mut Reader<'_>, slot: u16) -> Result<Item, DecodeError> {
+    let kind = reader.u16()? as u8;
+    let object_id = reader.u32()?;
+    let item_id = reader.u32()?;
+    let count = reader.u32()?;
+    reader.skip(2)?; // item type 2
+    reader.skip(2)?; // custom type 1
+    let equipped = reader.u16()? != 0;
+    let body_part = reader.u32()?;
+    let enchant = reader.u16()?;
+    reader.skip(2)?; // custom type 2
+    reader.skip(4)?; // augmentation id
+    reader.skip(4)?; // shadow time
+    Ok(Item {
+        object_id,
+        item_id,
+        count,
+        slot,
+        kind,
+        equipped,
+        enchant,
+        body_part,
+    })
+}
+
+fn read_system_param(reader: &mut Reader<'_>) -> Result<String, DecodeError> {
+    match reader.u32()? {
+        0 => reader.utf16(),
+        // На живом сервере числовой параметр типа `1` занимает 4 байта:
+        // кадры `0x64` с ним имеют точную длину только при таком разборе.
+        1 => Ok(reader.u32()?.to_string()),
+        2 => Ok(reader.u32()?.to_string()),
+        3 => Ok(reader.u32()?.to_string()),
+        4 => {
+            let item_id = reader.u32()?;
+            let enchant = reader.u32()?;
+            Ok(format!("item:{item_id}+{enchant}"))
+        }
+        other => Err(DecodeError::new(format!(
+            "SystemMessage: неизвестный тип параметра {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_hex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let high = (pair[0] as char).to_digit(16).expect("hex");
+                let low = (pair[1] as char).to_digit(16).expect("hex");
+                (high * 16 + low) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_update_from_live_frame() {
+        let frame = parse_hex("1b000ef728001002000000090000003d0000000a0000003d000000");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::Status {
+                object_id: 0x1000_28f7,
+                attributes: vec![(9, 61), (10, 61)],
+            }
+        );
+    }
+
+    #[test]
+    fn chat_from_live_frame() {
+        let frame = parse_hex("21004a000000000a0000005000610077006e000000680065006c006c006f000000");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::Chat {
+                object_id: 0,
+                chat_type: 10,
+                name: "Pawn".to_owned(),
+                text: "hello".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn inventory_update_from_live_frame() {
+        let frame = parse_hex(
+            "2b0027010002000400c6e25f1039000000989f0000040000000000000000000000000000000000ffffffff",
+        );
+        match decode_world(&frame).unwrap() {
+            WorldEvent::InventoryUpdate { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].change, InventoryChange::Modify);
+                assert_eq!(entries[0].item.object_id, 0x105f_e2c6);
+                assert_eq!(entries[0].item.item_id, 0x39);
+                assert_eq!(entries[0].item.count, 0x9f98);
+                assert_eq!(entries[0].item.kind, 4);
+            }
+            other => panic!("ожидалось InventoryUpdate, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn item_list_from_live_frame() {
+        let frame = parse_hex(
+            "03011b00000700040018519e11981e000001000000050000000000000000000000000000000000ffffffff040078429e119e160000c8000000050000000000000000000000000000000000ffffffff0400cfe25f10d415000001000000050000000000000000000000000000000000ffffffff0000cee25f100600000001000000000000000100800000000000000000000000ffffffff0100cce25f10cd01000001000000010000000100000800000000000000000000ffffffff0100cae25f10a901000001000000010000000100000400000000000000000000ffffffff0400c6e25f1039000000989f0000040000000000000000000000000000000000ffffffff",
+        );
+        match decode_world(&frame).unwrap() {
+            WorldEvent::ItemList { items } => {
+                assert_eq!(items.len(), 7);
+                assert_eq!(items[0].object_id, 0x119e_5118);
+                assert_eq!(items[0].item_id, 0x1e98);
+                assert_eq!(items[0].count, 1);
+                assert!(!items[0].equipped);
+            }
+            other => panic!("ожидалось ItemList, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn target_and_skill_from_live_frames() {
+        assert_eq!(
+            decode_world(&parse_hex("170029c5e25f10f7280010b86f0000682a000078efffff")).unwrap(),
+            WorldEvent::TargetSelected {
+                object_id: 0x105f_e2c5,
+                target_id: 0x1000_28f7,
+                position: Position::new(0x6fb8, 0x2a68, -0x1088),
+            }
+        );
+        assert_eq!(
+            decode_world(&parse_hex(
+                "370048c5e25f10f7280010990400000300000077100000b218000008700000f829000078efffff0000000088700000e828000078efffff"
+            ))
+            .unwrap(),
+            WorldEvent::SkillUse {
+                object_id: 0x105f_e2c5,
+                target_id: 0x1000_28f7,
+                skill_id: 0x499,
+                skill_level: 3,
+                hit_time: 0x1077,
+                reuse_delay: 0x18b2,
+                position: Position::new(0x7008, 0x29f8, -0x1088),
+            }
+        );
+    }
+
+    #[test]
+    fn user_info_uses_documented_field_order() {
+        let mut body = vec![0x04];
+        for value in [0x7008i32, 0x29f8, -0x1088, 0xd1eb] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&0x105f_e2c5u32.to_le_bytes());
+        crate::put_utf16(&mut body, "Pawn");
+        body.extend_from_slice(&2u32.to_le_bytes()); // race
+        body.extend_from_slice(&1u32.to_le_bytes()); // sex
+        body.extend_from_slice(&38u32.to_le_bytes()); // class
+        body.extend_from_slice(&9u32.to_le_bytes()); // level
+        body.extend_from_slice(&0x7c10u64.to_le_bytes()); // exp
+        for value in [23u32, 23, 24, 44, 19, 37] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [211u32, 211, 187, 179] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let frame = crate::frame(0x04, &body[1..]).unwrap();
+        let WorldEvent::UserInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался UserInfo");
+        };
+        assert_eq!(actor.object_id, 0x105f_e2c5);
+        assert_eq!(actor.name, "Pawn");
+        assert_eq!(actor.level, 9);
+        assert_eq!(actor.max_hp, 211);
+        assert_eq!(actor.hp, 211);
+        assert_eq!(actor.max_mp, 187);
+        assert_eq!(actor.mp, 179);
+        assert_eq!(actor.position, Position::new(0x7008, 0x29f8, -0x1088));
+    }
+
+    #[test]
+    fn npc_info_reads_identity_and_position() {
+        let mut body = vec![0x16];
+        body.extend_from_slice(&0x1000_2c9bu32.to_le_bytes());
+        body.extend_from_slice(&0x000f_9063u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        for value in [0x79a8i32, 0x35a8, -0xe60, 0x2ef5] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let frame = crate::frame(0x16, &body[1..]).unwrap();
+        let WorldEvent::NpcInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(actor.object_id, 0x1000_2c9b);
+        assert!(actor.attackable);
+        assert_eq!(actor.position, Position::new(0x79a8, 0x35a8, -0xe60));
+        assert_eq!(actor.heading, 0x2ef5);
+    }
+
+    #[test]
+    fn system_message_from_live_frame() {
+        let frame = parse_hex("1700642e00000001000000040000009904000003000000");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::SystemMessage {
+                message_id: 46,
+                params: vec!["item:1177+3".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn system_message_numeric_params_from_live_frame() {
+        // id 35, count 1, тип 1 — 4-байтовое число 176.
+        let frame = parse_hex("130064230000000100000001000000b0000000");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::SystemMessage {
+                message_id: 35,
+                params: vec!["176".to_owned()],
+            }
+        );
+
+        // id 95, count 2, два числовых параметра 160 и 10.
+        let frame = parse_hex("1b00645f0000000200000001000000a0000000010000000a000000");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::SystemMessage {
+                message_id: 95,
+                params: vec!["160".to_owned(), "10".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn login_character_selection_from_live_frame() {
+        let frame = parse_hex(
+            "af021302000000780037005f004c0069007200610000007a0b030067006f00650061006e0072006f0063006b00730070006f0069006c000000c40d221352675010000000000100000004000000370000000100000000000000000000000000000000000000005cb2400000000000c4914050559c03e734d10c000000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004a9025102c054610290546103305461034054610d1f145102d40251000000000e08b25104bda1910c140231000000000000000002d40251000000000000000000000000052030000520300009103000071030000710300002f0000002b01000000000000a0090000480900004b09000000000000000000002b010000000000000000000003000000020000000200000000000000005cb2400000000000c4914000000000370000000000000000000000005000610077006e0000007a0b030067006f00650061006e0072006f0063006b00730070006f0069006c000000c40d22130000000000000000010000000200000026000000010000000000000000000000000000000000000000606a4000000000006067401c070000107c000000000000090000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cee25f100000000000000000cae25f10cce25f100000000000000000cee25f10000000000000000000000000000000000000000000000000000000000000000000000000060000000000000000000000a9010000cd01000000000000000000000600000000000000000000000000000003000000020000000000000000606a4000000000006067400000000026000000010000000000000000",
+        );
+        let LoginEvent::CharacterSelection { characters } = decode_login(&frame).unwrap() else {
+            panic!("ожидался список персонажей");
+        };
+        assert_eq!(characters.len(), 2);
+        assert_eq!(characters[0].slot, 0);
+        assert_eq!(characters[0].name, "x7_Lira");
+        assert_eq!(characters[0].object_id, 0x30b7a);
+        assert_eq!(characters[0].login_name, "goeanrockspoil");
+        assert_eq!(characters[1].slot, 1);
+        assert_eq!(characters[1].name, "Pawn");
+
+        // Сервер присылает список персонажей уже по игровому соединению,
+        // поэтому `decode_game` обязан вернуть его как шаг входа.
+        match decode_game(&frame).unwrap() {
+            ServerEvent::Login(LoginEvent::CharacterSelection { characters }) => {
+                assert_eq!(characters.len(), 2);
+                assert_eq!(characters[1].name, "Pawn");
+            }
+            other => panic!("ожидался список персонажей, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn game_stream_world_frame_stays_a_world_event() {
+        let mut body = Vec::new();
+        crate::put_utf16(&mut body, "Pawn");
+        body.extend_from_slice(&0x105f_e2c5u32.to_le_bytes());
+        let frame = crate::frame(0x15, &body).unwrap();
+        assert_eq!(
+            decode_game(&frame).unwrap(),
+            ServerEvent::World(WorldEvent::CharacterSelected {
+                name: "Pawn".to_owned(),
+                object_id: 0x105f_e2c5,
+            })
+        );
+    }
+
+    #[test]
+    fn character_selected_from_game_stream_sets_own_character() {
+        let mut body = Vec::new();
+        crate::put_utf16(&mut body, "Pawn");
+        body.extend_from_slice(&0x105f_e2c5u32.to_le_bytes());
+        let frame = crate::frame(0x15, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::CharacterSelected {
+                name: "Pawn".to_owned(),
+                object_id: 0x105f_e2c5,
+            }
+        );
+    }
+
+    #[test]
+    fn short_frame_is_an_error_not_a_panic() {
+        assert!(decode_world(&[0x05, 0x00, 0x03]).is_err());
+        assert!(decode_login(&[0xff, 0x00, 0x03, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unknown_opcode_is_preserved() {
+        let frame = parse_hex("0800fe0102030405");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::Unknown {
+                opcode: 0xFE,
+                frame,
+            }
+        );
+    }
+}

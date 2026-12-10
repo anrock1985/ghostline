@@ -28,6 +28,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -73,9 +74,10 @@ pub struct AutoLoginOptions {
     pub slot: u32,
     /// Отправлять `RequestServerLogin` самим probe.
     ///
-    /// С `0.1.211` кадр уходит после паузы `packet_delay_ms`, а не сразу по
-    /// `ServerList`: слишком ранний синтетический кадр клиент игнорирует
-    /// (`0.1.207`). Если `ServerList` приходит снова, попытка повторяется.
+    /// С `0.1.211` кадр уходит после паузы, а не сразу по `ServerList`:
+    /// слишком ранний синтетический кадр клиент игнорирует (`0.1.207`). Пауза
+    /// начинается с `initial_delay_ms` и удваивается на каждом повторном
+    /// `ServerList` до `packet_delay_ms`.
     pub synthetic_server_login: bool,
     /// Просить адаптер вызвать клиентский `RequestServerLogin`.
     ///
@@ -84,16 +86,27 @@ pub struct AutoLoginOptions {
     /// из расшифрованного `ServerList`.
     pub engine_server_login: bool,
     /// Отправлять `RequestServerList` самим probe, не дожидаясь клика
-    /// соглашения. Эксперимент: клиент показывает локальный экран соглашения,
-    /// и ранний `ServerList` может остаться незамеченным; повторные списки
-    /// обрабатываются как обычно.
-    pub synthetic_server_list: bool,
-    /// Задержка перед любым синтетическим кадром автовхода.
+    /// соглашения.
     ///
-    /// Клиент не отправляет шаг входа мгновенно. `CharacterSelected` через
-    /// 187 мс сервер отверг повторным списком (`0.1.208`), а кадр через 1.5 с
-    /// принят (`0.1.209`). Запас по умолчанию — 5 с, чтобы медленная машина
-    /// успела отрисовать экран и загрузиться.
+    /// Отдельного события «экран соглашения готов» клиент не публикует, поэтому
+    /// признаком служит ответ: `ServerList` приходит только на принятый кадр.
+    /// Первая попытка ждёт `initial_delay_ms`; если ответа нет, кадр
+    /// повторяется с удвоенной паузой. Если клиент получил список, но не
+    /// отреагировал на выбор сервера, `0x05` запрашивается снова.
+    pub synthetic_server_list: bool,
+    /// Пауза перед первой попыткой каждого шага автовхода.
+    ///
+    /// Быстрой машине достаточно нескольких сотен миллисекунд: кадр уходит
+    /// сразу после наблюдаемого события сервера. Если клиент не успел
+    /// отрисовать экран, сервер отвечает повторным списком, и следующая
+    /// попытка уходит с увеличенной паузой (см. [`Self::packet_delay_ms`]).
+    pub initial_delay_ms: u64,
+    /// Верхняя граница паузы и предел экспоненциального роста при повторах.
+    ///
+    /// `CharacterSelected` через 187 мс сервер отверг повторным списком
+    /// (`0.1.208`), а кадр через 1.5 с принят (`0.1.209`). Поэтому повторы
+    /// удваивают паузу, пока она не достигнет этого предела; на медленной
+    /// машине запас остаётся 5 с.
     pub packet_delay_ms: u64,
 }
 
@@ -105,6 +118,7 @@ impl Default for AutoLoginOptions {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 500,
             packet_delay_ms: 5000,
         }
     }
@@ -155,7 +169,16 @@ pub struct Options {
     /// `None` или пустая строка — экран входа остаётся человеку.
     pub auto_login_user: Option<String>,
     /// Пароль для клиентского `RequestAuthLogin`.
+    ///
+    /// Передаётся только для ручных прогонов: лаунчер использует
+    /// [`Self::auto_login_password_env`], чтобы пароль не попадал в командную
+    /// строку процесса.
     pub auto_login_password: Option<String>,
+    /// Имя переменной окружения с паролем автовхода.
+    ///
+    /// Так пароль не виден в списке процессов и не пишется в журнал запуска.
+    /// Значение аргумента `--auto-login-password` имеет приоритет.
+    pub auto_login_password_env: Option<String>,
     /// Третий параметр `RequestAuthLogin`: тип входа сохранённого аккаунта.
     pub auto_login_type: u32,
 }
@@ -164,6 +187,19 @@ impl Options {
     /// Путь дампа по умолчанию, если `--dump` не задан.
     pub fn default_dump(pid: u32) -> PathBuf {
         PathBuf::from(format!("ghostline-watch-{pid}.log"))
+    }
+
+    /// Пароль автовхода: явный аргумент важнее переменной окружения.
+    ///
+    /// Лаунчер передаёт пароль переменной окружения, поэтому он не попадает в
+    /// командную строку и журнал запуска. `--auto-login-password` остаётся для
+    /// ручных прогонов.
+    pub fn auto_login_password_value(&self) -> Option<String> {
+        if let Some(password) = &self.auto_login_password {
+            return Some(password.clone());
+        }
+        let name = self.auto_login_password_env.as_deref()?;
+        std::env::var(name).ok()
     }
 }
 
@@ -179,11 +215,19 @@ const ENTER_WORLD_FALLBACK: Duration = Duration::from_millis(5000);
 
 /// Сколько раз повторять `CharacterSelected`, если сервер вместо
 /// `CharSelected` присылает список персонажей снова.
-const MAX_CHARACTER_SELECT_ATTEMPTS: u8 = 2;
+///
+/// Паузы растут: 0.5, 1, 2 и 4 с. Первая попытка быстрая, а медленный клиент
+/// получает ещё несколько шансов; после четвёртой отправка прекращается.
+const MAX_CHARACTER_SELECT_ATTEMPTS: u8 = 4;
 
-/// Сколько раз отправлять синтетический `RequestServerLogin` на повторные
-/// `ServerList`. Клиент может не принять первый кадр, пока дорисовывает экран.
-const MAX_SERVER_LOGIN_ATTEMPTS: u8 = 3;
+/// Сколько раз отправлять `RequestServerLogin` на повторные `ServerList`.
+/// Клиент может не принять первый запрос, пока дорисовывает экран списка.
+const MAX_SERVER_LOGIN_ATTEMPTS: u8 = 4;
+
+/// Сколько раз отправлять синтетический `RequestServerList`, если сервер не
+/// ответил списком. Отсутствие ответа означает, что экран соглашения ещё не
+/// готов принять кадр; повтор идёт с удвоенной паузой.
+const MAX_SERVER_LIST_ATTEMPTS: u8 = 4;
 
 /// `EnterWorld` целевой сборки (`Engine.dll` SHA-256 `508974c7…232d`).
 ///
@@ -236,19 +280,28 @@ struct PendingFrame {
 
 /// Состояние сценария входа после `LoginOk`.
 ///
-/// Каждый шаг запускается наблюдаемым кадром, но уходит не сразу, а через
-/// `packet_delay_ms`: клиентские экраны и игровое соединение успевают
-/// подготовиться. Ранний `CharacterSelected` сервер отверг (`0.1.208`), кадр
-/// после паузы принят (`0.1.209`). Если человек опередил probe и отправил шаг
-/// сам, отложенный кадр отменяется, чтобы не дублировать запрос.
+/// Каждый шаг запускается наблюдаемым кадром, но уходит не сразу: первая
+/// попытка ждёт `initial_delay_ms`, повтор после отказа — вдвое дольше, до
+/// `packet_delay_ms`. Клиентские экраны и игровое соединение успевают
+/// подготовиться, а быстрая машина не платит фиксированные 5 с. Ранний
+/// `CharacterSelected` сервер отверг (`0.1.208`), кадр после паузы принят
+/// (`0.1.209`). Если человек опередил probe и отправил шаг сам, отложенный
+/// кадр отменяется, чтобы не дублировать запрос.
 #[derive(Debug, Clone)]
 struct AutoLogin {
     opts: AutoLoginOptions,
     login_ids: Option<(u32, u32)>,
     /// Клиент сам отправил `RequestServerList` после локального соглашения.
     client_requested_server_list: bool,
+    /// Сколько раз probe отправлял синтетический `RequestServerList`.
+    server_list_attempts: u8,
     /// Сколько раз probe отправлял `RequestServerLogin` в ответ на списки.
     server_login_attempts: u8,
+    /// Когда ушёл последний клиентский `RequestServerLogin`.
+    ///
+    /// Клиент отвечает своим `0x02` внутри вызова. Если ответа и игровых
+    /// кадров нет, экран не принял список и `0x05` повторяется.
+    server_login_sent_at: Option<Instant>,
     /// Человек сам выбрал сервер: синтетический запрос больше не нужен.
     client_selected_server: bool,
     selected_character: bool,
@@ -270,7 +323,9 @@ impl AutoLogin {
             opts,
             login_ids: None,
             client_requested_server_list: false,
+            server_list_attempts: 0,
             server_login_attempts: 0,
+            server_login_sent_at: None,
             client_selected_server: false,
             selected_character: false,
             pending: None,
@@ -281,24 +336,46 @@ impl AutoLogin {
         }
     }
 
-    /// Планирует синтетический кадр через общую паузу сценария.
-    fn schedule(&mut self, frame: AutoLoginFrame) {
+    /// Планирует повтор шага с экспоненциальной паузой.
+    ///
+    /// Номер попытки начинается с единицы: пауза равна `initial_delay_ms`,
+    /// затем удваивается на каждом повторе, пока не достигнет
+    /// [`AutoLoginOptions::packet_delay_ms`]. Медленный клиент получает больше
+    /// времени, быстрый не ждёт фиксированные 5 с на первой попытке.
+    fn schedule_retry(&mut self, attempt: u8, frame: AutoLoginFrame) {
+        self.schedule_after(self.retry_delay_ms(attempt), frame);
+    }
+
+    fn schedule_after(&mut self, delay_ms: u64, frame: AutoLoginFrame) {
         self.pending = Some(PendingFrame {
-            due: Instant::now() + Duration::from_millis(self.opts.packet_delay_ms),
+            due: Instant::now() + Duration::from_millis(delay_ms),
             frame,
         });
     }
 
+    /// Пауза перед попыткой `attempt` (нумерация с единицы).
+    fn retry_delay_ms(&self, attempt: u8) -> u64 {
+        let shift = attempt.saturating_sub(1).min(6);
+        self.opts
+            .initial_delay_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.opts.packet_delay_ms)
+    }
+
     /// Планирует автоматический вход через клиентский `RequestAuthLogin`.
     ///
-    /// Выполняется первым шагом сценария: до `LoginOk` других кадров нет, а
-    /// пауза `packet_delay_ms` даёт клиенту отрисовать экран входа.
+    /// Выполняется первым шагом сценария без паузы: готовность клиента
+    /// проверяет адаптер (живой `UNetworkHandler` и главное окно), поэтому
+    /// фиксированное ожидание экрана входа больше не нужно.
     fn schedule_auth_login(&mut self, user: &str, password: &str, login_type: u32) {
-        self.schedule(AutoLoginFrame::AuthLogin {
-            user: user.to_owned(),
-            password: password.to_owned(),
-            login_type,
-        });
+        self.schedule_after(
+            0,
+            AutoLoginFrame::AuthLogin {
+                user: user.to_owned(),
+                password: password.to_owned(),
+                login_type,
+            },
+        );
     }
 
     fn pending_opcode(&self) -> Option<u8> {
@@ -350,6 +427,11 @@ impl AutoLogin {
         let Some(opcode) = ghostline_proto::packet_opcode(raw) else {
             return Vec::new();
         };
+        // Любой игровой кадр означает, что клиент открыл соединение и принял
+        // выбор сервера: повторять список больше не нужно.
+        if stream == StreamKind::Game {
+            self.server_login_sent_at = None;
+        }
         match (stream, opcode) {
             (StreamKind::Login, 0x03) => self.on_login_ok(raw),
             (StreamKind::Login, 0x04) => self.on_server_list(raw),
@@ -367,15 +449,61 @@ impl AutoLogin {
         let id2 = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
         self.login_ids = Some((id1, id2));
         // Обычно `RequestServerList` отправляет клиент после локального экрана
-        // соглашения. Экспериментальный режим шлёт его сам probe, но только
-        // после паузы: ранний `ServerList` клиент может не показать.
+        // соглашения. Экспериментальный режим шлёт его сам probe.
+        //
+        // Готовность экрана соглашения защищённый UI отдельным событием не
+        // публикует, поэтому признаком служит ответ сервера: `ServerList`
+        // приходит только на принятый кадр. Первая попытка уходит через
+        // `initial_delay_ms`; если ответа нет, кадр повторяется с удвоенной
+        // паузой, пока не будет подтверждён.
         if self.opts.synthetic_server_list {
-            self.schedule(AutoLoginFrame::SendPacket {
-                stream: StreamKind::Login,
-                raw: login_request_frame(0x05, (id1, id2), self.opts.server_id),
-            });
+            self.schedule_retry(
+                1,
+                AutoLoginFrame::SendPacket {
+                    stream: StreamKind::Login,
+                    raw: login_request_frame(0x05, (id1, id2), self.opts.server_id),
+                },
+            );
         }
         Vec::new()
+    }
+
+    /// Планирует повтор синтетического `RequestServerList` после отправки.
+    ///
+    /// Сервер отвечает `ServerList` только на принятый кадр. Тишина означает,
+    /// что экран ещё не готов; повтор с удвоенной паузой даёт ему время, не
+    /// вводя фиксированные 5 с на успешном пути.
+    fn note_server_list_sent(&mut self) {
+        if !self.opts.synthetic_server_list || self.client_requested_server_list {
+            return;
+        }
+        self.server_list_attempts += 1;
+        if self.server_list_attempts >= MAX_SERVER_LIST_ATTEMPTS {
+            return;
+        }
+        let Some(ids) = self.login_ids else {
+            return;
+        };
+        // Номер следующей попытки: пауза удваивается относительно предыдущей.
+        self.schedule_retry(
+            self.server_list_attempts.saturating_add(1),
+            AutoLoginFrame::SendPacket {
+                stream: StreamKind::Login,
+                raw: login_request_frame(0x05, ids, self.opts.server_id),
+            },
+        );
+    }
+
+    /// Адаптер отправил запрос клиентского `RequestServerLogin`.
+    ///
+    /// Клиент отвечает собственным `0x02` прямо в вызове. Если ответа нет,
+    /// список серверов не был принят клиентом, и `RequestServerList`
+    /// повторяется ([`Self::arm_recovery_if_due`]).
+    fn note_server_login_sent(&mut self) {
+        if !self.opts.synthetic_server_list || self.client_selected_server {
+            return;
+        }
+        self.server_login_sent_at = Some(Instant::now());
     }
 
     /// Клиент отправил `RequestServerList 0x05`, то есть соглашение уже
@@ -385,7 +513,9 @@ impl AutoLogin {
             return false;
         }
         self.client_requested_server_list = true;
-        // Клиент запросил список сам: отложенный синтетический `0x05` не нужен.
+        // Клиент запросил список сам: отложенный синтетический `0x05` не нужен,
+        // а ожидание реакции на выбор сервера снимается.
+        self.server_login_sent_at = None;
         self.cancel_pending(0x05);
         true
     }
@@ -412,13 +542,18 @@ impl AutoLogin {
                 return Vec::new();
             };
             // Каждый `ServerList` — повод выбрать сервер. Повтор означает, что
-            // предыдущий запрос не дошёл, поэтому пробуем снова в пределах лимита.
+            // предыдущий запрос не дошёл, поэтому пробуем снова с увеличенной
+            // паузой: быстрый клиент отвечает на первую попытку, медленный
+            // получает запас на отрисовку списка.
             self.server_login_attempts += 1;
-            self.schedule(AutoLoginFrame::ServerLogin {
-                server_id: entry.id,
-                ip: entry.ip,
-                port: entry.port,
-            });
+            self.schedule_retry(
+                self.server_login_attempts,
+                AutoLoginFrame::ServerLogin {
+                    server_id: entry.id,
+                    ip: entry.ip,
+                    port: entry.port,
+                },
+            );
             return Vec::new();
         }
         if !self.opts.synthetic_server_login {
@@ -429,12 +564,15 @@ impl AutoLogin {
         };
         // Каждый `ServerList` — повод выбрать сервер. Повтор означает, что
         // предыдущая попытка не дошла (например, клиент ещё был на экране
-        // соглашения), поэтому пробуем снова в пределах лимита.
+        // соглашения), поэтому пробуем снова с увеличенной паузой.
         self.server_login_attempts += 1;
-        self.schedule(AutoLoginFrame::SendPacket {
-            stream: StreamKind::Login,
-            raw: login_request_frame(0x02, ids, self.opts.server_id),
-        });
+        self.schedule_retry(
+            self.server_login_attempts,
+            AutoLoginFrame::SendPacket {
+                stream: StreamKind::Login,
+                raw: login_request_frame(0x02, ids, self.opts.server_id),
+            },
+        );
         Vec::new()
     }
 
@@ -445,6 +583,7 @@ impl AutoLogin {
             return false;
         }
         self.client_selected_server = true;
+        self.server_login_sent_at = None;
         self.cancel_pending(0x02);
         self.cancel_pending_server_login();
         true
@@ -480,15 +619,70 @@ impl AutoLogin {
         }
         self.character_select_attempts += 1;
         self.selected_character = true;
-        self.schedule(AutoLoginFrame::SendPacket {
-            stream: StreamKind::Game,
-            raw: character_selected_frame(self.opts.slot),
-        });
+        // Первая попытка — короткая пауза; повтор после отвергнутого кадра
+        // удваивает её. Раннее отправление 0.1.208 (187 мс) сервер отверг, а
+        // среди повторов находится пауза, при которой кадр принят, как в
+        // прогоне 0.1.209 (1.5 с).
+        self.schedule_retry(
+            self.character_select_attempts,
+            AutoLoginFrame::SendPacket {
+                stream: StreamKind::Game,
+                raw: character_selected_frame(self.opts.slot),
+            },
+        );
         Vec::new()
+    }
+
+    /// Пауза, после которой клиент обязан был ответить на `RequestServerLogin`.
+    ///
+    /// Клиент отправляет `0x02` прямо в вызове, поэтому запас нужен только на
+    /// медленной машине. Значение растёт вместе с остальными повторами.
+    fn recovery_timeout_ms(&self) -> u64 {
+        self.retry_delay_ms(self.server_login_attempts.max(1))
+    }
+
+    /// Готовит повтор списка серверов, если клиент не принял предыдущий.
+    ///
+    /// Признак готовности экрана — реакция самого клиента: после
+    /// `RequestServerLogin` он сразу отправляет `0x02` и открывает игровое
+    /// соединение. Если ни ответа, ни игровых кадров нет, значит, экран ещё не
+    /// был готов принять список; `RequestServerList` повторяется в пределах
+    /// [`MAX_SERVER_LIST_ATTEMPTS`].
+    fn arm_recovery_if_due(&mut self, now: Instant) {
+        if self.pending.is_some() || self.client_selected_server || self.entered_world {
+            return;
+        }
+        let Some(sent_at) = self.server_login_sent_at else {
+            return;
+        };
+        if now.duration_since(sent_at) < Duration::from_millis(self.recovery_timeout_ms()) {
+            return;
+        }
+        self.server_login_sent_at = None;
+        if !self.opts.synthetic_server_list
+            || self.client_requested_server_list
+            || self.server_list_attempts >= MAX_SERVER_LIST_ATTEMPTS
+        {
+            return;
+        }
+        let Some(ids) = self.login_ids else {
+            return;
+        };
+        // Повтор идёт тем же путём, что и первые попытки: после отправки
+        // `note_server_list_sent` снова ждёт подтверждение и планирует
+        // следующий повтор.
+        self.schedule_retry(
+            self.server_list_attempts.saturating_add(1),
+            AutoLoginFrame::SendPacket {
+                stream: StreamKind::Login,
+                raw: login_request_frame(0x05, ids, self.opts.server_id),
+            },
+        );
     }
 
     /// Отдаёт отложенный кадр, когда истекла пауза сценария.
     fn frames_if_due(&mut self, now: Instant) -> Vec<AutoLoginFrame> {
+        self.arm_recovery_if_due(now);
         let Some(pending) = self.pending.as_ref() else {
             return Vec::new();
         };
@@ -501,7 +695,14 @@ impl AutoLogin {
 
     /// Когда будить цикл наблюдения ради отложенного кадра.
     fn next_pending_at(&self) -> Option<Instant> {
-        self.pending.as_ref().map(|pending| pending.due)
+        let pending = self.pending.as_ref().map(|pending| pending.due);
+        let recovery = self
+            .server_login_sent_at
+            .map(|sent_at| sent_at + Duration::from_millis(self.recovery_timeout_ms()));
+        match (pending, recovery) {
+            (Some(pending), Some(recovery)) => Some(pending.min(recovery)),
+            (pending, recovery) => pending.or(recovery),
+        }
     }
 
     /// Сервер прислал список персонажей повторно после отправленного выбора:
@@ -610,27 +811,6 @@ fn auto_login_event(
         }
         _ => format!("t={tick_ms} sent stream={stream:?} opcode={opcode:?}"),
     }
-}
-
-/// Позиция курсора на экране в момент действия человека.
-///
-/// Служит для измерения координат серверного списка: следующий комплект сможет
-/// нажать ту же точку сам, без ручного выбора сервера. На других платформах
-/// координат нет.
-#[cfg(windows)]
-fn cursor_screen_position() -> Option<(i32, i32)> {
-    use winapi::shared::windef::POINT;
-    use winapi::um::winuser::GetCursorPos;
-
-    let mut point = POINT { x: 0, y: 0 };
-    // SAFETY: `GetCursorPos` только записывает координаты в переданную структуру.
-    let ok = unsafe { GetCursorPos(&mut point) };
-    (ok != 0).then_some((point.x, point.y))
-}
-
-#[cfg(not(windows))]
-fn cursor_screen_position() -> Option<(i32, i32)> {
-    None
 }
 
 /// `RequestServerList` (`0x05`) или `RequestServerLogin` (`0x02`):
@@ -748,6 +928,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut auto_login = AutoLoginOptions::default();
     let mut auto_login_user: Option<String> = None;
     let mut auto_login_password: Option<String> = None;
+    let mut auto_login_password_env: Option<String> = None;
     let mut auto_login_type: u32 = 0;
 
     let rest: Vec<&String> = iter.collect();
@@ -862,12 +1043,28 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     .ok_or("--auto-login-password requires a value")?;
                 auto_login_password = Some((*val).clone());
             }
+            "--auto-login-password-env" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or("--auto-login-password-env requires a name")?;
+                auto_login_password_env = Some((*val).clone());
+            }
             "--auto-login-type" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--auto-login-type requires a value")?;
                 auto_login_type = val
                     .parse()
                     .map_err(|_| format!("invalid --auto-login-type: {val}"))?;
+            }
+            "--auto-login-initial-delay-ms" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or("--auto-login-initial-delay-ms requires a value")?;
+                auto_login.initial_delay_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-initial-delay-ms: {val}"))?;
             }
             "--auto-login-packet-delay-ms" => {
                 i += 1;
@@ -903,6 +1100,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         auto_login: auto_login_enabled.then_some(auto_login),
         auto_login_user,
         auto_login_password,
+        auto_login_password_env,
         auto_login_type,
     })
 }
@@ -1805,9 +2003,16 @@ pub fn run_watch<T: Transport>(
     // `LoginOk` → `ServerList` → `RequestServerLogin` продолжается без человека.
     if let Some(scenario) = auto_login.as_mut() {
         let user = opts.auto_login_user.as_deref().unwrap_or("");
-        let password = opts.auto_login_password.as_deref().unwrap_or("");
+        let password = opts.auto_login_password_value().unwrap_or_default();
+        if !user.is_empty() && password.is_empty() {
+            // Без пароля сервер отклонит вход; без этой строки причина
+            // выглядит как «клиент не отправил RequestAuthLogin».
+            eprintln!(
+                "auto_login: пароль пуст (--auto-login-password или переменная окружения не заданы)"
+            );
+        }
         if !user.is_empty() {
-            scenario.schedule_auth_login(user, password, opts.auto_login_type);
+            scenario.schedule_auth_login(user, &password, opts.auto_login_type);
         }
     }
     let mut next_send_attempt = start;
@@ -1835,12 +2040,24 @@ pub fn run_watch<T: Transport>(
             next_ping = Some(Instant::now() + Duration::from_millis(opts.ping_ms));
         }
 
-        // Отложенные синтетические кадры автовхода: каждый шаг уходит через
-        // общую паузу `packet_delay_ms`, чтобы клиент успел отрисовать экран.
+        // Отложенные кадры автовхода: первая попытка шага ждёт
+        // `initial_delay_ms`, повтор после ответа сервера — вдвое дольше, до
+        // `packet_delay_ms`.
         if let Some(scenario) = auto_login.as_mut() {
             let frames = scenario.frames_if_due(Instant::now());
             if !frames.is_empty() {
                 let scenario_opts = scenario.opts;
+                let sent_server_list = scenario_opts.synthetic_server_list
+                    && frames.iter().any(|frame| {
+                        matches!(
+                            frame,
+                            AutoLoginFrame::SendPacket { stream: StreamKind::Login, raw }
+                                if ghostline_proto::packet_opcode(raw) == Some(0x05)
+                        )
+                    });
+                let sent_server_login = frames
+                    .iter()
+                    .any(|frame| matches!(frame, AutoLoginFrame::ServerLogin { .. }));
                 if !send_auto_login_frames(
                     transport,
                     &mut stats,
@@ -1851,6 +2068,12 @@ pub fn run_watch<T: Transport>(
                     deadline,
                 ) {
                     break;
+                }
+                if sent_server_list {
+                    scenario.note_server_list_sent();
+                }
+                if sent_server_login {
+                    scenario.note_server_login_sent();
                 }
             }
         }
@@ -1952,16 +2175,13 @@ pub fn run_watch<T: Transport>(
                                                     ));
                                                 }
                                             }
-                                            // Человек выбрал сервер в клиенте;
-                                            // координаты курсора записываются для
-                                            // будущих экспериментов.
+                                            // Клиент принял вызов и сам отправил
+                                            // `RequestServerLogin`: это и есть
+                                            // подтверждение выбранного сервера.
                                             (StreamKind::Login, Some(0x02)) => {
                                                 if scenario.note_client_request_server_login() {
-                                                    let cursor = cursor_screen_position()
-                                                        .map(|(x, y)| format!(" cursor=({x},{y})"))
-                                                        .unwrap_or_default();
                                                     stats.auto_login_events.push(format!(
-                                                        "t={tick_ms} client sent RequestServerLogin (server selected by user){cursor}"
+                                                        "t={tick_ms} client sent RequestServerLogin (server request accepted)"
                                                     ));
                                                 }
                                             }
@@ -2197,7 +2417,23 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Монотонные миллисекунды от первого обращения — единая шкала для probe.
+/// Миллисекунды системного таймера.
+///
+/// На Windows это `GetTickCount64` — та же шкала, в которой адаптер заполняет
+/// `tick_ms` наблюдений, поэтому шаги сценария и кадры клиента в одном журнале
+/// сравнимы. На хосте (тесты) берётся монотонный счётчик от первого обращения.
+#[cfg(windows)]
+pub fn now_ms() -> u64 {
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: функция ядра без предусловий, доступна на всех поддерживаемых
+    // версиях Windows.
+    unsafe { GetTickCount64() }
+}
+
+/// Монотонные миллисекунды от первого обращения — шкала тестов на хосте.
+#[cfg(not(windows))]
 pub fn now_ms() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -2304,6 +2540,49 @@ mod tests {
 
     fn opts_example() -> Options {
         parse_args(&opts_example_owned()).unwrap()
+    }
+
+    #[test]
+    fn auto_login_password_prefers_explicit_argument_over_env_name() {
+        // Лаунчер передаёт имя переменной, ручной прогон — значение. Явный
+        // аргумент должен побеждать, иначе нельзя переопределить ini.
+        let args = [
+            "watch",
+            "--pid",
+            "4242",
+            "--auto-login",
+            "--auto-login-user",
+            "account",
+            "--auto-login-password",
+            "from-argument",
+            "--auto-login-password-env",
+            "GHOSTLINE_TEST_PASSWORD_ABSENT",
+        ]
+        .map(String::from)
+        .to_vec();
+        let opts = parse_args(&args).unwrap();
+        assert_eq!(
+            opts.auto_login_password_value().as_deref(),
+            Some("from-argument")
+        );
+    }
+
+    #[test]
+    fn auto_login_password_env_name_without_variable_is_none() {
+        let args = [
+            "watch",
+            "--pid",
+            "4242",
+            "--auto-login",
+            "--auto-login-user",
+            "account",
+            "--auto-login-password-env",
+            "GHOSTLINE_TEST_PASSWORD_ABSENT",
+        ]
+        .map(String::from)
+        .to_vec();
+        let opts = parse_args(&args).unwrap();
+        assert_eq!(opts.auto_login_password_value(), None);
     }
 
     /// Минимальный расшифрованный игровой кадр с заданным опкодом.
@@ -3095,6 +3374,7 @@ mod tests {
                 synthetic_server_login: false,
                 engine_server_login: false,
                 synthetic_server_list: false,
+                initial_delay_ms: 500,
                 packet_delay_ms: 5000
             })
         );
@@ -3139,6 +3419,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3241,6 +3522,7 @@ mod tests {
             synthetic_server_login: true,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3287,6 +3569,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: true,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3342,6 +3625,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: true,
             synthetic_server_list: false,
+            initial_delay_ms: 1500,
             packet_delay_ms: 1500,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3376,6 +3660,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: true,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3433,16 +3718,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_login_synthetic_server_list_is_delayed_and_cancelled_by_client() {
+    fn auto_login_synthetic_server_list_retries_until_server_list() {
         let mut scenario = AutoLogin::new(AutoLoginOptions {
             server_id: 7,
             slot: 3,
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: true,
-            packet_delay_ms: 1500,
+            initial_delay_ms: 500,
+            packet_delay_ms: 5000,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
+        let scheduled_at = Instant::now();
         assert!(scenario
             .on_packet(
                 StreamKind::Login,
@@ -3450,30 +3737,55 @@ mod tests {
                 &login_ok,
             )
             .is_empty());
-        // `RequestServerList` отложен на общую паузу.
+        // Первая попытка ждёт короткую `initial_delay_ms`, а не полный предел:
+        // экран соглашения обычно готов раньше, а ранний кадр 0.1.206 терялся.
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
-        let due = scenario.next_pending_at().expect("кадр запланирован");
+        let first_due = scenario.next_pending_at().expect("кадр запланирован");
+        assert!(first_due.duration_since(scheduled_at) >= Duration::from_millis(400));
         assert_eq!(
-            scenario.frames_if_due(due),
+            scenario.frames_if_due(first_due),
             vec![AutoLoginFrame::SendPacket {
                 stream: StreamKind::Login,
                 raw: login_request_frame(0x05, (0x1111_1111, 0x2222_2222), 7),
             }]
         );
 
+        // Сервер не ответил: сценарий планирует повтор с удвоенной паузой.
+        scenario.note_server_list_sent();
+        let retry_due = scenario.next_pending_at().expect("повтор запланирован");
+        assert_eq!(
+            scenario.frames_if_due(retry_due),
+            vec![AutoLoginFrame::SendPacket {
+                stream: StreamKind::Login,
+                raw: login_request_frame(0x05, (0x1111_1111, 0x2222_2222), 7),
+            }]
+        );
+
+        // Ответный `ServerList` подтверждает готовность и снимает повтор.
+        assert!(scenario
+            .on_packet(
+                StreamKind::Login,
+                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                &packet(0x04),
+            )
+            .is_empty());
+        assert!(scenario.frames_if_due(Instant::now()).is_empty());
+        assert!(scenario.next_pending_at().is_none());
+
         // Повторный LoginOk уже не перепланирует кадр: идентификаторы сессии
         // запомнены один раз.
         assert!(scenario.login_ids.is_some());
 
-        // Второй сценарий: клиент успел подтвердить соглашение сам, и
-        // отложенный синтетический `0x05` отменяется.
+        // Клиент успел подтвердить соглашение сам: отложенный синтетический
+        // `0x05` отменяется.
         let mut second = AutoLogin::new(AutoLoginOptions {
             server_id: 7,
             slot: 3,
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: true,
-            packet_delay_ms: 1500,
+            initial_delay_ms: 500,
+            packet_delay_ms: 5000,
         });
         assert!(second
             .on_packet(
@@ -3484,9 +3796,103 @@ mod tests {
             .is_empty());
         let due = second.next_pending_at().expect("кадр запланирован");
         assert!(second.note_client_request_server_list());
-        // Клиент сам запросил список: отложенный синтетический `0x05` снят.
         assert!(second.frames_if_due(due).is_empty());
         assert!(second.next_pending_at().is_none());
+    }
+
+    #[test]
+    fn auto_login_synthetic_server_list_stops_after_limit() {
+        let mut scenario = AutoLogin::new(AutoLoginOptions {
+            server_id: 7,
+            slot: 3,
+            synthetic_server_login: false,
+            engine_server_login: false,
+            synthetic_server_list: true,
+            initial_delay_ms: 0,
+            packet_delay_ms: 0,
+        });
+        let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
+        assert!(scenario
+            .on_packet(
+                StreamKind::Login,
+                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                &login_ok,
+            )
+            .is_empty());
+        // Каждая отправка без ответа планирует следующую, пока не исчерпан
+        // лимит: четыре попытки, затем сценарий ждёт человека или отказа.
+        for _ in 0..MAX_SERVER_LIST_ATTEMPTS {
+            let due = scenario.next_pending_at().expect("попытка запланирована");
+            assert_eq!(scenario.frames_if_due(due).len(), 1);
+            scenario.note_server_list_sent();
+        }
+        assert!(scenario.next_pending_at().is_none());
+    }
+
+    #[test]
+    fn auto_login_repeats_server_list_when_client_ignores_login() {
+        let mut scenario = AutoLogin::new(AutoLoginOptions {
+            server_id: 7,
+            slot: 3,
+            synthetic_server_login: false,
+            engine_server_login: true,
+            synthetic_server_list: true,
+            initial_delay_ms: 0,
+            packet_delay_ms: 0,
+        });
+        let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
+        let list = server_list_frame(&[(7, [0x0a, 0x00, 0x00, 0x01], 7779)]);
+        let auth_flags = ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM;
+
+        assert!(scenario
+            .on_packet(StreamKind::Login, auth_flags, &login_ok)
+            .is_empty());
+        assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
+        scenario.note_server_list_sent();
+
+        // Сервер принял `0x05` и ответил списком: сценарий просит клиента
+        // выбрать сервер.
+        assert!(scenario
+            .on_packet(StreamKind::Login, auth_flags, &list)
+            .is_empty());
+        assert_eq!(
+            scenario.frames_if_due(Instant::now()),
+            vec![AutoLoginFrame::ServerLogin {
+                server_id: 7,
+                ip: 0x0100_000a,
+                port: 7779,
+            }]
+        );
+        scenario.note_server_login_sent();
+
+        // Клиент не отреагировал на вызов: ни `0x02`, ни игровых кадров.
+        // Признак готовности экрана не подтверждён, поэтому `0x05` повторяется.
+        assert_eq!(
+            scenario.frames_if_due(Instant::now() + Duration::from_secs(1)),
+            vec![AutoLoginFrame::SendPacket {
+                stream: StreamKind::Login,
+                raw: login_request_frame(0x05, (0x1111_1111, 0x2222_2222), 7),
+            }]
+        );
+        scenario.note_server_list_sent();
+
+        // Повторный список и успешный ответ клиента снимают ожидание: через
+        // любое время новых `0x05` не будет.
+        assert!(scenario
+            .on_packet(StreamKind::Login, auth_flags, &list)
+            .is_empty());
+        assert_eq!(
+            scenario
+                .frames_if_due(Instant::now() + Duration::from_secs(1))
+                .len(),
+            1
+        );
+        scenario.note_server_login_sent();
+        assert!(scenario.note_client_request_server_login());
+        assert!(scenario
+            .frames_if_due(Instant::now() + Duration::from_secs(30))
+            .is_empty());
+        assert!(scenario.next_pending_at().is_none());
     }
 
     #[test]
@@ -3497,6 +3903,7 @@ mod tests {
             synthetic_server_login: true,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
@@ -3553,6 +3960,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         assert!(
@@ -3594,6 +4002,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
         // Первый список: отправка запланирована.
@@ -3608,25 +4017,29 @@ mod tests {
                 .len(),
             1
         );
-        // Сервер не принял выбор и прислал список снова: ровно одна повторная
-        // попытка, затем отправка прекращается.
+        // Сервер не принял выбор и прислал список снова: каждая следующая
+        // попытка планируется, пока не исчерпан лимит.
+        for _ in 1..MAX_CHARACTER_SELECT_ATTEMPTS {
+            assert!(
+                scenario
+                    .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
+                    .is_empty()
+            );
+            assert!(scenario.character_selection_rejected());
+            assert_eq!(
+                scenario
+                    .frames_if_due(Instant::now())
+                    .len(),
+                1
+            );
+        }
+        // Лимит исчерпан: повторный список больше не планирует отправку.
         assert!(
             scenario
                 .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
                 .is_empty()
         );
         assert!(scenario.character_selection_rejected());
-        assert_eq!(
-            scenario
-                .frames_if_due(Instant::now())
-                .len(),
-            1
-        );
-        assert!(
-            scenario
-                .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
-                .is_empty()
-        );
         assert!(
             scenario
                 .frames_if_due(Instant::now())
@@ -3642,6 +4055,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 1500,
             packet_delay_ms: 1500,
         });
         assert!(
@@ -3748,6 +4162,7 @@ mod tests {
             synthetic_server_login: false,
             engine_server_login: false,
             synthetic_server_list: false,
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
         });
 
@@ -3762,7 +4177,7 @@ mod tests {
             "auto_login: sent=1 engine_requests=0 acks=0 ack_errors=0 entered_world=true"
         ));
         assert!(summary.contains("client sent RequestServerList (agreement confirmed)"));
-        assert!(summary.contains("client sent RequestServerLogin (server selected by user)"));
+        assert!(summary.contains("client sent RequestServerLogin (server request accepted)"));
         assert!(summary.contains("CharSelectionInfo -> CharacterSelected(slot=3)"));
         assert!(!summary.contains("CharSelectionInfo repeated"));
         assert!(summary.contains("client sent EnterWorld"));
@@ -3771,6 +4186,7 @@ mod tests {
     #[test]
     fn auto_login_schedules_auth_login_first_step() {
         let mut scenario = AutoLogin::new(AutoLoginOptions {
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
             ..AutoLoginOptions::default()
         });
@@ -3794,6 +4210,7 @@ mod tests {
     #[test]
     fn auto_login_cancels_pending_auth_login_when_client_logs_in() {
         let mut scenario = AutoLogin::new(AutoLoginOptions {
+            initial_delay_ms: 0,
             packet_delay_ms: 0,
             ..AutoLoginOptions::default()
         });

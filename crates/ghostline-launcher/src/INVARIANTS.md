@@ -6,7 +6,7 @@
 
 | ID | Инвариант |
 |---|---|
-| [INV-GL-25](#inv-gl-25) | Лаунчер определяет рабочий каталог по расположению своего файла: `ghostline.ini` читается оттуда же, а журнал каждого прогона пишется отдельным файлом `logs/run-<дата-время>.log`. Дамп наблюдателя сохраняется как `logs/watch-<дата-время>.log`, лог адаптера — `logs/ghostline-adapter-<PID-l2>.log` ([INV-GL-28](../../ghostline-adapter/src/INVARIANTS.md#inv-gl-28)). Окно не закрывается до вывода итога. В игре ничего не меняется: наблюдение только читает поток ([INV-GL-24](../../ghostline-probe/src/INVARIANTS.md#inv-gl-24)). |
+| [INV-GL-25](#inv-gl-25) | Лаунчер определяет рабочий каталог по расположению своего файла: `ghostline.ini` читается оттуда же, а журнал каждого прогона пишется отдельным файлом `logs/run-<дата-время>.log`. Дамп наблюдателя сохраняется как `logs/watch-<дата-время>.log`, лог адаптера — `logs/ghostline-adapter-<PID-l2>.log` ([INV-GL-28](../../ghostline-adapter/src/INVARIANTS.md#inv-gl-28)). Окно не закрывается до вывода итога. В игре ничего не меняется: наблюдение только читает поток ([INV-GL-24](../../ghostline-probe/src/INVARIANTS.md#inv-gl-24)). В журнал не попадают реквизиты: значения `--auto-login-user` и `--auto-login-password` заменяются на `***`, а пароль передаётся probe переменной окружения `GHOSTLINE_AUTO_LOGIN_PASSWORD`. |
 
 ## INV-GL-30
 
