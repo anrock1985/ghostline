@@ -39,7 +39,8 @@ use super::events::{CommandQueue, ObservedPacket, PacketRing, SendCommand};
 use super::imports::{ImageMemory, find_import_slot, find_import_slot_by_value, import_slots};
 use super::packet;
 use super::rtti::{
-    SocketClass, SocketVtables, image_size_from_headers, resolve_socket_classes,
+    SocketClass, SocketVtables, enumerate_rtti_names, image_size_from_headers,
+    resolve_socket_classes,
 };
 use super::scanner::{ScanResult, learn_signature_from_backward_scan};
 use super::signature_cache::SignatureCache;
@@ -243,6 +244,7 @@ pub const MEM_COMMIT: u32 = 0x1000;
 /// Memory protection constants for VirtualQuery
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE_: u32 = 0x04;
+pub const PAGE_WRITECOPY: u32 = 0x08;
 pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -580,6 +582,10 @@ static SEND_PUMP_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Сообщение, которым IPC-поток будит окно для drain очереди отправки.
 const WM_GHOSTLINE_SEND: u32 = 0x8000 + 0x100;
+/// Сообщение, которым IPC-поток просит игровой поток вызвать `RequestServerLogin`.
+const WM_GHOSTLINE_LOGIN: u32 = 0x8000 + 0x101;
+/// Сообщение, которым IPC-поток просит игровой поток вызвать `RequestAuthLogin`.
+const WM_GHOSTLINE_AUTH_LOGIN: u32 = 0x8000 + 0x102;
 const GWL_WNDPROC: i32 = -4;
 
 /// Сколько команд отправки исполнять за один заход в оконную процедуру.
@@ -815,6 +821,1622 @@ fn body_probe_detour(_index: usize) -> usize {
     0
 }
 
+// ============================================================================
+// Диагностика выбора сервера: `UNetworkHandler::RequestServerLogin`
+// ============================================================================
+
+/// `this` объекта `UNetworkHandler`, снятый с первого же пакета в
+/// `AddNetworkQueue`.
+///
+/// Клиент вызывает выбор сервера как метод этого объекта, а не как свободную
+/// функцию: без `this` будущий автовход не сможет повторить его вызов из
+/// игрового потока. Значение нужно и для чтения полей объекта при разборе
+/// журнала.
+static UNETWORKHANDLER_THIS: AtomicU32 = AtomicU32::new(0);
+
+/// Трамплины диагностических хуков выбора сервера.
+static SERVER_LOGIN_ORIG: AtomicUsize = AtomicUsize::new(0);
+static NETWORK_QUEUE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static AUTH_SELECT_SUCCESS_ORIG: AtomicUsize = AtomicUsize::new(0);
+/// Трамплин и счётчик хука `UNetworkHandler::RequestAuthLogin`.
+///
+/// Аргументы первого живого вызова показывают, откуда клиент берёт логин и
+/// пароль сохранённого аккаунта и что значит третий параметр. Это исходные
+/// данные для собственного вызова входа.
+static AUTH_LOGIN_ORIG: AtomicUsize = AtomicUsize::new(0);
+static AUTH_LOGIN_HITS: AtomicU32 = AtomicU32::new(0);
+/// Адрес тела `UNetworkHandler::RequestAuthLogin`, разрешённый по экспорту.
+///
+/// Вызывается напрямую из игрового потока для автоматического входа: метод сам
+/// копирует реквизиты, открывает auth-соединение и запускает GameGuard.
+static AUTH_LOGIN_BODY_ADDR: AtomicU32 = AtomicU32::new(0);
+/// Запрос на клиентский `RequestAuthLogin`, ждущий игрового потока.
+///
+/// Реквизиты хранятся строками: тело принимает указатели на UTF-16, буферы
+/// живут на стеке `WndProc` и освобождаются после вызова.
+static AUTH_LOGIN_REQUEST: Mutex<Option<AuthLoginRequest>> = Mutex::new(None);
+
+/// `this` объекта `UGameEngine`, снятый при подтверждении выбора сервера
+/// (`OnAuthServerSelectSuccess`).
+///
+/// Значение показывает, что клиент действительно обработал `PlayOk` и перешёл
+/// к игровому соединению, а не проигнорировал его из-за невыставленного
+/// состояния выбора.
+static GAME_ENGINE_THIS: AtomicU32 = AtomicU32::new(0);
+
+/// Адрес тела `UNetworkHandler::GetServerID`, разрешённый по экспорту.
+///
+/// Нужен только для чтения текущего выбранного сервера из детура: значение
+/// показывает, успел ли клиент выставить выбор до отправки запроса.
+static GET_SERVER_ID_ADDR: AtomicU32 = AtomicU32::new(0);
+
+/// Сколько попаданий подробно логировать. Дальше счётчик растёт молча, чтобы
+/// ручной выбор не засорил журнал.
+const SERVER_SELECT_LOG_HITS: u32 = 8;
+/// Сколько слов стека печатать от адреса возврата.
+const SERVER_SELECT_STACK_WORDS: usize = 24;
+/// Сколько байт `L2ParamStack` и объекта `UNetworkHandler` печатать.
+const SERVER_SELECT_PARAM_DUMP: usize = 0x80;
+const SERVER_SELECT_OBJECT_DUMP: usize = 0x100;
+/// Сколько байт буфера параметров, на который ссылается `L2ParamStack`, печатать.
+///
+/// В `0.1.214` выяснилось, что сам объект `L2ParamStack` — тонкая обёртка
+/// (`0x10` байт), а значения лежат в отдельном буфере. Без его дампа нельзя
+/// собрать такой же стек для автоматического вызова.
+const SERVER_SELECT_PARAM_BUFFER_DUMP: usize = 0x40;
+/// Сколько байт кода функции извлечения параметра печатать.
+const SERVER_SELECT_POP_CODE_DUMP: usize = 0x40;
+
+/// Глобальная ячейка с указателем на функцию извлечения параметра.
+///
+/// Тело `RequestServerLogin` читает указатель инструкцией `mov edi,[abs]` и
+/// вызывает его с `ecx = &L2ParamStack`. Ячейка находится разбором головы
+/// тела при установке хука: RVA у разных сборок может отличаться.
+static SERVER_LOGIN_POP_GLOBAL: AtomicU32 = AtomicU32::new(0);
+/// Ячейки, куда тело складывает извлечённые значения (`mov [abs],eax`).
+///
+/// По ним видно, что именно клиент достал из стека при ручном выборе сервера:
+/// `serverId`, адрес и порт сервера.
+static SERVER_LOGIN_VALUE_GLOBALS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Адрес vtable живого объекта `UNetworkHandler` в памяти процесса.
+///
+/// Клиент хранит его первым полем объекта. По этому значению объект ищется в
+/// куче, чтобы автоматический вызов не зависел от ручного щелчка.
+static UNETWORKHANDLER_VTABLE_VA: AtomicU32 = AtomicU32::new(0);
+/// Вторая vtable класса `UNetworkHandler` (вторая база, RTTI).
+///
+/// Живой объект держит её указатель в поле `+0x34`. Проверка обоих указателей
+/// отсекает ложные совпадения сканера: адрес vtable встречается в памяти и сам
+/// по себе, без объекта.
+static UNETWORKHANDLER_SECONDARY_VTABLE_VA: AtomicU32 = AtomicU32::new(0);
+/// Ячейка vtable со слотом `RequestServerLogin` (`vtable + slot`).
+///
+/// Вызов идёт через неё, а не через адрес тела: в ячейке стоит либо исходный
+/// thunk, либо наш детур, который сначала пишет снимок аргументов.
+static SERVER_LOGIN_SLOT_ADDR: AtomicU32 = AtomicU32::new(0);
+
+/// Запрос на клиентский `RequestServerLogin`, ждущий игрового потока.
+///
+/// IPC-поток только кладёт запрос и будит окно; сам вызов делает `WndProc`
+/// (`INV-GL-11`). Одновременно допускается один запрос: повторный выбор сервера
+/// не должен наложиться на предыдущий.
+static SERVER_LOGIN_REQUEST: Mutex<Option<ServerLoginRequest>> = Mutex::new(None);
+/// Сколько байт объекта читать при проверке кандидата в `UNetworkHandler`.
+const SERVER_LOGIN_HANDLER_HEAD: usize = 0x40;
+/// Поле `+0x34` — указатель второй vtable; смещение подтверждено прогонами
+/// `0.1.214` и `0.1.215` (объект ручного вызова).
+const SERVER_LOGIN_SECONDARY_VTABLE_OFFSET: usize = 0x34;
+/// Поле `+0x04` — константа конструктора (`0x2b62` в обоих прогонах).
+const SERVER_LOGIN_HANDLER_MARKER_OFFSET: usize = 0x04;
+const SERVER_LOGIN_HANDLER_MARKER: u32 = 0x2b62;
+/// Раскладка `L2ParamStack` из прогона `0.1.215`:
+/// `buffer`, `used`, `count`, `kinds` (по `0x10` байт).
+///
+/// Стек собирается на стеке игрового потока: значения `serverId`, `ip`, `port`
+/// лежат подряд в буфере, ровно как их кладёт окно выбора сервера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServerLoginRequest {
+    server_id: u32,
+    ip: u32,
+    port: u32,
+}
+
+/// Реквизиты автоматического входа для `UNetworkHandler::RequestAuthLogin`.
+///
+/// Метод объявлен как `int(unsigned short* user, unsigned short* password, int)`,
+/// поэтому строки конвертируются в UTF-16 уже в игровом потоке.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthLoginRequest {
+    user: String,
+    password: String,
+    login_type: u32,
+}
+
+/// Структура аргумента `RequestServerLogin(L2ParamStack&)`.
+///
+/// Значения `used = 0`, `count = 3`, `kinds = 0x0b` сняты с живого вызова
+/// (`0.1.215`); менять их нельзя — тело разбирает стек по этим полям.
+#[repr(C)]
+struct L2ParamStack {
+    buffer: *const u32,
+    used: u32,
+    count: u32,
+    kinds: u32,
+}
+/// Выполнен ли поиск экземпляров на ранней стадии (появился auth-сокет).
+static UNH_SCAN_LOGIN_DONE: AtomicBool = AtomicBool::new(false);
+/// Запрошен ли повторный поиск после первого вызова `RequestServerLogin`.
+static UNH_SCAN_HIT_PENDING: AtomicBool = AtomicBool::new(false);
+static UNH_SCAN_HIT_DONE: AtomicBool = AtomicBool::new(false);
+
+static SERVER_LOGIN_HITS: AtomicU32 = AtomicU32::new(0);
+static NETWORK_QUEUE_HITS: AtomicU32 = AtomicU32::new(0);
+static AUTH_SELECT_SUCCESS_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// Таблица «RVA тела экспорта → декорированное имя» для расшифровки кадров.
+///
+/// Строится один раз при установке. Ключ — адрес **тела** после разворота
+/// thunk: экспорт указывает на короткий `jmp`, и без разворота кадр стека
+/// получал имя соседнего экспорта со смещением в сотни килобайт.
+static EXPORT_BODY_TABLE: OnceLock<Vec<(u32, String)>> = OnceLock::new();
+
+/// Ключевые слова экрана входа для отбора экспортов.
+///
+/// Список намеренно узкий: `Server`, `Wnd`, `Net` и `User` давали сотни
+/// совпадений и обрезали вывод на середине, так что нужные имена терялись.
+const LOGIN_KEYWORDS: [&str; 6] = ["Auth", "Login", "Account", "Password", "Connect", "Socket"];
+
+/// База и размер образа `l2.exe` в памяти.
+///
+/// PE-заголовки основного модуля протектор может стереть, поэтому размер
+/// берётся из карты памяти ([`module_image_size`]) и запоминается: разбор
+/// кадров стека должен быть дешёвым и не ходить в `VirtualQuery` на каждый
+/// адрес.
+static L2_IMAGE_BASE: AtomicU32 = AtomicU32::new(0);
+static L2_IMAGE_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// Строит таблицу имён экспортов `Engine.dll` и снимает диагностику входа.
+fn build_export_name_table(base: u32) {
+    let image = ProcessImage { base };
+    let entries = crate::hook::exports::export_entries(&image);
+    let count = entries.len();
+
+    let mut bodies: Vec<(u32, String)> = entries
+        .iter()
+        .map(|entry| {
+            let body = crate::hook::exports::follow_export_thunk(
+                &image,
+                entry.function_rva,
+                ENGINE_IMAGE_SIZE,
+            );
+            (body, entry.name.clone())
+        })
+        .collect();
+    bodies.sort_by_key(|(rva, _)| *rva);
+    bodies.dedup_by_key(|(rva, _)| *rva);
+
+    log_login_exports("engine", base, &entries, &image, ENGINE_IMAGE_SIZE);
+    log_login_bodies("engine", base, &entries, &image, ENGINE_IMAGE_SIZE);
+    let _ = EXPORT_BODY_TABLE.set(bodies);
+
+    // `l2.exe` — основной модуль игры: экран входа и список сохранённых
+    // аккаунтов живут в нём. Чтение идёт через `ReadProcessMemory`
+    // (`ProcessImage`), а не побайтовым копированием: скан не должен падать на
+    // закрытой странице.
+    let l2_base = l2_exe_base();
+    if l2_base != 0 && l2_base != base {
+        let l2_image = ProcessImage { base: l2_base };
+        let l2_entries = crate::hook::exports::export_entries(&l2_image);
+        let l2_size = image_size_from_headers(&l2_image)
+            .or_else(|| module_image_size(l2_base))
+            .unwrap_or(0);
+        L2_IMAGE_BASE.store(l2_base, Ordering::SeqCst);
+        L2_IMAGE_SIZE.store(l2_size, Ordering::SeqCst);
+        if l2_size != 0 {
+            log_login_exports("l2.exe", l2_base, &l2_entries, &l2_image, l2_size);
+        } else {
+            diag::log_line("exports[l2.exe]: размер образа не определён");
+        }
+
+        let engine_image = RttiProcessImage { base };
+        let engine_size = image_size_from_headers(&engine_image).unwrap_or(ENGINE_IMAGE_SIZE);
+        log_keyword_rtti("engine", &engine_image, engine_size);
+        if l2_size == 0 {
+            diag::log_line("rtti[l2.exe]: размер образа не определён");
+        } else {
+            diag::log_line(&format!(
+                "rtti[l2.exe]: размер образа из карты памяти = 0x{l2_size:x}"
+            ));
+            log_keyword_rtti("l2.exe", &l2_image, l2_size);
+        }
+    }
+
+    diag::log_line(&format!(
+        "engine_hook: export name table built, {count} entries"
+    ));
+}
+
+/// Печатает экспорты экрана входа: имя, RVA thunk и RVA тела.
+///
+/// Тело печатается рядом с thunk, потому что имя нужно привязывать к кадру
+/// стека: кадр всегда лежит в теле, а не в thunk'е.
+fn log_login_exports(
+    label: &str,
+    base: u32,
+    entries: &[crate::hook::exports::ExportEntry],
+    image: &impl ImageMemory,
+    image_size: u32,
+) {
+    const LIMIT: usize = 600;
+    let mut printed = 0_usize;
+    for entry in entries {
+        if !LOGIN_KEYWORDS
+            .iter()
+            .any(|keyword| entry.name.contains(keyword))
+        {
+            continue;
+        }
+        let body =
+            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        diag::log_line(&format!(
+            "exports[{label}]: name={} thunk=0x{:x} body=0x{body:x} va=0x{:08x}",
+            entry.name,
+            entry.function_rva,
+            base.wrapping_add(body)
+        ));
+        printed += 1;
+        if printed >= LIMIT {
+            diag::log_line(&format!("exports[{label}]: достигнут лимит {LIMIT}"));
+            break;
+        }
+    }
+    diag::log_line(&format!(
+        "exports[{label}]: всего экспортов={}, совпадений по словам входа={printed}",
+        entries.len()
+    ));
+}
+
+/// Печатает головы тел функций, участвующих во входе.
+///
+/// По ним разбирается, какие поля объекта читает вход: в прогоне `0.1.217`
+/// тело функции входа было видно только с адреса возврата, а `GetUserAccount`
+/// и `GetUserPassword` показывают, где клиент хранит реквизиты сохранённого
+/// аккаунта.
+fn log_login_bodies(
+    label: &str,
+    base: u32,
+    entries: &[crate::hook::exports::ExportEntry],
+    image: &impl ImageMemory,
+    image_size: u32,
+) {
+    const NEEDLES: [&str; 6] = [
+        "RequestAuthLogin@UNetworkHandler",
+        "GetUserAccount@UNetworkHandler",
+        "GetUserPassword@UNetworkHandler",
+        "AuthReconnect@UNetworkHandler",
+        "RequestGGAuth@UNetworkHandler",
+        "??0CAuthSocket@@",
+    ];
+    const HEAD: usize = 0x60;
+    for needle in NEEDLES {
+        let Some(entry) = entries.iter().find(|entry| entry.name.contains(needle)) else {
+            diag::log_line(&format!("login_body[{label}]: {needle} не найден"));
+            continue;
+        };
+        let body =
+            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        diag::log_line(&format!(
+            "login_body[{label}]: {} body=0x{body:x} va=0x{:08x}",
+            entry.name,
+            base.wrapping_add(body)
+        ));
+        log_hex_block(
+            &format!("login_body[{label}]:   code"),
+            base.wrapping_add(body) as usize,
+            HEAD,
+        );
+    }
+
+    // Метод соединения `CAuthSocket` называется по-разному в сборках, поэтому
+    // ищется по двум подстрокам одновременно. Совпадений бывает несколько
+    // (`Connect`, `ConnectFailed`, `ConnectSuccess`), печатаются все: по коду
+    // видно, какой из них действительно открывает соединение.
+    let mut connect_printed = 0_usize;
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.name.contains("Connect") && entry.name.contains("CAuthSocket"))
+    {
+        let body =
+            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        diag::log_line(&format!(
+            "login_body[{label}]: {} body=0x{body:x} va=0x{:08x}",
+            entry.name,
+            base.wrapping_add(body)
+        ));
+        log_hex_block(
+            &format!("login_body[{label}]:   connect-code"),
+            base.wrapping_add(body) as usize,
+            HEAD,
+        );
+        connect_printed += 1;
+        if connect_printed >= 6 {
+            break;
+        }
+    }
+    if connect_printed == 0 {
+        diag::log_line(&format!(
+            "login_body[{label}]: Connect@CAuthSocket не найден"
+        ));
+    }
+}
+
+/// Печатает RTTI-имена классов, относящиеся к экрану входа и сети.
+fn log_keyword_rtti(label: &str, image: &impl ImageMemory, size: u32) {
+    const KEYWORDS: [&str; 12] = [
+        "Login", "Auth", "Account", "Connect", "Socket", "Server", "Wnd", "Window", "Net",
+        "User", "Password", "Guard",
+    ];
+    const LIMIT: usize = 500;
+    let names = enumerate_rtti_names(image, size);
+    let total = names.len();
+    let mut printed = 0_usize;
+    for name in &names {
+        if !KEYWORDS.iter().any(|keyword| name.contains(keyword)) {
+            continue;
+        }
+        diag::log_line(&format!("rtti[{label}]: {name}"));
+        printed += 1;
+        if printed >= LIMIT {
+            diag::log_line(&format!("rtti[{label}]: достигнут лимит {LIMIT}"));
+            break;
+        }
+    }
+    diag::log_line(&format!(
+        "rtti[{label}]: всего классов={total}, совпадений по словам={printed}"
+    ));
+}
+
+/// Печатает слоты vtable класса с именами ближайших тел экспортов.
+///
+/// Слот `Connect` у `CAuthSocket` — штатная точка открытия auth-соединения.
+/// Имена нужны, чтобы следующий комплект поставил хук на конкретный слот, а не
+/// искал метод перебором.
+#[cfg(target_arch = "x86")]
+fn log_vtable_methods(base: u32, label: &str, vtable_rva: u32, link_slot_va: u32) {
+    const MAX_SLOTS: usize = 120;
+    const MAX_OFFSET: u32 = 0x8000;
+    const MAX_PRINTED: usize = 80;
+    let image = ProcessImage { base };
+    let vtable_va = base.wrapping_add(vtable_rva);
+    let mut printed = 0_usize;
+    for slot in 0..MAX_SLOTS {
+        let offset = (slot * 4) as u32;
+        let slot_addr = vtable_va.wrapping_add(offset) as usize;
+        let Some(value) = read_u32_checked(slot_addr) else {
+            break;
+        };
+        if value < base || value.wrapping_sub(base) >= ENGINE_IMAGE_SIZE {
+            continue;
+        }
+        let body = crate::hook::exports::follow_export_thunk(
+            &image,
+            value.wrapping_sub(base),
+            ENGINE_IMAGE_SIZE,
+        );
+        let Some((name, distance)) = nearest_export_body(body) else {
+            continue;
+        };
+        if distance > MAX_OFFSET {
+            continue;
+        }
+        // Метод, который сам вызывает `connect`, — кандидат на
+        // `CAuthSocket::Connect`. Адрес слота импорта передаётся снаружи, потому
+        // что проба ставится на тот же слот.
+        let marker = if link_slot_va != 0
+            && body_calls_absolute_slot(base.wrapping_add(body), link_slot_va)
+        {
+            " calls_connect=true"
+        } else {
+            ""
+        };
+        diag::log_line(&format!(
+            "vtable[{label}]: slot=+0x{offset:x} va=0x{value:08x} body=0x{body:x} \
+             name={name}{marker}"
+        ));
+        printed += 1;
+        if printed >= MAX_PRINTED {
+            break;
+        }
+    }
+    diag::log_line(&format!("vtable[{label}]: подписано слотов={printed}"));
+}
+
+/// Ищет в начале кода метода `call dword ptr [slot_va]` (`FF 15 imm32`).
+///
+/// Так выглядит вызов импорта `ws2_32!connect` из тела `Engine.dll`: клиент
+/// вызывает его через свою IAT. Совпадение означает, что метод открывает
+/// соединение, то есть это и есть `CAuthSocket::Connect`.
+#[cfg(target_arch = "x86")]
+fn body_calls_absolute_slot(body_va: u32, slot_va: u32) -> bool {
+    const WINDOW: usize = 0x400;
+    let address = body_va as usize;
+    if !range_is_readable(address, WINDOW) {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, WINDOW) };
+    let needle = slot_va.to_le_bytes();
+    let mut index = 0_usize;
+    while index + 6 <= WINDOW {
+        if bytes[index] == 0xff
+            && bytes[index + 1] == 0x15
+            && bytes[index + 2..index + 6] == needle
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Ближайшее тело экспорта ниже `rva`: имя и смещение внутри тела.
+///
+/// `None` — таблица ещё не построена или адрес ниже первого тела. Смещение
+/// возвращается и при точном совпадении (ноль), чтобы вызывающий код не
+/// сравнивал строки.
+fn nearest_export_body(rva: u32) -> Option<(&'static str, u32)> {
+    let table = EXPORT_BODY_TABLE.get()?;
+    match table.binary_search_by_key(&rva, |(start, _)| *start) {
+        Ok(index) => Some((table[index].1.as_str(), 0)),
+        Err(0) => None,
+        Err(index) => {
+            let (start, name) = &table[index - 1];
+            Some((name.as_str(), rva.saturating_sub(*start)))
+        }
+    }
+}
+
+/// Имя функции, внутри которой лежит `rva`, по ближайшему телу экспорта.
+///
+/// Это приближение: смежные экспорты не задают границы тел. Поэтому рядом
+/// печатается смещение от начала тела — по нему видно, попали ли мы внутрь
+/// правдоподобной функции или в чужой хвост.
+#[cfg(target_arch = "x86")]
+fn describe_rva(rva: u32) -> String {
+    if rva == 0 {
+        return "-".to_string();
+    }
+    if !(0x1000..ENGINE_IMAGE_SIZE).contains(&rva) {
+        return format!("outside-engine(0x{rva:08x})");
+    }
+    match nearest_export_body(rva) {
+        Some((name, 0)) => name.to_string(),
+        Some((name, offset)) => format!("{name}+0x{offset:x}"),
+        None => format!("rva=0x{rva:x}"),
+    }
+}
+
+/// Печатает hex-дамп до `max` байт, не выходя за читаемый регион.
+#[cfg(target_arch = "x86")]
+fn log_hex_block(label: &str, addr: usize, max: usize) {
+    if addr == 0 {
+        diag::log_line(&format!("{label}: addr=0, dump skipped"));
+        return;
+    }
+    let available = readable_region_end(addr)
+        .map(|end| end.saturating_sub(addr))
+        .unwrap_or(0)
+        .min(max);
+    if available < 4 || !range_is_readable(addr, available) {
+        diag::log_line(&format!("{label}: 0x{addr:08x} unreadable"));
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, available) };
+    for (line, chunk) in bytes.chunks(16).enumerate() {
+        let hex: String = chunk
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = chunk
+            .iter()
+            .map(|&byte| {
+                if (0x20..0x7f).contains(&byte) {
+                    byte as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        diag::log_line(&format!(
+            "{label}: +0x{:03x}: {hex:<47} |{ascii}|",
+            line * 16
+        ));
+    }
+}
+
+/// Безопасно проходит по EBP-цепочке вверх и возвращает адреса возврата.
+///
+/// Чтение проверяется `VirtualQuery`: стек у вершины может упираться в
+/// незарезервированную страницу, и прямое чтение уронило бы клиент.
+#[cfg(target_arch = "x86")]
+fn safe_ebp_chain(mut ebp: usize) -> Vec<usize> {
+    let mut frames = Vec::new();
+    for _ in 0..32 {
+        if ebp < 0x10000 || ebp >= 0x7fff_f000 || ebp & 3 != 0 {
+            break;
+        }
+        if !range_is_readable(ebp, 8) {
+            break;
+        }
+        let next_ebp = unsafe { *(ebp as *const u32) } as usize;
+        let ret_addr = unsafe { *((ebp + 4) as *const u32) } as usize;
+        if ret_addr == 0 {
+            break;
+        }
+        frames.push(ret_addr);
+        if next_ebp <= ebp {
+            break;
+        }
+        ebp = next_ebp;
+    }
+    frames
+}
+
+/// Разбирает голову `RequestServerLogin`, чтобы найти ячейку указателя на
+/// функцию извлечения параметра и ячейки результатов.
+///
+/// Тело начинается одинаково: `mov edi,[abs]` (глобальная функция извлечения)
+/// и два `mov [abs],eax` (извлечённые значения). Адреса зависят от сборки,
+/// поэтому не зашиты: они читаются из кода и проверяются на попадание в образ.
+#[cfg(target_arch = "x86")]
+fn resolve_server_login_layout(base: u32, body_rva: u32) {
+    const HEAD_LEN: usize = 96;
+
+    let mut code = [0_u8; HEAD_LEN];
+    if !read_bytes(base.wrapping_add(body_rva), &mut code) {
+        diag::log_line("engine_hook: server_login layout — голова тела не читается");
+        return;
+    }
+
+    let image_end = base.saturating_add(ENGINE_IMAGE_SIZE);
+    let in_image = |va: u32| va >= base && va < image_end;
+
+    let mut pop_global = 0_u32;
+    let mut values = [0_u32; 2];
+    let mut value_count = 0_usize;
+    let mut index = 0_usize;
+    while index + 6 <= code.len() {
+        match (code[index], code[index + 1]) {
+            (0x8B, 0x3D) if pop_global == 0 => {
+                let abs = u32::from_le_bytes([
+                    code[index + 2],
+                    code[index + 3],
+                    code[index + 4],
+                    code[index + 5],
+                ]);
+                if in_image(abs) {
+                    pop_global = abs;
+                }
+            }
+            (0xA3, _) if value_count < values.len() => {
+                let abs = u32::from_le_bytes([
+                    code[index + 1],
+                    code[index + 2],
+                    code[index + 3],
+                    code[index + 4],
+                ]);
+                if in_image(abs) {
+                    values[value_count] = abs;
+                    value_count += 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    SERVER_LOGIN_POP_GLOBAL.store(pop_global, Ordering::SeqCst);
+    for (slot, value) in SERVER_LOGIN_VALUE_GLOBALS.iter().zip(values.iter()) {
+        slot.store(*value, Ordering::SeqCst);
+    }
+    diag::log_line(&format!(
+        "engine_hook: server_login layout pop_global=0x{pop_global:08x} \
+         values=0x{:08x},0x{:08x}",
+        values[0], values[1]
+    ));
+}
+
+/// Может ли регион содержать экземпляры объектов.
+///
+/// Подходят только записываемые страницы: в коде адрес vtable тоже встречается
+/// как непосредственное значение (`mov [obj], <vtable>`), и поиск по
+/// исполняемым секциям дал бы ложные «объекты».
+#[cfg(target_arch = "x86")]
+fn region_may_hold_objects(info: &MemoryBasicInformation) -> bool {
+    let writable = info.protect
+        & (PAGE_READWRITE_ | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        != 0;
+    info.state == MEM_COMMIT && writable && info.protect & PAGE_GUARD == 0
+}
+
+/// Ищет в памяти объекты, первое поле которых равно адресу vtable.
+///
+/// Нужно, чтобы найти живой `UNetworkHandler*` до ручного выбора сервера:
+/// клиент создаёт объект при подключении, а его адрес нигде не экспортируется.
+/// Чтение идёт страницами через [`read_bytes`]: освобождённая или защищённая
+/// страница вернёт `false`, а не уронит клиент.
+#[cfg(target_arch = "x86")]
+fn scan_objects_by_vtable(vtable_va: u32, limit: usize) -> Vec<u32> {
+    let mut found = Vec::new();
+    if vtable_va == 0 {
+        return found;
+    }
+    let needle = vtable_va.to_le_bytes();
+    let mut addr = 0x0001_0000_usize;
+    while addr < USER_SPACE_END && found.len() < limit {
+        let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let written = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut info,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if written == 0 {
+            break;
+        }
+        let region_base = info.base_address as usize;
+        let region_size = info.region_size.max(0x1000);
+        let region_end = region_base.saturating_add(region_size);
+
+        if region_may_hold_objects(&info) {
+            let mut page = region_base;
+            while page < region_end && found.len() < limit {
+                let len = (region_end - page).min(0x1000);
+                let mut chunk = [0_u8; 0x1000];
+                if read_bytes(page as u32, &mut chunk[..len]) {
+                    let mut offset = 0;
+                    while offset + 4 <= len && found.len() < limit {
+                        if chunk[offset..offset + 4] == needle {
+                            found.push((page + offset) as u32);
+                        }
+                        offset += 4;
+                    }
+                }
+                page += len;
+            }
+        }
+
+        if region_end <= addr {
+            break;
+        }
+        addr = region_end;
+    }
+    found
+}
+
+/// Печатает найденные экземпляры `UNetworkHandler` и текущий `GetServerID`.
+#[cfg(target_arch = "x86")]
+fn log_unh_instances(reason: &str) {
+    let vtable_va = UNETWORKHANDLER_VTABLE_VA.load(Ordering::SeqCst);
+    if vtable_va == 0 {
+        diag::log_line(&format!(
+            "server_select: instances={reason} vtable неизвестна, поиск пропущен"
+        ));
+        return;
+    }
+
+    let instances = scan_objects_by_vtable(vtable_va, 8);
+    let hooked_this = UNETWORKHANDLER_THIS.load(Ordering::SeqCst);
+    let get_server_id_addr = GET_SERVER_ID_ADDR.load(Ordering::SeqCst) as usize;
+    let mut described = Vec::new();
+    for instance in &instances {
+        let server_id = if get_server_id_addr != 0 {
+            let get_server_id: unsafe extern "thiscall" fn(*mut c_void) -> i32 =
+                unsafe { std::mem::transmute(get_server_id_addr) };
+            unsafe { get_server_id(*instance as *mut c_void) }
+        } else {
+            -1
+        };
+        let mark = if *instance == hooked_this { " same-as-hook" } else { "" };
+        described.push(format!(
+            "0x{instance:08x}(server_id={server_id}){mark}"
+        ));
+    }
+    diag::log_line(&format!(
+        "server_select: instances={reason} vtable=0x{vtable_va:08x} \
+         count={} [{}]",
+        instances.len(),
+        described.join(", ")
+    ));
+}
+
+/// Ищет живой `UNetworkHandler` для автоматического вызова.
+///
+/// Сканер находит все места, где первое поле равно адресу vtable. Сам адрес
+/// vtable встречается в памяти и без объекта, поэтому кандидат проверяется по
+/// второй vtable (`+0x34`) и константе конструктора (`+0x04`). Из подходящих
+/// берётся объект с наименьшим адресом: `UNetworkHandler` логина создаётся
+/// раньше игрового, и в прогонах `0.1.214`/`0.1.215` ручной вызов попадал
+/// именно в него.
+#[cfg(target_arch = "x86")]
+fn find_server_login_handler(reason: &str) -> Option<u32> {
+    let vtable_va = UNETWORKHANDLER_VTABLE_VA.load(Ordering::SeqCst);
+    if vtable_va == 0 {
+        diag::log_line(&format!(
+            "server_login: instances={reason} — vtable UNetworkHandler неизвестна"
+        ));
+        return None;
+    }
+    let secondary_va = UNETWORKHANDLER_SECONDARY_VTABLE_VA.load(Ordering::SeqCst);
+    let candidates = scan_objects_by_vtable(vtable_va, 8);
+    let mut described = Vec::new();
+    let mut best: Option<u32> = None;
+    for instance in candidates {
+        let mut head = [0_u8; SERVER_LOGIN_HANDLER_HEAD];
+        if !read_bytes(instance, &mut head) {
+            described.push(format!("0x{instance:08x}(unreadable)"));
+            continue;
+        }
+        let word = |offset: usize| -> u32 {
+            u32::from_le_bytes([
+                head[offset],
+                head[offset + 1],
+                head[offset + 2],
+                head[offset + 3],
+            ])
+        };
+        let primary_ok = word(0) == vtable_va;
+        let secondary_ok = secondary_va != 0
+            && word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET) == secondary_va;
+        let marker_ok = word(SERVER_LOGIN_HANDLER_MARKER_OFFSET) == SERVER_LOGIN_HANDLER_MARKER;
+        described.push(format!(
+            "0x{instance:08x}(primary={primary_ok} secondary={secondary_ok} marker={marker_ok} \
+             +04=0x{:08x} +08=0x{:08x} +34=0x{:08x})",
+            word(4),
+            word(8),
+            word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET)
+        ));
+        if !primary_ok || !secondary_ok || !marker_ok {
+            continue;
+        }
+        // Все проверки пройдены: из подходящих берётся объект с наименьшим
+        // адресом. `UNetworkHandler` логина создаётся раньше игрового, и в
+        // прогонах `0.1.214`/`0.1.215` ручной вызов попадал именно в него.
+        let replace = best.map_or(true, |best_addr| instance < best_addr);
+        if replace {
+            best = Some(instance);
+        }
+    }
+    diag::log_line(&format!(
+        "server_login: instances={reason} vtable=0x{vtable_va:08x} \
+         secondary=0x{secondary_va:08x} count={} [{}]",
+        described.len(),
+        described.join(", ")
+    ));
+    match best {
+        Some(instance) => {
+            diag::log_line(&format!("server_login: выбран 0x{instance:08x}"));
+            Some(instance)
+        }
+        None => {
+            diag::log_line("server_login: подходящий объект не найден");
+            None
+        }
+    }
+}
+
+/// Вызывает клиентский `RequestServerLogin` в игровом потоке.
+///
+/// Исполняется только из подменённой `WndProc`. Стек параметров повторяет
+/// живой вызов `0.1.215`: `serverId`, `ip`, `port` — три `u32` подряд.
+#[cfg(target_arch = "x86")]
+fn execute_server_login_request() {
+    let request = {
+        let mut pending = match SERVER_LOGIN_REQUEST.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.take()
+    };
+    let Some(request) = request else {
+        return;
+    };
+    let tid = current_tid();
+    let Some(handler) = find_server_login_handler("auto") else {
+        diag::log_line(&format!(
+            "server_login: tid={tid} объект не найден — автоматический выбор сервера отменён"
+        ));
+        return;
+    };
+    let slot_addr = SERVER_LOGIN_SLOT_ADDR.load(Ordering::SeqCst) as usize;
+    let Some(entry) = read_u32_checked(slot_addr) else {
+        diag::log_line(&format!(
+            "server_login: tid={tid} слот 0x{slot_addr:08x} не читается — вызов отменён"
+        ));
+        return;
+    };
+    if !range_is_executable(entry) {
+        diag::log_line(&format!(
+            "server_login: tid={tid} вход 0x{entry:08x} не исполняемый — вызов отменён"
+        ));
+        return;
+    }
+
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    let values = [request.server_id, request.ip, request.port];
+    let stack = L2ParamStack {
+        buffer: values.as_ptr(),
+        used: 0,
+        count: values.len() as u32,
+        kinds: 0x0b,
+    };
+    let values_text = values
+        .iter()
+        .map(|value| format!("0x{value:08x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    diag::log_line(&format!(
+        "server_login: tid={tid} this=0x{handler:08x} entry=0x{entry:08x} \
+         rva=0x{:x} values=[{values_text}]",
+        entry.wrapping_sub(base)
+    ));
+
+    // `this` фиксируется для сводки: если детур слота не сработает, журнал всё
+    // равно покажет, какой объект выбран.
+    UNETWORKHANDLER_THIS.store(handler, Ordering::SeqCst);
+    type RequestServerLogin = unsafe extern "thiscall" fn(*mut c_void, *const L2ParamStack) -> i32;
+    let request_server_login: RequestServerLogin = unsafe { std::mem::transmute(entry) };
+    let ret = unsafe { request_server_login(handler as *mut c_void, &stack) };
+
+    let value_1 = SERVER_LOGIN_VALUE_GLOBALS[0].load(Ordering::SeqCst) as usize;
+    let value_2 = SERVER_LOGIN_VALUE_GLOBALS[1].load(Ordering::SeqCst) as usize;
+    diag::log_line(&format!(
+        "server_login: tid={tid} вызов завершён ret=0x{ret:08x} values_after=0x{:08x},0x{:08x}",
+        read_u32_checked(value_1).unwrap_or(0),
+        read_u32_checked(value_2).unwrap_or(0)
+    ));
+}
+
+/// Вызывает клиентский `RequestAuthLogin` в игровом потоке.
+///
+/// Исполняется только из подменённой `WndProc`, как и выбор сервера: тело
+/// работает с состоянием `UNetworkHandler` и сокетом, которыми владеет игровой
+/// поток. После вызова клиент сам разрешает имя auth-сервера, открывает
+/// соединение и запускает GameGuard.
+#[cfg(target_arch = "x86")]
+fn execute_auth_login_request() {
+    let request = {
+        let mut pending = match AUTH_LOGIN_REQUEST.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.take()
+    };
+    let Some(request) = request else {
+        return;
+    };
+    let tid = current_tid();
+    let body_addr = AUTH_LOGIN_BODY_ADDR.load(Ordering::SeqCst) as usize;
+    if body_addr == 0 {
+        diag::log_line(&format!(
+            "auth_login: tid={tid} адрес RequestAuthLogin неизвестен — вход отменён"
+        ));
+        return;
+    }
+    if !range_is_executable(body_addr as u32) {
+        diag::log_line(&format!(
+            "auth_login: tid={tid} адрес 0x{body_addr:08x} не исполняемый — вход отменён"
+        ));
+        return;
+    }
+    let Some(handler) = find_server_login_handler("auth") else {
+        diag::log_line(&format!(
+            "auth_login: tid={tid} объект UNetworkHandler не найден — вход отменён"
+        ));
+        return;
+    };
+
+    let user: Vec<u16> = request.user.encode_utf16().chain(std::iter::once(0)).collect();
+    let password: Vec<u16> = request
+        .password
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    let body_rva = (body_addr as u32).wrapping_sub(base);
+    diag::log_line(&format!(
+        "auth_login: tid={tid} this=0x{handler:08x} body=0x{body_addr:08x} \
+         rva=0x{body_rva:x} user_len={} pass_len={} login_type={}",
+        request.user.encode_utf16().count(),
+        request.password.encode_utf16().count(),
+        request.login_type,
+    ));
+
+    type RequestAuthLogin =
+        unsafe extern "thiscall" fn(*mut c_void, *const u16, *const u16, u32) -> i32;
+    let request_auth_login: RequestAuthLogin = unsafe { std::mem::transmute(body_addr) };
+    let ret = unsafe {
+        request_auth_login(
+            handler as *mut c_void,
+            user.as_ptr(),
+            password.as_ptr(),
+            request.login_type,
+        )
+    };
+    diag::log_line(&format!(
+        "auth_login: tid={tid} вызов завершён ret=0x{ret:08x}"
+    ));
+}
+
+/// Обработчик попадания в тело `UNetworkHandler::RequestServerLogin`.
+/// Вход — `esp` после `pushfd`/`pushad`. Смещения: `+0` EDI, `+8` EBP,
+/// `+24` ECX (`this`), `+36` адрес возврата, `+40` первый аргумент
+/// (`L2ParamStack&`). Тело функции ещё не исполнялось: дампы описывают
+/// состояние до отправки запроса.
+#[cfg(target_arch = "x86")]
+extern "C" fn record_server_login(esp_after_pushad: *const u32) {
+    let hit = SERVER_LOGIN_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if esp_after_pushad.is_null() || hit > SERVER_SELECT_LOG_HITS {
+        return;
+    }
+
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    let this = unsafe { *esp_after_pushad.add(6) } as usize;
+    let frame_base = unsafe { *esp_after_pushad.add(2) } as usize;
+    let origin = unsafe { esp_after_pushad.add(9) } as usize;
+    let ret = read_u32_checked(origin).unwrap_or(0);
+    let arg1 = read_u32_checked(origin + 4).unwrap_or(0) as usize;
+    let arg2 = read_u32_checked(origin + 8).unwrap_or(0) as usize;
+    let ret_rva = ret.wrapping_sub(base);
+
+    diag::log_line(&format!(
+        "server_select: RequestServerLogin hit={hit} tid={} this=0x{this:08x} ret=0x{ret:08x} \
+         rva=0x{ret_rva:x} caller={} arg1=0x{arg1:08x} arg2=0x{arg2:08x}",
+        current_tid(),
+        describe_rva(ret_rva)
+    ));
+
+    let mut words = String::new();
+    for index in 0..SERVER_SELECT_STACK_WORDS {
+        if index > 0 {
+            words.push(' ');
+        }
+        let word = read_u32_checked(origin + index * 4).unwrap_or(0);
+        words.push_str(&format!("{word:08x}"));
+    }
+    diag::log_line(&format!(
+        "server_select:   stack[ret..+0x{:x}]={words}",
+        SERVER_SELECT_STACK_WORDS * 4
+    ));
+
+    let frames = safe_ebp_chain(frame_base);
+    let mut chain = String::new();
+    for (depth, frame) in frames.iter().enumerate() {
+        if depth > 0 {
+            chain.push_str(" <- ");
+        }
+        let rva = (*frame as u32).wrapping_sub(base);
+        chain.push_str(&format!("0x{frame:08x}[{}]", describe_rva(rva)));
+    }
+    diag::log_line(&format!("server_select:   chain={chain}"));
+
+    log_hex_block("server_select:   paramstack", arg1, SERVER_SELECT_PARAM_DUMP);
+    log_hex_block("server_select:   object", this, SERVER_SELECT_OBJECT_DUMP);
+
+    // Буфер, на который ссылается `L2ParamStack`: здесь лежат сами параметры.
+    let buffer = read_u32_checked(arg1).unwrap_or(0) as usize;
+    log_hex_block(
+        "server_select:   paramstack-buf",
+        buffer,
+        SERVER_SELECT_PARAM_BUFFER_DUMP,
+    );
+
+    // Функция извлечения параметра: её код покажет, как разобрать буфер.
+    let pop_global = SERVER_LOGIN_POP_GLOBAL.load(Ordering::SeqCst) as usize;
+    if pop_global != 0 {
+        let pop_fn = read_u32_checked(pop_global).unwrap_or(0);
+        let pop_rva = pop_fn.wrapping_sub(base);
+        diag::log_line(&format!(
+            "server_select:   pop-fn=0x{pop_fn:08x} rva=0x{pop_rva:x} \
+             desc={} global=0x{pop_global:08x}",
+            describe_rva(pop_rva)
+        ));
+        log_hex_block(
+            "server_select:   pop-fn-code",
+            pop_fn as usize,
+            SERVER_SELECT_POP_CODE_DUMP,
+        );
+    }
+
+    // Значения после предыдущего вызова: тело складывает их в глобальные
+    // ячейки. На первом вызове они ещё нулевые, на следующем — уже результат.
+    let value_1 = SERVER_LOGIN_VALUE_GLOBALS[0].load(Ordering::SeqCst) as usize;
+    let value_2 = SERVER_LOGIN_VALUE_GLOBALS[1].load(Ordering::SeqCst) as usize;
+    if value_1 != 0 || value_2 != 0 {
+        diag::log_line(&format!(
+            "server_select:   values-before 0x{value_1:08x}=0x{:08x} 0x{value_2:08x}=0x{:08x}",
+            read_u32_checked(value_1).unwrap_or(0),
+            read_u32_checked(value_2).unwrap_or(0)
+        ));
+    }
+    // После этого вызова объект уже точно существует: ищем его в куче.
+    UNH_SCAN_HIT_PENDING.store(true, Ordering::SeqCst);
+
+    let get_server_id_addr = GET_SERVER_ID_ADDR.load(Ordering::SeqCst) as usize;
+    if get_server_id_addr != 0 && this != 0 {
+        let get_server_id: unsafe extern "thiscall" fn(*mut c_void) -> i32 =
+            unsafe { std::mem::transmute(get_server_id_addr) };
+        let server_id = unsafe { get_server_id(this as *mut c_void) };
+        diag::log_line(&format!(
+            "server_select:   GetServerID(this)=0x{server_id:x} ({server_id})"
+        ));
+    }
+}
+
+/// Обработчик попадания в `UNetworkHandler::AddNetworkQueue`.
+///
+/// Метод виртуальный и вызывается на каждом принятом пакете, поэтому здесь
+/// только сохраняется `this` и пишутся первые попадания.
+#[cfg(target_arch = "x86")]
+extern "C" fn record_network_queue(esp_after_pushad: *const u32) {
+    let hit = NETWORK_QUEUE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if esp_after_pushad.is_null() {
+        return;
+    }
+
+    let this = unsafe { *esp_after_pushad.add(6) } as usize;
+    if this != 0 {
+        UNETWORKHANDLER_THIS.store(this as u32, Ordering::SeqCst);
+    }
+    if hit > 4 {
+        return;
+    }
+
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    let origin = unsafe { esp_after_pushad.add(9) } as usize;
+    let ret = read_u32_checked(origin).unwrap_or(0);
+    let arg1 = read_u32_checked(origin + 4).unwrap_or(0);
+    let ret_rva = ret.wrapping_sub(base);
+    diag::log_line(&format!(
+        "server_select: AddNetworkQueue hit={hit} this=0x{this:08x} packet=0x{arg1:08x} \
+         ret=0x{ret:08x} rva=0x{ret_rva:x} caller={}",
+        describe_rva(ret_rva)
+    ));
+}
+
+/// Детур тела `UNetworkHandler::RequestServerLogin`: только снимок аргументов,
+/// затем переход в оригинальный пролог.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+extern "C" fn server_login_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{orig}]",
+        record = sym record_server_login,
+        orig = sym SERVER_LOGIN_ORIG,
+    );
+}
+
+/// Детур слота vtable `UNetworkHandler::RequestAuthLogin`.
+///
+/// Метод объявлен как `int(unsigned short* user, unsigned short* password, int)`,
+/// то есть `thiscall`: `this` в `ECX`, аргументы на стеке. Детур снимает
+/// регистры и аргументы до перехода в оригинал.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+extern "C" fn auth_login_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{orig}]",
+        record = sym record_auth_login,
+        orig = sym AUTH_LOGIN_ORIG,
+    );
+}
+
+/// Печатает аргументы живого вызова `RequestAuthLogin`.
+///
+/// Логин и пароль приходят указателями на UTF-16 (`PAG`): дамп показывает, что
+/// именно клиент передаёт при входе сохранённым аккаунтом, и где лежат строки.
+/// Третий параметр и адрес возврата показывают, откуда вызван метод.
+#[cfg(target_arch = "x86")]
+extern "C" fn record_auth_login(esp_after_pushad: *const u32) {
+    let hit = AUTH_LOGIN_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if esp_after_pushad.is_null() || hit > SERVER_SELECT_LOG_HITS {
+        return;
+    }
+
+    let this = unsafe { *esp_after_pushad.add(6) } as usize;
+    let frame_base = unsafe { *esp_after_pushad.add(2) } as usize;
+    let origin = unsafe { esp_after_pushad.add(9) } as usize;
+    let ret = read_u32_checked(origin).unwrap_or(0);
+    let user = read_u32_checked(origin + 4).unwrap_or(0) as usize;
+    let password = read_u32_checked(origin + 8).unwrap_or(0) as usize;
+    let third = read_u32_checked(origin + 12).unwrap_or(0);
+
+    diag::log_line(&format!(
+        "auth_login: hit={hit} tid={} this=0x{this:08x} ret=0x{ret:08x}[{}] \
+         user=0x{user:08x} pass=0x{password:08x} third=0x{third:08x}",
+        current_tid(),
+        describe_any_address(ret as usize),
+    ));
+
+    // Строки читаются как UTF-16: для решения об автовходе достаточно увидеть,
+    // что клиент передаёт, и в каком виде (реквизиты сохранённого аккаунта).
+    log_wide_string("auth_login:   user", user);
+    log_wide_string("auth_login:   pass", password);
+
+    let frames = safe_ebp_chain(frame_base);
+    let mut chain = String::new();
+    for frame in frames.iter().take(LOGIN_TRACE_MAX_FRAMES) {
+        if !chain.is_empty() {
+            chain.push_str(" <- ");
+        }
+        chain.push_str(&format!("0x{frame:08x}[{}]", describe_any_address(*frame)));
+    }
+    diag::log_line(&format!("auth_login:   chain={chain}"));
+
+    if hit <= 4 {
+        let start = function_start_for_frame(ret as usize);
+        log_hex_block(
+            &format!(
+                "auth_login:   code@0x{start:08x}[{}]",
+                describe_any_address(start)
+            ),
+            start,
+            LOGIN_TRACE_CODE_DUMP,
+        );
+    }
+}
+
+/// Печатает UTF-16 строку по указателю (до 64 символов).
+#[cfg(target_arch = "x86")]
+fn log_wide_string(label: &str, address: usize) {
+    const MAX_CHARS: usize = 64;
+    if address == 0 {
+        diag::log_line(&format!("{label}: null"));
+        return;
+    }
+    let mut text = String::new();
+    let mut readable = false;
+    for index in 0..MAX_CHARS {
+        let char_address = address + index * 2;
+        if !range_is_readable(char_address, 2) {
+            break;
+        }
+        readable = true;
+        let unit = unsafe { *(char_address as *const u16) };
+        if unit == 0 {
+            break;
+        }
+        text.push(char::from_u32(unit as u32).unwrap_or('?'));
+    }
+    if !readable {
+        diag::log_line(&format!("{label}: unreadable(0x{address:08x})"));
+        return;
+    }
+    diag::log_line(&format!("{label}: \"{text}\""));
+}
+
+/// Детур тела `UNetworkHandler::AddNetworkQueue`: сохраняет `this`, затем
+/// переходит в оригинальный пролог.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+extern "C" fn network_queue_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{orig}]",
+        record = sym record_network_queue,
+        orig = sym NETWORK_QUEUE_ORIG,
+    );
+}
+
+/// Обработчик попадания в `UGameEngine::OnAuthServerSelectSuccess`.
+///
+/// Клиент вызывает его, когда `PlayOk` принят и выбор сервера подтверждён.
+/// Снимок `this` и кадра стека показывает, что клиент дошёл до этого шага.
+#[cfg(target_arch = "x86")]
+extern "C" fn record_auth_select_success(esp_after_pushad: *const u32) {
+    let hit = AUTH_SELECT_SUCCESS_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if esp_after_pushad.is_null() {
+        return;
+    }
+
+    let this = unsafe { *esp_after_pushad.add(6) } as usize;
+    if this != 0 {
+        GAME_ENGINE_THIS.store(this as u32, Ordering::SeqCst);
+    }
+    if hit > 4 {
+        return;
+    }
+
+    let base = ENGINE_BASE.load(Ordering::SeqCst);
+    let origin = unsafe { esp_after_pushad.add(9) } as usize;
+    let ret = read_u32_checked(origin).unwrap_or(0);
+    let ret_rva = ret.wrapping_sub(base);
+    diag::log_line(&format!(
+        "server_select: OnAuthServerSelectSuccess hit={hit} this=0x{this:08x} \
+         ret=0x{ret:08x} rva=0x{ret_rva:x} caller={}",
+        describe_rva(ret_rva)
+    ));
+}
+
+/// Детур тела `UGameEngine::OnAuthServerSelectSuccess`.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+#[allow(unsafe_op_in_unsafe_fn)]
+extern "C" fn auth_select_success_detour() {
+    core::arch::naked_asm!(
+        "pushfd",
+        "pushad",
+        "push esp",
+        "call {record}",
+        "add esp, 4",
+        "popad",
+        "popfd",
+        "jmp dword ptr [{orig}]",
+        record = sym record_auth_select_success,
+        orig = sym AUTH_SELECT_SUCCESS_ORIG,
+    );
+}
+
+/// Сколько байт головы тела печатать при установке.
+const SERVER_SELECT_BODY_HEAD: usize = 32;
+/// До какого смещения просматривать vtable в поисках слота метода.
+const SERVER_SELECT_VTABLE_SCAN: usize = 0x2000;
+/// Биты защиты страницы, разрешающие исполнение.
+const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+
+/// Печатает голову функции.
+///
+/// Нужна, даже если слот vtable найден: у этого клиента прологи бывают без
+/// `55 8B EC 6A FF 68`, и байты заранее объясняют, почему хук по прологу
+/// невозможен и как выглядит вход в тело.
+#[cfg(target_arch = "x86")]
+fn log_body_head(label: &str, base: u32, body_rva: u32) {
+    let addr = base.wrapping_add(body_rva) as usize;
+    let available = SERVER_SELECT_BODY_HEAD.min(
+        readable_region_end(addr)
+            .map(|end| end.saturating_sub(addr))
+            .unwrap_or(0),
+    );
+    if available == 0 || !range_is_readable(addr, available) {
+        diag::log_line(&format!(
+            "engine_hook: server_select {label} body rva=0x{body_rva:x} head unreadable"
+        ));
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, available) };
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    diag::log_line(&format!(
+        "engine_hook: server_select {label} body rva=0x{body_rva:x} head={hex}"
+    ));
+}
+
+/// Идёт по `E9`-переходам до конечного тела и возвращает его абсолютный адрес.
+#[cfg(target_arch = "x86")]
+fn follow_thunk_body(base: u32, image_size: u32, addr: u32) -> u32 {
+    let mut current = addr;
+    for _ in 0..4 {
+        if !range_is_readable(current as usize, 5) {
+            return current;
+        }
+        let mut bytes = [0_u8; 5];
+        unsafe {
+            ptr::copy_nonoverlapping(current as *const u8, bytes.as_mut_ptr(), 5);
+        }
+        if bytes[0] != 0xE9 {
+            return current;
+        }
+        let relative = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as i64;
+        let next = (current as i64 + 5 + relative) as u64;
+        if next == 0 || next.wrapping_sub(base as u64) >= image_size as u64 {
+            return current;
+        }
+        current = next as u32;
+    }
+    current
+}
+
+/// Исполняема ли страница по адресу.
+///
+/// Отделяет слоты vtable (код) от её начала: следующий vtable открывается
+/// указателем на `CompleteObjectLocator`, который лежит в неисполняемой
+/// `.rdata`. Это даёт безопасную границу просмотра без знания размера класса.
+#[cfg(target_arch = "x86")]
+fn range_is_executable(addr: u32) -> bool {
+    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+    let written = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            std::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    written != 0
+        && info.state == MEM_COMMIT
+        && info.protect & 0x100 == 0
+        && info.protect & PAGE_EXECUTE_MASK != 0
+}
+
+/// Смещение слота vtable, чья цель после разворота `E9` равна телу функции.
+#[cfg(target_arch = "x86")]
+fn vtable_slot_for_body(
+    base: u32,
+    image_size: u32,
+    vtable_rva: u32,
+    body_rva: u32,
+) -> Option<u32> {
+    let vtable_addr = base.wrapping_add(vtable_rva);
+    let body_addr = base.wrapping_add(body_rva);
+    let mut slot = 0_usize;
+    while slot < SERVER_SELECT_VTABLE_SCAN {
+        let value = read_u32_checked(vtable_addr as usize + slot)?;
+        if value == 0 {
+            slot += 4;
+            continue;
+        }
+        // Конец таблицы: указатель на COL лежит в неисполняемой `.rdata`.
+        if !range_is_executable(value) {
+            return None;
+        }
+        if follow_thunk_body(base, image_size, value) == body_addr {
+            return Some(slot as u32);
+        }
+        slot += 4;
+    }
+    None
+}
+
+/// Ставит диагностические хуки выбора сервера через слоты vtable.
+///
+/// Хук на теле по прологу не встаёт: у этого клиента методы собраны без
+/// стандартного `55 8B EC 6A FF 68` (прогон `0.1.213`). Поэтому меняется
+/// **ячейка vtable**: клиент вызывает виртуальный метод через неё, а детур
+/// сохраняет исходный указатель и переходит в него после снятия снимка.
+#[cfg(target_arch = "x86")]
+fn install_server_select_hooks(layout: &EngineLayout) -> Vec<(&'static str, SlotHook)> {
+    let base = layout.base();
+    let image = ProcessImage { base };
+    let mut hooks = Vec::new();
+
+    let get_server_id_rva = crate::hook::exports::resolve_export_body(
+        &image,
+        "GetServerID@UNetworkHandler",
+        ENGINE_IMAGE_SIZE,
+    );
+    match get_server_id_rva {
+        Some(rva) => {
+            GET_SERVER_ID_ADDR.store(base.wrapping_add(rva), Ordering::SeqCst);
+            diag::log_line(&format!(
+                "engine_hook: server_select GetServerID rva=0x{rva:x}"
+            ));
+        }
+        None => diag::log_line("engine_hook: server_select GetServerID не найден"),
+    }
+
+    install_server_select_slot(
+        layout,
+        &image,
+        "add_network_queue",
+        ".?AVUNetworkHandler@@",
+        "AddNetworkQueue@UNetworkHandler",
+        network_queue_detour as *const () as usize,
+        &NETWORK_QUEUE_ORIG,
+        &mut hooks,
+    );
+
+    install_server_select_slot(
+        layout,
+        &image,
+        "request_server_login",
+        ".?AVUNetworkHandler@@",
+        "RequestServerLogin@UNetworkHandler",
+        server_login_detour as *const () as usize,
+        &SERVER_LOGIN_ORIG,
+        &mut hooks,
+    );
+
+    // `RequestAuthLogin` вызывается клиентом на `GGAuth`; снимок аргументов
+    // показывает реквизиты сохранённого аккаунта и третий параметр метода.
+    install_server_select_slot(
+        layout,
+        &image,
+        "request_auth_login",
+        ".?AVUNetworkHandler@@",
+        "RequestAuthLogin@UNetworkHandler",
+        auth_login_detour as *const () as usize,
+        &AUTH_LOGIN_ORIG,
+        &mut hooks,
+    );
+
+    install_server_select_slot(
+        layout,
+        &image,
+        "auth_server_select_success",
+        ".?AVUGameEngine@@",
+        "OnAuthServerSelectSuccess@UGameEngine",
+        auth_select_success_detour as *const () as usize,
+        &AUTH_SELECT_SUCCESS_ORIG,
+        &mut hooks,
+    );
+
+    hooks
+}
+
+/// Ставит один хук выбора сервера в слот vtable найденного класса.
+#[cfg(target_arch = "x86")]
+#[allow(clippy::too_many_arguments)]
+fn install_server_select_slot(
+    layout: &EngineLayout,
+    image: &ProcessImage,
+    label: &'static str,
+    rtti_name: &str,
+    export_needle: &str,
+    detour: usize,
+    original: &'static AtomicUsize,
+    hooks: &mut Vec<(&'static str, SlotHook)>,
+) {
+    let base = layout.base();
+    let Some(body_rva) = crate::hook::exports::resolve_export_body(
+        image,
+        export_needle,
+        ENGINE_IMAGE_SIZE,
+    ) else {
+        diag::log_line(&format!(
+            "engine_hook: server_select {label} — экспорт не найден"
+        ));
+        return;
+    };
+    log_body_head(label, base, body_rva);
+    // Тело `RequestAuthLogin` вызывается напрямую при автоматическом входе:
+    // адрес экспорта не зависит от слота vtable, который у этой сборки ведёт
+    // не на тело метода.
+    if label == "request_auth_login" {
+        AUTH_LOGIN_BODY_ADDR.store(base.wrapping_add(body_rva), Ordering::SeqCst);
+        diag::log_line(&format!(
+            "engine_hook: auth_login body=0x{:08x} rva=0x{body_rva:x}",
+            base.wrapping_add(body_rva)
+        ));
+    }
+    // Голова `RequestServerLogin` описывает, откуда тело берёт параметры:
+    // ячейку указателя на функцию извлечения и ячейки результатов.
+    if label == "request_server_login" {
+        resolve_server_login_layout(base, body_rva);
+    }
+
+    let vtables = match crate::hook::rtti::resolve_vtables_by_rtti_name(
+        image,
+        base,
+        ENGINE_IMAGE_SIZE,
+        rtti_name,
+    ) {
+        Ok(vtables) => vtables,
+        Err(reason) => {
+            diag::log_line(&format!(
+                "engine_hook: server_select {label} — vtable {rtti_name} не разрешена: {reason}"
+            ));
+            return;
+        }
+    };
+    let listed = vtables
+        .iter()
+        .map(|rva| format!("0x{rva:x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    diag::log_line(&format!(
+        "engine_hook: server_select {label} vtables=[{listed}] body=0x{body_rva:x}"
+    ));
+
+    // Слот ищется во всех таблицах класса: метод может принадлежать любой из
+    // баз (у `UNetworkHandler` их две — `UObject` и `FExec`).
+    let found = vtables
+        .iter()
+        .find_map(|&vtable_rva| {
+            vtable_slot_for_body(base, ENGINE_IMAGE_SIZE, vtable_rva, body_rva)
+                .map(|slot| (vtable_rva, slot))
+        });
+    let Some((vtable_rva, slot)) = found else {
+        diag::log_line(&format!(
+            "engine_hook: server_select {label} — слот с телом 0x{body_rva:x} не найден ни в одной vtable"
+        ));
+        return;
+    };
+    // Живой объект `UNetworkHandler` опознаётся по первому полю — адресу этой
+    // vtable; адрес сохраняется для поиска объекта в куче.
+    if label == "request_server_login" {
+        UNETWORKHANDLER_VTABLE_VA.store(base.wrapping_add(vtable_rva), Ordering::SeqCst);
+        // Вторая база класса проверяется по полю `+0x34`: одной vtable мало,
+        // адрес встречается в памяти сам по себе.
+        let secondary = vtables
+            .iter()
+            .copied()
+            .find(|rva| *rva != vtable_rva)
+            .map(|rva| base.wrapping_add(rva))
+            .unwrap_or(0);
+        UNETWORKHANDLER_SECONDARY_VTABLE_VA.store(secondary, Ordering::SeqCst);
+    }
+    let slot_addr = base.wrapping_add(vtable_rva).wrapping_add(slot);
+    let Some(value) = read_u32_checked(slot_addr as usize) else {
+        diag::log_line(&format!(
+            "engine_hook: server_select {label} — слот +0x{slot:x} @0x{slot_addr:08x} не читается"
+        ));
+        return;
+    };
+    // Оригинал запоминается до записи ячейки: детур может сработать сразу.
+    original.store(value as usize, Ordering::SeqCst);
+    // Вызов из игрового потока идёт через эту ячейку: там либо исходный thunk,
+    // либо детур, который сначала пишет снимок аргументов.
+    if label == "request_server_login" {
+        SERVER_LOGIN_SLOT_ADDR.store(slot_addr, Ordering::SeqCst);
+    }
+
+    let prepared = match unsafe { SlotHook::prepare(slot_addr as usize, detour) } {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            original.store(0, Ordering::SeqCst);
+            diag::log_line(&format!(
+                "engine_hook: server_select {label} — prepare @0x{slot_addr:08x} не удался: {err:?}"
+            ));
+            return;
+        }
+    };
+    let (result, suspended) = {
+        let freezer = ThreadFreezer::suspend_all();
+        let suspended = freezer.suspended();
+        let result = unsafe { SlotHook::commit(prepared) };
+        drop(freezer);
+        (result, suspended)
+    };
+    match result {
+        Ok(hook) => {
+            diag::log_line(&format!(
+                "engine_hook: server_select {label} hooked vtable=0x{vtable_rva:x} slot=+0x{slot:x} \
+                 addr=0x{slot_addr:08x} orig=0x{value:08x} ({suspended} threads suspended)"
+            ));
+            hooks.push((label, hook));
+        }
+        Err(err) => {
+            original.store(0, Ordering::SeqCst);
+            diag::log_line(&format!(
+                "engine_hook: server_select {label} — commit @0x{slot_addr:08x} не удался: {err:?}"
+            ));
+        }
+    }
+}
+
+/// На `x86_64` нативные детуры выбора сервера не собираются.
+#[cfg(not(target_arch = "x86"))]
+fn install_server_select_hooks(_layout: &EngineLayout) -> Vec<(&'static str, SlotHook)> {
+    Vec::new()
+}
+
 /// Оригиналы сокетного слоя (после подмены слотов IAT `Engine.dll`).
 /// Единый массив, потому что на него ссылается naked-ассемблер детуров
 /// (`jmp dword ptr [IAT_TRAMPS + 4*i]`). Индексы совпадают с `IAT_KIND_*`.
@@ -870,6 +2492,16 @@ static IAT_ASSEMBLER_OUT: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::n
 /// По одному снятию цепочки на направление: путь стабилен, повторять не нужно.
 static CHAIN_CAPTURED_IN: AtomicU32 = AtomicU32::new(0);
 static CHAIN_CAPTURED_OUT: AtomicU32 = AtomicU32::new(0);
+
+/// По одному снятию цепочки для первых кадров входа `RequestGGAuth` и
+/// `AuthLogin`. Нужны, чтобы найти штатную функцию входа по сохранённому
+/// аккаунту без образа на диске.
+static LOGIN_TRACE_GGAUTH: AtomicBool = AtomicBool::new(false);
+static LOGIN_TRACE_AUTHLOGIN: AtomicBool = AtomicBool::new(false);
+/// Сколько байт кода печатать у каждого кадра цепочки входа.
+const LOGIN_TRACE_CODE_DUMP: usize = 0x40;
+/// Сколько кадров цепочки печатать (защита от зацикливания).
+const LOGIN_TRACE_MAX_FRAMES: usize = 10;
 
 /// Подменённый слот импорта: адрес ячейки IAT и исходный указатель.
 struct IatHook {
@@ -1369,6 +3001,101 @@ pub fn pending_send_commands() -> usize {
     SEND_COMMANDS.get().map(|queue| queue.len()).unwrap_or(0)
 }
 
+/// Ставит запрос на клиентский `RequestServerLogin` в очередь игрового потока.
+///
+/// `ip` и `port` передаются сырыми значениями из `ServerList`: тело само
+/// разложит их по своим ячейкам. Вызов делает `WndProc`, как и отправку
+/// `SendPacket`, поэтому объект `UNetworkHandler` используется из потока,
+/// который им владеет (`INV-GL-11`).
+pub fn request_server_login(server_id: u32, ip: u32, port: u32) -> Result<(), &'static str> {
+    if !pump_window_ready() {
+        return Err("оконный насос не готов");
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        if SERVER_LOGIN_SLOT_ADDR.load(Ordering::SeqCst) == 0 {
+            return Err("слот RequestServerLogin не установлен");
+        }
+        let mut pending = match SERVER_LOGIN_REQUEST.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.is_some() {
+            return Err("предыдущий запрос ещё не выполнен");
+        }
+        *pending = Some(ServerLoginRequest {
+            server_id,
+            ip,
+            port,
+        });
+        let hwnd = SEND_PUMP_HWND.load(Ordering::SeqCst) as *mut c_void;
+        if hwnd.is_null() || unsafe { PostMessageW(hwnd, WM_GHOSTLINE_LOGIN, 0, 0) } == 0 {
+            *pending = None;
+            return Err("не удалось разбудить игровой поток");
+        }
+        diag::log_line(&format!(
+            "server_login: запрос поставлен server={server_id} ip=0x{ip:08x} port={port}"
+        ));
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = (server_id, ip, port);
+        Err("RequestServerLogin доступен только в x86-сборке")
+    }
+}
+
+/// Ставит запрос на клиентский `RequestAuthLogin` в очередь игрового потока.
+///
+/// Метод принимает логин и пароль указателями на UTF-16 и третий параметр типа
+/// входа. Вызов делает `WndProc`, потому что `RequestAuthLogin` работает с
+/// объектом `UNetworkHandler` и auth-сокетом из игрового потока (`INV-GL-11`).
+pub fn request_auth_login(
+    user: &str,
+    password: &str,
+    login_type: u32,
+) -> Result<(), &'static str> {
+    if !pump_window_ready() {
+        return Err("оконный насос не готов");
+    }
+    if user.is_empty() {
+        return Err("не задан логин автовхода");
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        if AUTH_LOGIN_BODY_ADDR.load(Ordering::SeqCst) == 0 {
+            return Err("адрес RequestAuthLogin не установлен");
+        }
+        let mut pending = match AUTH_LOGIN_REQUEST.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.is_some() {
+            return Err("предыдущий запрос входа ещё не выполнен");
+        }
+        *pending = Some(AuthLoginRequest {
+            user: user.to_owned(),
+            password: password.to_owned(),
+            login_type,
+        });
+        let hwnd = SEND_PUMP_HWND.load(Ordering::SeqCst) as *mut c_void;
+        if hwnd.is_null() || unsafe { PostMessageW(hwnd, WM_GHOSTLINE_AUTH_LOGIN, 0, 0) } == 0 {
+            *pending = None;
+            return Err("не удалось разбудить игровой поток");
+        }
+        diag::log_line(&format!(
+            "auth_login: запрос поставлен user_len={} login_type={login_type}",
+            user.chars().count()
+        ));
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = (user, password, login_type);
+        Err("RequestAuthLogin доступен только в x86-сборке")
+    }
+}
+
 /// Снят ли живой `CClientSocket*` с хуков приёма/шифра.
 ///
 /// Без него `Send` вызывать не с чем: адрес объекта берётся только из живого
@@ -1414,6 +3141,14 @@ unsafe extern "system" fn ghostline_wndproc(
 ) -> isize {
     if msg == WM_GHOSTLINE_SEND {
         drain_send_commands();
+        return 0;
+    }
+    if msg == WM_GHOSTLINE_LOGIN {
+        execute_server_login_request();
+        return 0;
+    }
+    if msg == WM_GHOSTLINE_AUTH_LOGIN {
+        execute_auth_login_request();
         return 0;
     }
     let old = SEND_PUMP_OLD_PROC.load(Ordering::SeqCst) as usize;
@@ -2179,6 +3914,221 @@ unsafe extern "thiscall" fn gamecrypt_encrypt_detour(
     }
 }
 
+/// Читает текущий указатель кадра (EBP).
+///
+/// В детуре `auth_encrypt_detour` значение снимается первым действием, пока
+/// пролог не переписал регистр. По нему [`safe_ebp_chain`] восстанавливает путь
+/// вызова внутри `Engine.dll`/`l2.exe`.
+#[cfg(target_arch = "x86")]
+fn read_frame_pointer() -> usize {
+    let value: usize;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, ebp",
+            out(reg) value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+/// Описывает адрес как `engine:<экспорт>`, `l2.exe+смещение` или `outside`.
+///
+/// Экспорт `Engine.dll` берётся из уже построенной таблицы имён. Для `l2.exe`
+/// экспортов обычно нет, поэтому показывается смещение от базы модуля.
+#[cfg(target_arch = "x86")]
+fn describe_any_address(addr: usize) -> String {
+    let engine_base = ENGINE_BASE.load(Ordering::SeqCst) as usize;
+    if engine_base != 0 && addr >= engine_base && addr < engine_base + ENGINE_IMAGE_SIZE as usize {
+        return format!("engine:{}", describe_rva((addr - engine_base) as u32));
+    }
+    let l2_base = L2_IMAGE_BASE.load(Ordering::SeqCst) as usize;
+    let l2_size = L2_IMAGE_SIZE.load(Ordering::SeqCst) as usize;
+    if l2_base != 0 && l2_size != 0 && addr >= l2_base && addr < l2_base.saturating_add(l2_size) {
+        return format!("l2.exe+0x{:x}", addr - l2_base);
+    }
+    format!("outside(0x{addr:08x})")
+}
+
+/// Проверяет, что адрес принадлежит образу `Engine.dll` или `l2.exe`.
+///
+/// Дешёвая проверка по запомненным границам: скан стека перебирает сотни слов
+/// и не должен уточнять регионы памяти на каждом.
+#[cfg(target_arch = "x86")]
+fn address_in_module(addr: usize) -> bool {
+    let engine_base = ENGINE_BASE.load(Ordering::SeqCst) as usize;
+    if engine_base != 0 && addr >= engine_base && addr < engine_base + ENGINE_IMAGE_SIZE as usize {
+        return true;
+    }
+    let l2_base = L2_IMAGE_BASE.load(Ordering::SeqCst) as usize;
+    let l2_size = L2_IMAGE_SIZE.load(Ordering::SeqCst) as usize;
+    l2_base != 0 && l2_size != 0 && addr >= l2_base && addr < l2_base.saturating_add(l2_size)
+}
+
+/// Ищет начало функции перед адресом возврата: пролог `55 8B EC` / `55 89 E5`.
+///
+/// Нужен для `l2.exe`, где нет таблицы экспортов: кадр стека указывает внутрь
+/// обработчика, а дамп кода полезен только с начала функции.
+#[cfg(target_arch = "x86")]
+fn find_prologue_start(addr: usize) -> Option<usize> {
+    const WINDOW: usize = 0x300;
+    let begin = addr.saturating_sub(WINDOW);
+    let len = addr.checked_sub(begin)?;
+    if len < 3 || !range_is_readable(begin, len) {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(begin as *const u8, len) };
+    let mut found = None;
+    for index in 0..len.saturating_sub(2) {
+        let prologue = bytes[index] == 0x55
+            && ((bytes[index + 1] == 0x8B && bytes[index + 2] == 0xEC)
+                || (bytes[index + 1] == 0x89 && bytes[index + 2] == 0xE5));
+        if prologue {
+            found = Some(begin + index);
+        }
+    }
+    found
+}
+
+/// Начало функции для кадра стека.
+///
+/// Для `Engine.dll` берётся ближайшее тело экспорта, если смещение правдоподобно;
+/// иначе — пролог перед адресом. Для `l2.exe` экспортов нет, остаётся пролог.
+#[cfg(target_arch = "x86")]
+fn function_start_for_frame(frames_address: usize) -> usize {
+    let engine_base = ENGINE_BASE.load(Ordering::SeqCst) as usize;
+    if engine_base != 0
+        && frames_address >= engine_base
+        && frames_address < engine_base + ENGINE_IMAGE_SIZE as usize
+    {
+        let rva = (frames_address - engine_base) as u32;
+        if let Some((_, offset)) = nearest_export_body(rva) {
+            if offset <= 0x8000 {
+                return frames_address - offset as usize;
+            }
+        }
+    }
+    find_prologue_start(frames_address).unwrap_or_else(|| frames_address.saturating_sub(0x20))
+}
+
+/// Собирает правдоподобные адреса возврата со стека.
+///
+/// Цепочка по `EBP` обрывается на функциях без frame pointer (`FPO`), поэтому
+/// дополнительно просматриваются слова от `ESP` вверх: адрес возврата остаётся
+/// на стеке, даже если регистр `EBP` не сохранён.
+#[cfg(target_arch = "x86")]
+fn stack_return_candidates(stack_pointer: usize) -> Vec<usize> {
+    const STACK_BYTES: usize = 0x1000;
+    const MAX_FRAMES: usize = 24;
+    let mut frames = Vec::new();
+    if stack_pointer == 0 {
+        return frames;
+    }
+    let mut offset = 0_usize;
+    while offset < STACK_BYTES {
+        let address = stack_pointer.saturating_add(offset);
+        if !range_is_readable(address, 4) {
+            break;
+        }
+        let value = unsafe { *(address as *const u32) } as usize;
+        if address_in_module(value) && range_is_executable(value as u32) && !frames.contains(&value)
+        {
+            frames.push(value);
+            if frames.len() >= MAX_FRAMES {
+                break;
+            }
+        }
+        offset += 4;
+    }
+    frames
+}
+
+/// Читает текущий указатель стека (`ESP`).
+///
+/// Снимается первым действием детура, вместе с `EBP`: скан стека ищет адреса
+/// возврата выше текущей вершины.
+#[cfg(target_arch = "x86")]
+fn read_stack_pointer() -> usize {
+    let value: usize;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, esp",
+            out(reg) value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+/// Снимает цепочку вызова первых кадров входа и печатает её в журнал.
+///
+/// `RequestGGAuth (0x07)` и `AuthLogin (0x00)` идут из штатной функции входа.
+/// Названия кадров показывают, какая функция `Engine.dll` / `l2.exe` их
+/// инициировала, а дамп кода позволяет разобрать её без образа на диске.
+#[cfg(target_arch = "x86")]
+fn trace_login_frame(opcode: u8, frame_pointer: usize, stack_pointer: usize) {
+    let flag = match opcode {
+        0x07 => &LOGIN_TRACE_GGAUTH,
+        0x00 => &LOGIN_TRACE_AUTHLOGIN,
+        _ => return,
+    };
+    if flag.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let ebp_frames = safe_ebp_chain(frame_pointer);
+    let mut stack_frames = stack_return_candidates(stack_pointer);
+    stack_frames.retain(|frame| !ebp_frames.contains(frame));
+
+    let mut chain = String::new();
+    for frame in ebp_frames.iter().take(LOGIN_TRACE_MAX_FRAMES) {
+        if !chain.is_empty() {
+            chain.push_str(" <- ");
+        }
+        chain.push_str(&format!("ebp:0x{frame:08x}[{}]", describe_any_address(*frame)));
+    }
+    for frame in stack_frames.iter().take(LOGIN_TRACE_MAX_FRAMES) {
+        if !chain.is_empty() {
+            chain.push_str(" <- ");
+        }
+        chain.push_str(&format!("esp:0x{frame:08x}[{}]", describe_any_address(*frame)));
+    }
+    diag::log_line(&format!(
+        "login_trace: opcode=0x{opcode:02x} tid={} ebp=0x{frame_pointer:08x} \
+         esp=0x{stack_pointer:08x} chain={chain}",
+        current_tid()
+    ));
+
+    // Дамп кода с начала функции: по нему видно, как она готовит пакет и какие
+    // поля объекта читает. Адрес возврата сам по себе даёт только хвост.
+    let mut dumped: Vec<usize> = Vec::new();
+    for frame in ebp_frames
+        .iter()
+        .chain(stack_frames.iter())
+        .take(LOGIN_TRACE_MAX_FRAMES * 2)
+    {
+        if describe_any_address(*frame).starts_with("outside") {
+            continue;
+        }
+        let start = function_start_for_frame(*frame);
+        if start == 0 || dumped.contains(&start) {
+            continue;
+        }
+        dumped.push(start);
+        if dumped.len() > 8 {
+            break;
+        }
+        log_hex_block(
+            &format!(
+                "login_trace:   code@0x{start:08x}[{}]",
+                describe_any_address(start)
+            ),
+            start,
+            LOGIN_TRACE_CODE_DUMP,
+        );
+    }
+}
+
 /// Детур шифра авторизационного сокета (`CAuthSocket+0x80`).
 ///
 /// Сигнатура подтверждена статикой (`0x10403140`): `thiscall`
@@ -2197,8 +4147,19 @@ unsafe extern "thiscall" fn auth_encrypt_detour(
     buf: *mut u8,
     len_ptr: *mut i32,
 ) {
+    // Снимаем EBP и ESP первым действием: пролог компилятора мог ещё не
+    // тронуть регистры, и тогда это кадры вызывающего кода `Engine.dll`/`l2.exe`.
+    let caller_ebp = read_frame_pointer();
+    let caller_esp = read_stack_pointer();
     remember_socket_context(this as usize, true);
     let plaintext = read_auth_plaintext(buf, len_ptr);
+    if let Some(body) = &plaintext {
+        if !in_synthetic_send() {
+            if let Some(&opcode) = body.first() {
+                trace_login_frame(opcode, caller_ebp, caller_esp);
+            }
+        }
+    }
     let orig = AUTH_ENCRYPT_ORIG.load(Ordering::SeqCst);
     if orig != 0 {
         let call: unsafe extern "thiscall" fn(*mut c_void, *mut u8, *mut i32) =
@@ -2636,6 +4597,292 @@ unsafe extern "C" fn iat_send_simple_record(orig_esp: *const u32) {
 
     let chunk = unsafe { std::slice::from_raw_parts(buf_ptr, len as usize) };
     publish_socket_chunk(Direction::Out, chunk, socket);
+}
+
+/// Trampoline и счётчики проб соединения `ws2_32`.
+///
+/// `connect`/`WSAConnect` открывают авторизационное соединение при входе, а
+/// `getaddrinfo` показывает, по какому имени клиент его ищет. Пробы нужны один
+/// раз: по аргументам видно адрес и порт auth-сервера, а по цепочке — обработчик
+/// экрана входа (`l2.exe`), который следующий комплект вызовет автоматически.
+static IAT_CONNECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static IAT_WSA_CONNECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static IAT_GETADDRINFO_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static IAT_GETHOSTBYNAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static IAT_WSA_ASYNC_HOST_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static CONNECT_PROBE_HITS: AtomicU32 = AtomicU32::new(0);
+static GETADDRINFO_PROBE_HITS: AtomicU32 = AtomicU32::new(0);
+const CONNECT_PROBE_LOG_HITS: u32 = 16;
+
+/// Детур пробы: `pushfd` + `pushad`, снимок и переход в оригинал.
+///
+/// Один макрос на все пробы соединения: различаются только обработчик и
+/// трамплин, а раскладка аргументов stdcall у них общая.
+#[cfg(target_arch = "x86")]
+macro_rules! probe_detour {
+    ($name:ident, $record:ident, $tramp:ident) => {
+        #[cfg(target_arch = "x86")]
+        #[unsafe(naked)]
+        #[allow(unsafe_op_in_unsafe_fn)]
+        unsafe extern "system" fn $name() {
+            core::arch::naked_asm!(
+                "pushfd",
+                "pushad",
+                "push esp",
+                "call {record}",
+                "add esp, 4",
+                "popad",
+                "popfd",
+                "jmp dword ptr [{tramp}]",
+                record = sym $record,
+                tramp = sym $tramp,
+            );
+        }
+    };
+}
+
+#[cfg(target_arch = "x86")]
+probe_detour!(
+    iat_connect_simple_detour,
+    iat_connect_simple_record,
+    IAT_CONNECT_TRAMP
+);
+
+#[cfg(target_arch = "x86")]
+probe_detour!(
+    iat_wsa_connect_simple_detour,
+    iat_wsa_connect_simple_record,
+    IAT_WSA_CONNECT_TRAMP
+);
+
+#[cfg(target_arch = "x86")]
+probe_detour!(
+    iat_getaddrinfo_simple_detour,
+    iat_getaddrinfo_simple_record,
+    IAT_GETADDRINFO_TRAMP
+);
+
+#[cfg(target_arch = "x86")]
+probe_detour!(
+    iat_gethostbyname_simple_detour,
+    iat_gethostbyname_simple_record,
+    IAT_GETHOSTBYNAME_TRAMP
+);
+
+#[cfg(target_arch = "x86")]
+probe_detour!(
+    iat_wsa_async_host_detour,
+    iat_wsa_async_host_record,
+    IAT_WSA_ASYNC_HOST_TRAMP
+);
+
+/// Общая часть снимка `connect`/`WSAConnect`: аргументы и цепочка.
+///
+/// Раскладка та же, что у `send`: `pushfd` + `pushad` дают 36 байт до адреса
+/// возврата, дальше `socket`, `sockaddr*`, `namelen`. У `WSAConnect` за ними
+/// идут ещё четыре аргумента, которые пробе не нужны. Цепочка снимается по
+/// сохранённому `EBP` (слово `+8` в блоке `pushad`).
+#[cfg(target_arch = "x86")]
+unsafe fn record_connect_call(label: &str, orig_esp: *const u32) {
+    let hit = CONNECT_PROBE_HITS.fetch_add(1, Ordering::SeqCst) + 1;
+    if hit > CONNECT_PROBE_LOG_HITS {
+        if hit == CONNECT_PROBE_LOG_HITS + 1 {
+            diag::log_line("connect_probe: дальнейшие вызовы не логируются");
+        }
+        return;
+    }
+
+    let return_address = unsafe { *orig_esp.add(9) } as usize;
+    let socket = unsafe { *orig_esp.add(10) } as u32;
+    let sockaddr = unsafe { *orig_esp.add(11) } as usize;
+    let namelen = unsafe { *orig_esp.add(12) } as i32;
+    let saved_ebp = unsafe { *orig_esp.add(2) } as usize;
+
+    let mut endpoint = format!("namelen={namelen}");
+    if namelen >= 8 && range_is_readable(sockaddr, 8) {
+        let family = unsafe { *(sockaddr as *const u16) };
+        let port = unsafe { u16::from_be(*((sockaddr + 2) as *const u16)) };
+        let octets = unsafe { std::slice::from_raw_parts((sockaddr + 4) as *const u8, 4) };
+        endpoint = format!(
+            "family={family} ip={}.{}.{}.{} port={port}",
+            octets[0], octets[1], octets[2], octets[3]
+        );
+    }
+
+    log_connect_chain(label, hit, socket, &endpoint, return_address, saved_ebp);
+}
+
+/// Печатает снимок соединения: аргументы, цепочку и код вызывающего.
+#[cfg(target_arch = "x86")]
+fn log_connect_chain(
+    label: &str,
+    hit: u32,
+    socket: u32,
+    endpoint: &str,
+    return_address: usize,
+    saved_ebp: usize,
+) {
+    let mut frames = safe_ebp_chain(saved_ebp);
+    frames.retain(|frame| *frame != return_address);
+    let stack_frames = stack_return_candidates(read_stack_pointer());
+    let extra: Vec<usize> = stack_frames
+        .into_iter()
+        .filter(|frame| !frames.contains(frame))
+        .collect();
+    frames.extend(extra);
+    let mut chain = String::new();
+    for frame in frames.iter().take(12) {
+        if !chain.is_empty() {
+            chain.push_str(" <- ");
+        }
+        chain.push_str(&format!("0x{frame:08x}[{}]", describe_any_address(*frame)));
+    }
+    diag::log_line(&format!(
+        "connect_probe: probe={label} hit={hit} tid={} s=0x{socket:08x} {endpoint} \
+         ret=0x{return_address:08x}[{}] chain={chain}",
+        current_tid(),
+        describe_any_address(return_address)
+    ));
+
+    // Код вызывающего обработчика — исходные данные для автоматического
+    // открытия соединения без щелчка.
+    if hit <= 4 {
+        let start = function_start_for_frame(return_address);
+        log_hex_block(
+            &format!(
+                "connect_probe:   code@0x{start:08x}[{}]",
+                describe_any_address(start)
+            ),
+            start,
+            LOGIN_TRACE_CODE_DUMP,
+        );
+    }
+}
+
+/// Обработчик `ws2_32!connect(socket, sockaddr_in*, namelen)`.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_connect_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    unsafe { record_connect_call("connect", orig_esp) };
+}
+
+/// Обработчик `ws2_32!WSAConnect`: первые три аргумента те же, что у `connect`.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_wsa_connect_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    unsafe { record_connect_call("WSAConnect", orig_esp) };
+}
+
+/// Обработчик `ws2_32!getaddrinfo`: печатает искомое имя узла.
+///
+/// Клиент может открывать соединение по имени, и тогда `connect` покажет только
+/// разрешённый адрес. Строка `node` показывает, какое имя клиент запрашивает.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_getaddrinfo_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    unsafe { record_name_lookup("getaddrinfo", orig_esp, 10, 11) };
+}
+
+/// Обработчик `ws2_32!gethostbyname` — старый способ разрешения имени.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_gethostbyname_simple_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    unsafe { record_name_lookup("gethostbyname", orig_esp, 10, 0) };
+}
+
+/// Обработчик `ws2_32!WSAAsyncGetHostByName`: имя — третий аргумент.
+///
+/// Классический клиент Lineage2 разрешает адрес логин-сервера асинхронно, без
+/// `getaddrinfo`, поэтому эта проба нужна наравне с остальными.
+#[cfg(target_arch = "x86")]
+unsafe extern "C" fn iat_wsa_async_host_record(orig_esp: *const u32) {
+    if orig_esp.is_null() {
+        return;
+    }
+    unsafe { record_name_lookup("WSAAsyncGetHostByName", orig_esp, 12, 0) };
+}
+
+/// Печатает имя узла (и службу) из аргументов разрешения имени.
+///
+/// Индексы — слова стека от начала блока `pushad`: адрес возврата лежит в
+/// слове `+9`, аргументы начинаются с `+10`. `service_index == 0` — у вызова
+/// нет второго имени.
+#[cfg(target_arch = "x86")]
+unsafe fn record_name_lookup(
+    label: &str,
+    orig_esp: *const u32,
+    name_index: usize,
+    service_index: usize,
+) {
+    let hit = GETADDRINFO_PROBE_HITS.fetch_add(1, Ordering::SeqCst) + 1;
+    if hit > CONNECT_PROBE_LOG_HITS {
+        if hit == CONNECT_PROBE_LOG_HITS + 1 {
+            diag::log_line("connect_probe: дальнейшие разрешения имени не логируются");
+        }
+        return;
+    }
+
+    let return_address = unsafe { *orig_esp.add(9) } as usize;
+    let name = unsafe { *orig_esp.add(name_index) } as usize;
+    let service = if service_index == 0 {
+        String::new()
+    } else {
+        let service_address = unsafe { *orig_esp.add(service_index) } as usize;
+        format!(" service={}", c_string_at(service_address))
+    };
+
+    diag::log_line(&format!(
+        "connect_probe: probe={label} hit={hit} tid={} ret=0x{return_address:08x}[{}] \
+         node={}{service}",
+        current_tid(),
+        describe_any_address(return_address),
+        c_string_at(name)
+    ));
+
+    if hit <= 4 {
+        let start = function_start_for_frame(return_address);
+        log_hex_block(
+            &format!(
+                "connect_probe:   code@0x{start:08x}[{}]",
+                describe_any_address(start)
+            ),
+            start,
+            LOGIN_TRACE_CODE_DUMP,
+        );
+    }
+}
+
+/// Читает ANSI-строку по указателю (для имён узлов и служб).
+#[cfg(target_arch = "x86")]
+fn c_string_at(address: usize) -> String {
+    const MAX_BYTES: usize = 128;
+    if address == 0 || !range_is_readable(address, 1) {
+        return "-".to_string();
+    }
+    let mut text = String::new();
+    for index in 0..MAX_BYTES {
+        if !range_is_readable(address + index, 1) {
+            break;
+        }
+        let byte = unsafe { *((address + index) as *const u8) };
+        if byte == 0 {
+            break;
+        }
+        text.push(byte as char);
+    }
+    if text.is_empty() {
+        "-".to_string()
+    } else {
+        text
+    }
 }
 
 /// Простой, безопасный детур для l2.exe WSASend — тот же паттерн, что для send/WSASend.
@@ -3624,6 +5871,42 @@ fn log_code_region(label: &str, what: &str, base: u32, addr: u32) {
     ));
 }
 
+/// Ставит пробу сокетного импорта: сначала в `Engine.dll`, затем в `l2.exe`.
+///
+/// Соединение при входе может открывать как сетевой слой движка, так и
+/// обработчик экрана входа в основном модуле. Проба ставится в первый модуль,
+/// где нашёлся слот импорта; при неудаче второго тоже сообщает в журнал.
+fn install_value_import_probe(
+    engine_base: u32,
+    function: &str,
+    detour: usize,
+    tramp: &'static AtomicUsize,
+    hooks: &mut Vec<IatHook>,
+) {
+    let mut installed = IatHook::install(engine_base, function, detour, tramp, false);
+    let mut module = "engine";
+    if installed.is_none() {
+        let l2_base = l2_exe_base();
+        if l2_base != 0 && l2_base != engine_base {
+            installed = IatHook::install(l2_base, function, detour, tramp, false);
+            module = "l2.exe";
+        }
+    }
+    match installed {
+        Some(hook) => {
+            diag::log_line(&format!(
+                "engine_hook: IAT probe {function} hooked module={module} \
+                 slot=0x{:08x} orig=0x{:08x}",
+                hook.slot_addr, hook.original
+            ));
+            hooks.push(hook);
+        }
+        None => diag::log_line(&format!(
+            "engine_hook: IAT probe {function} slot not found — проба отключена"
+        )),
+    }
+}
+
 /// Ставит диагностические хуки на сокетные импорты `Engine.dll` и `l2.exe`.
 ///
 /// Это независимая от тел линия наблюдения: если сокетный слой считает
@@ -3755,6 +6038,47 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
             diag::log_line("engine_hook: IAT sendto slot not found — слой sendto отключён");
         }
     }
+
+    // connect / WSAConnect / getaddrinfo — путь открытия авторизационного
+    // соединения при входе. Слот ищется по значению, как и остальные импорты:
+    // у `Engine.dll` bound import без имён. Если слот не найден в `Engine.dll`,
+    // проба ставится в `l2.exe`: соединение может открывать обработчик экрана
+    // входа, а не сетевой слой движка.
+    install_value_import_probe(
+        engine_base,
+        "connect",
+        iat_connect_simple_detour as *const () as usize,
+        &IAT_CONNECT_TRAMP,
+        &mut hooks,
+    );
+    install_value_import_probe(
+        engine_base,
+        "WSAConnect",
+        iat_wsa_connect_simple_detour as *const () as usize,
+        &IAT_WSA_CONNECT_TRAMP,
+        &mut hooks,
+    );
+    install_value_import_probe(
+        engine_base,
+        "getaddrinfo",
+        iat_getaddrinfo_simple_detour as *const () as usize,
+        &IAT_GETADDRINFO_TRAMP,
+        &mut hooks,
+    );
+    install_value_import_probe(
+        engine_base,
+        "gethostbyname",
+        iat_gethostbyname_simple_detour as *const () as usize,
+        &IAT_GETHOSTBYNAME_TRAMP,
+        &mut hooks,
+    );
+    install_value_import_probe(
+        engine_base,
+        "WSAAsyncGetHostByName",
+        iat_wsa_async_host_detour as *const () as usize,
+        &IAT_WSA_ASYNC_HOST_TRAMP,
+        &mut hooks,
+    );
 
     // WSASend — uses IAT_WSASEND_TRAMP (simple trampoline pattern)
     let detour = iat_detour(IAT_KIND_WSASEND);  // iat_wsasend_simple_detour
@@ -4579,6 +6903,40 @@ fn l2_exe_base() -> u32 {
     unsafe { GetModuleHandleW(ptr::null()) as u32 }
 }
 
+/// Размер образа основного модуля по карте памяти.
+///
+/// PE-заголовки `l2.exe` протектор может стереть, тогда `SizeOfImage` из них
+/// не прочитать. Все секции образа лежат в одном выделении, поэтому размер
+/// собирается обходом `VirtualQuery` от базы, пока `AllocationBase` совпадает.
+fn module_image_size(base: u32) -> Option<u32> {
+    if base == 0 {
+        return None;
+    }
+    const MAX_IMAGE_SIZE: u32 = 0x4000_0000;
+    let mut address = base as usize;
+    let mut total = 0_u32;
+    for _ in 0..0x10000 {
+        let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        let written = unsafe {
+            VirtualQuery(
+                address as *const c_void,
+                &mut info,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if written == 0 || info.allocation_base != base as usize {
+            break;
+        }
+        let size = info.region_size.max(0x1000) as u32;
+        total = total.checked_add(size)?;
+        if total > MAX_IMAGE_SIZE {
+            return None;
+        }
+        address = address.checked_add(size as usize)?;
+    }
+    (total >= 0x10_0000).then_some(total)
+}
+
 /// Разрешённый адрес экспорта `ws2_32!function`, либо `None`.
 ///
 /// `GetModuleHandleW(L"ws2_32.dll")` возвращает базу загруженной библиотеки,
@@ -4696,6 +7054,9 @@ pub struct EngineBridge {
     /// счётчик попаданий; в [`BODY_PROBES`] нет поля хука, поэтому имя хранится
     /// рядом.
     body_hooks: Vec<(&'static str, InlineHook)>,
+    /// Диагностика выбора сервера: `AddNetworkQueue` (даёт `this` объекта
+    /// `UNetworkHandler`) и `RequestServerLogin` (аргументы и кадр стека).
+    server_select_slots: Vec<(&'static str, SlotHook)>,
     /// Диагностические хуки сокетного слоя (подмена IAT `Engine.dll`).
     iat_hooks: Vec<IatHook>,
     /// Хуки GameCrypt на thunk'ах дешифра и шифра: дают открытые пакеты.
@@ -4751,14 +7112,32 @@ impl EngineBridge {
         diag::log_line(&format!("engine_hook: engine base = 0x{base:08x}"));
         debug().note(&format!("base=0x{base:08x}"));
 
+        // Таблица имён экспортов нужна только для читаемого журнала выбора
+        // сервера: кадры стека печатаются как «функция+смещение».
+        build_export_name_table(base);
+
         // S2-RS: адрес vtable доказывается структурами образа, а не профилем.
         // `None` — безопасный отказ: сокетные хуки не ставятся вовсе.
         let socket_vtables = resolve_socket_vtables(base, profile_trusted);
         match socket_vtables {
-            Some((vtables, source)) => diag::log_line(&format!(
-                "engine_hook: socket vtables source={source} client=0x{:x} auth=0x{:x} dummy=0x{:x}",
-                vtables.client, vtables.auth, vtables.dummy
-            )),
+            Some((vtables, source)) => {
+                diag::log_line(&format!(
+                    "engine_hook: socket vtables source={source} client=0x{:x} auth=0x{:x} dummy=0x{:x}",
+                    vtables.client, vtables.auth, vtables.dummy
+                ));
+                // Имена слотов `CAuthSocket` — основа следующего шага: через
+                // `Connect` клиент открывает auth-соединение по щелчку. Слот
+                // импорта `connect` передаётся, чтобы отметить метод, который
+                // действительно его вызывает.
+                let connect_slot_va = ws2_export_address("connect")
+                    .and_then(|target| {
+                        find_import_slot_by_value(&ProcessImage { base }, "ws2_32.dll", target)
+                    })
+                    .map(|rva| base.wrapping_add(rva))
+                    .unwrap_or(0);
+                log_vtable_methods(base, "CAuthSocket", vtables.auth, connect_slot_va);
+                log_vtable_methods(base, "CClientSocket", vtables.client, connect_slot_va);
+            }
             None => diag::log_line(
                 "engine_hook: socket vtables NOT resolved — gamecrypt и recv probes не ставятся",
             ),
@@ -5211,15 +7590,21 @@ impl EngineBridge {
             None => None,
         };
 
+        // Диагностика выбора сервера: пассивные хуки, поведение клиента не
+        // меняют. Нужны, чтобы увидеть аргументы клиентского
+        // `RequestServerLogin` и получить `this` объекта `UNetworkHandler`.
+        let server_select_slots = install_server_select_hooks(&layout);
+
         diag::log_line(&format!(
-            "engine_hook: install done in {}ms (body probes={}, iat hooks={}, gamecrypt thunks={}, gamecrypt enc_slot={}, recv probes={}, auth encrypt slot={})",
+            "engine_hook: install done in {}ms (body probes={}, iat hooks={}, gamecrypt thunks={}, gamecrypt enc_slot={}, recv probes={}, auth encrypt slot={}, server select={})",
             started.elapsed().as_millis(),
             body_hooks.len(),
             iat_hooks.len(),
             gamecrypt.thunks.len(),
             gamecrypt.encrypt_slot,
             recv_probes.len(),
-            auth_encrypt_slot.is_some()
+            auth_encrypt_slot.is_some(),
+            server_select_slots.len()
         ));
 
         // `S2-ER-03`: момент готовности хуков. Первые Login-кадры IN/OUT
@@ -5249,6 +7634,7 @@ impl EngineBridge {
         Ok(Self {
             hooks: inline_hooks,
             body_hooks,
+            server_select_slots,
             iat_hooks,
             gamecrypt_thunks: gamecrypt.thunks,
             recv_probes,
@@ -5387,6 +7773,12 @@ impl EngineBridge {
             hook.uninstall();
         }
         self.body_hooks.clear();
+
+        // Снимаем диагностику выбора сервера
+        for (_, hook) in &mut self.server_select_slots {
+            hook.restore();
+        }
+        self.server_select_slots.clear();
 
         // Снимаем inline-хуки приёма и отправки
         for (_, hook) in &mut self.hooks {
@@ -5547,10 +7939,56 @@ impl EngineBridge {
             login_send_path_ready(),
             pending_send_commands()
         );
+        let server_select = if self.server_select_slots.is_empty() {
+            "none".to_owned()
+        } else {
+            self.server_select_slots
+                .iter()
+                .map(|(label, hook)| format!("{label}={}", hook.verify_patched()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Значения, извлечённые клиентом из `L2ParamStack` при вызове
+        // `RequestServerLogin`. Печатаются, чтобы после хука было видно, что
+        // именно пришло из стека и куда это легло.
+        #[cfg(target_arch = "x86")]
+        let login_values = {
+            let first = SERVER_LOGIN_VALUE_GLOBALS[0].load(Ordering::SeqCst) as usize;
+            let second = SERVER_LOGIN_VALUE_GLOBALS[1].load(Ordering::SeqCst) as usize;
+            format!(
+                "0x{:08x},0x{:08x}",
+                read_u32_checked(first).unwrap_or(0),
+                read_u32_checked(second).unwrap_or(0)
+            )
+        };
+        #[cfg(not(target_arch = "x86"))]
+        let login_values = "none".to_owned();
+        // Живой объект `UNetworkHandler` ищется дважды: когда появился
+        // auth-сокет (объект уже создан) и после первого вызова метода. Это
+        // проверка, что автовход сможет найти объект без ручного щелчка.
+        #[cfg(target_arch = "x86")]
+        {
+            if AUTH_SOCKET_CONTEXT.load(Ordering::SeqCst) != 0
+                && !UNH_SCAN_LOGIN_DONE.swap(true, Ordering::SeqCst)
+            {
+                log_unh_instances("login");
+            }
+            if UNH_SCAN_HIT_PENDING.swap(false, Ordering::SeqCst)
+                && !UNH_SCAN_HIT_DONE.swap(true, Ordering::SeqCst)
+            {
+                log_unh_instances("hit");
+            }
+        }
         format!(
             "patch now: body recv={recv_ok} send={send_ok} iat={iat_text} \
              gamecrypt={gamecrypt_text} recv_probes={recv_probes} probes={body_text} \
-             send_pump={send_pump}\n{}",
+             server_select={server_select} hits={}/{}/{} unh_this=0x{:08x} engine_this=0x{:08x} \
+             login_values={login_values} send_pump={send_pump}\n{}",
+            SERVER_LOGIN_HITS.load(Ordering::Relaxed),
+            NETWORK_QUEUE_HITS.load(Ordering::Relaxed),
+            AUTH_SELECT_SUCCESS_HITS.load(Ordering::Relaxed),
+            UNETWORKHANDLER_THIS.load(Ordering::Relaxed),
+            GAME_ENGINE_THIS.load(Ordering::Relaxed),
             debug().snapshot()
         )
     }
@@ -5631,6 +8069,9 @@ impl EngineBridge {
         }
         for (_, hook) in &mut self.body_hooks {
             hook.uninstall();
+        }
+        for (_, hook) in &mut self.server_select_slots {
+            hook.restore();
         }
         drop(freezer);
 

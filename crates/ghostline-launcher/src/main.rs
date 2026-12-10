@@ -91,6 +91,34 @@ struct Options {
     /// Передаётся probe как `--send-stream`; `None` — поведение по умолчанию
     /// (`game`).
     send_stream: Option<String>,
+    /// Сценарий автовхода: probe сам проходит шаги входа пакетами
+    /// (`RequestServerList`, `RequestServerLogin`, `CharacterSelected`) и вход
+    /// в мир. Человек выбирает сохранённый аккаунт.
+    auto_login: bool,
+    /// `serverId` для синтетического `RequestServerLogin`.
+    auto_login_server: u8,
+    /// Слот персонажа для `CharacterSelected`.
+    auto_login_slot: u32,
+    /// Отправлять `RequestServerLogin` из probe (эксперимент).
+    auto_login_synthetic_server_login: bool,
+    /// Просить адаптер вызвать клиентский `RequestServerLogin` (по умолчанию
+    /// выключено до подтверждения на живом прогоне).
+    auto_login_engine_server_login: bool,
+    /// Отправлять `RequestServerList` из probe, не дожидаясь подтверждения
+    /// соглашения (эксперимент).
+    auto_login_synthetic_server_list: bool,
+    /// Задержка перед каждым синтетическим кадром автовхода.
+    ///
+    /// Клиент не отправляет шаги входа мгновенно, и слишком ранний кадр сервер
+    /// отвергает (`0.1.208`). Пауза 5 с даёт медленной машине время
+    /// отрисовать экран.
+    auto_login_packet_delay_ms: u64,
+    /// Логин для автоматического входа (пусто — экран входа остаётся человеку).
+    auto_login_user: String,
+    /// Пароль для автоматического входа.
+    auto_login_password: String,
+    /// Третий параметр `RequestAuthLogin`: тип входа сохранённого аккаунта.
+    auto_login_type: u32,
 }
 
 struct Logger {
@@ -533,6 +561,63 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
                 let normalized = value.trim().to_ascii_lowercase();
                 if normalized == "game" || normalized == "login" {
                     opts.send_stream = Some(normalized);
+                }
+            }
+            "auto_login" => {
+                if let Some(flag) = parse_bool(&value) {
+                    opts.auto_login = flag;
+                }
+            }
+            "auto_login_server" => {
+                if let Ok(server_id) = value.trim().parse::<u8>() {
+                    if server_id > 0 {
+                        opts.auto_login_server = server_id;
+                    }
+                }
+            }
+            "auto_login_slot" => {
+                if let Ok(slot) = value.trim().parse::<u32>() {
+                    opts.auto_login_slot = slot;
+                }
+            }
+            // Эксперимент: probe сам отправляет `RequestServerLogin`.
+            "auto_login_synthetic_server_login" => {
+                if let Some(flag) = parse_bool(&value) {
+                    opts.auto_login_synthetic_server_login = flag;
+                }
+            }
+            // Клиентский вызов `RequestServerLogin`: соединение открывает сам
+            // клиент, поэтому этот режим предпочтительнее синтетического кадра.
+            "auto_login_engine_server_login" => {
+                if let Some(flag) = parse_bool(&value) {
+                    opts.auto_login_engine_server_login = flag;
+                }
+            }
+            // Эксперимент: probe сам запрашивает список серверов, не дожидаясь
+            // клика соглашения. Ранний запрос клиент может не показать.
+            "auto_login_synthetic_server_list" => {
+                if let Some(flag) = parse_bool(&value) {
+                    opts.auto_login_synthetic_server_list = flag;
+                }
+            }
+            // Пауза перед каждым синтетическим кадром автовхода: экран клиента
+            // должен успеть отрисоваться, иначе сервер отвергает кадр (`0.1.208`).
+            "auto_login_packet_delay_ms" => {
+                if let Ok(delay) = value.trim().parse::<u64>() {
+                    opts.auto_login_packet_delay_ms = delay;
+                }
+            }
+            // Реквизиты автоматического входа. Пустой логин оставляет экран
+            // входа человеку; значения передаются probe как есть.
+            "auto_login_user" => {
+                opts.auto_login_user = value.trim().to_owned();
+            }
+            "auto_login_password" => {
+                opts.auto_login_password = value.trim().to_owned();
+            }
+            "auto_login_type" => {
+                if let Ok(login_type) = value.trim().parse::<u32>() {
+                    opts.auto_login_type = login_type;
                 }
             }
             "no_raw" => {
@@ -1154,6 +1239,11 @@ fn main() -> ExitCode {
         logger.error(&format!("ERR-GL-005 — {}", msg));
         return pause_and_exit(&mut logger, 2);
     }
+    if let Err(msg) = validate_options(&opts) {
+        let mut logger = Logger::new(&exe_dir.join("logs"), false);
+        logger.error(&format!("ERR-GL-005 — {}", msg));
+        return pause_and_exit(&mut logger, 2);
+    }
 
     // Каталог логов: из конфига (по умолчанию `logs` рядом с лаунчером).
     let logs_dir = resolve_log_dir(&exe_dir, opts.log_dir.as_deref());
@@ -1426,6 +1516,74 @@ fn main() -> ExitCode {
             opts.send_stream.as_deref().unwrap_or("game")
         ));
     }
+    let auto_login_server = opts.auto_login_server.to_string();
+    let auto_login_slot = opts.auto_login_slot.to_string();
+    let auto_login_packet_delay_ms = opts.auto_login_packet_delay_ms.to_string();
+    let auto_login_type = opts.auto_login_type.to_string();
+    if opts.auto_login {
+        probe_args.push("--auto-login");
+        probe_args.push("--auto-login-server");
+        probe_args.push(&auto_login_server);
+        probe_args.push("--auto-login-slot");
+        probe_args.push(&auto_login_slot);
+        probe_args.push("--auto-login-packet-delay-ms");
+        probe_args.push(&auto_login_packet_delay_ms);
+        if !opts.auto_login_user.is_empty() {
+            probe_args.push("--auto-login-user");
+            probe_args.push(&opts.auto_login_user);
+            probe_args.push("--auto-login-password");
+            probe_args.push(&opts.auto_login_password);
+            probe_args.push("--auto-login-type");
+            probe_args.push(&auto_login_type);
+        }
+        if opts.auto_login_synthetic_server_login {
+            probe_args.push("--auto-login-synthetic-server-login");
+        }
+        if opts.auto_login_engine_server_login {
+            probe_args.push("--auto-login-engine-server-login");
+        }
+        if opts.auto_login_synthetic_server_list {
+            probe_args.push("--auto-login-synthetic-server-list");
+        }
+        logger.info(&format!(
+            "AUTO-LOGIN: probe проходит шаги входа пакетами, пауза {} мс; слот={}, server id={}",
+            opts.auto_login_packet_delay_ms, opts.auto_login_slot, opts.auto_login_server
+        ));
+        if opts.auto_login_synthetic_server_list {
+            logger.info("Выберите сохранённый аккаунт двойным щелчком.");
+            if opts.auto_login_engine_server_login {
+                logger.info(
+                    "Probe сам запросит список серверов и попросит клиент выбрать сервер; персонажа и вход в мир probe выполнит сам.",
+                );
+            } else {
+                logger.info(
+                    "Probe сам запросит список серверов; затем выберите сервер одним щелчком — персонажа и вход в мир probe выполнит сам.",
+                );
+            }
+        } else {
+            logger.info("Выберите сохранённый аккаунт двойным щелчком; дальше probe входит сам.");
+        }
+        if opts.auto_login_synthetic_server_list {
+            logger.info("ЭКСПЕРИМЕНТ: probe сам отправит RequestServerList, не дожидаясь соглашения.");
+        }
+        if opts.auto_login_engine_server_login {
+            logger.info(
+                "AUTO-LOGIN: выбор сервера выполнит сам клиент (RequestServerLogin в игровом потоке).",
+            );
+        }
+        if opts.auto_login_synthetic_server_login {
+            logger.info("ЭКСПЕРИМЕНТ: probe сам отправит RequestServerLogin.");
+        }
+        if opts.auto_login_user.is_empty() {
+            logger.info(
+                "AUTO-LOGIN: логин/пароль не заданы (auto_login_user) — вход выполняет человек.",
+            );
+        } else {
+            logger.info(
+                "AUTO-LOGIN: вход выполнит клиентский RequestAuthLogin; логин/пароль из ghostline.ini.",
+            );
+        }
+    }
     let (probe_code, probe_out, probe_err) = match run_hidden(&tools_dir, "ghostline-probe.exe", &probe_args, &mut logger) {
         Ok(r) => r,
         Err(e) => {
@@ -1463,6 +1621,19 @@ fn main() -> ExitCode {
         // успешное завершение наблюдения ещё не значит, что оба направления
         // принесли события. При `engine_packet` нужны пакеты в обе стороны.
         let engine_packet = opts.backend.unwrap_or(1) != 0;
+        if opts.auto_login {
+            match parse_auto_login(&probe_out) {
+                Some(summary) => {
+                    logger.info(&format!("AUTO-LOGIN ИТОГ: {summary}"));
+                    if !summary.contains("entered_world=true") {
+                        logger.error(
+                            "Автовход не завершён: персонаж не в мире. Остановка видна в списке событий auto_login выше.",
+                        );
+                    }
+                }
+                None => logger.error("Автовход: в выводе probe нет строки auto_login."),
+            }
+        }
         match parse_traffic(&probe_out) {
             _ if !engine_packet => {
                 logger.info("[+] ПРИЁМКА ПРОЙДЕНА (диагностический режим)");
@@ -1505,6 +1676,15 @@ fn parse_traffic(probe_out: &str) -> Option<(u64, u64)> {
         .lines()
         .find(|line| line.trim_start().starts_with("traffic:"))?;
     Some((read_counter(line, "packet_in=")?, read_counter(line, "packet_out=")?))
+}
+
+/// Возвращает строку `auto_login: sent=… acks=… entered_world=…` из stdout
+/// наблюдателя; `None`, если её нет.
+fn parse_auto_login(probe_out: &str) -> Option<&str> {
+    probe_out
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("auto_login:"))
 }
 
 /// Читает целое число сразу после `key` в строке (до первого нецифрового символа).
@@ -1573,6 +1753,16 @@ fn default_options() -> Options {
         log_dir: None,
         send_hex: None,
         send_stream: None,
+        auto_login: false,
+        auto_login_server: 1,
+        auto_login_slot: 1,
+        auto_login_synthetic_server_login: false,
+        auto_login_engine_server_login: false,
+        auto_login_synthetic_server_list: false,
+        auto_login_packet_delay_ms: 5000,
+        auto_login_user: String::new(),
+        auto_login_password: String::new(),
+        auto_login_type: 0,
     }
 }
 
@@ -1664,6 +1854,62 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
                 }
                 opts.send_stream = Some(normalized);
             }
+            "--auto-login" => opts.auto_login = true,
+            "--auto-login-server" => {
+                i += 1;
+                let val = args.get(i).ok_or("--auto-login-server requires a value")?;
+                let server_id: u8 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-server: {val}"))?;
+                if server_id == 0 {
+                    return Err("--auto-login-server must be > 0".to_owned());
+                }
+                opts.auto_login_server = server_id;
+            }
+            "--auto-login-slot" => {
+                i += 1;
+                let val = args.get(i).ok_or("--auto-login-slot requires a value")?;
+                opts.auto_login_slot = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-slot: {val}"))?;
+            }
+            "--auto-login-synthetic-server-login" => {
+                opts.auto_login_synthetic_server_login = true;
+            }
+            "--auto-login-engine-server-login" => {
+                opts.auto_login_engine_server_login = true;
+            }
+            "--auto-login-synthetic-server-list" => {
+                opts.auto_login_synthetic_server_list = true;
+            }
+            "--auto-login-packet-delay-ms" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--auto-login-packet-delay-ms requires a value")?;
+                opts.auto_login_packet_delay_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-packet-delay-ms: {val}"))?;
+            }
+            "--auto-login-user" => {
+                i += 1;
+                let val = args.get(i).ok_or("--auto-login-user requires a value")?;
+                opts.auto_login_user = val.clone();
+            }
+            "--auto-login-password" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--auto-login-password requires a value")?;
+                opts.auto_login_password = val.clone();
+            }
+            "--auto-login-type" => {
+                i += 1;
+                let val = args.get(i).ok_or("--auto-login-type requires a value")?;
+                opts.auto_login_type = val
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-login-type: {val}"))?;
+            }
             "--elevated" => {},
             "-h" | "--help" => {
                 print_usage();
@@ -1676,10 +1922,21 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Проверяет несовместимые сочетания настроек перед запуском.
+fn validate_options(opts: &Options) -> Result<(), String> {
+    if opts.auto_login && opts.send_hex.is_some() {
+        return Err(
+            "auto_login несовместим с send_hex: выберите автовход или эхо-тест".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Умолчания + аргументы (без ini) — используется в тестах.
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut opts = default_options();
     apply_args(&mut opts, args)?;
+    validate_options(&opts)?;
     Ok(opts)
 }
 
@@ -1701,6 +1958,16 @@ fn print_usage() {
     println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
     println!("  --send-hex <HEX>     Один раз отправить кадр SendPacket (эхо-тест)");
     println!("  --send-stream <s>    Соединение для send-hex: game (default) или login");
+    println!("  --auto-login         Самому пройти шаги входа пакетами и войти в мир (после выбора аккаунта)");
+    println!("  --auto-login-server <N>  serverId для синтетического RequestServerLogin (эксперимент)");
+    println!("  --auto-login-slot <N>    Слот персонажа для автовхода (default: 1)");
+    println!("  --auto-login-synthetic-server-login  Отправлять RequestServerLogin из probe (эксперимент)");
+    println!("  --auto-login-engine-server-login     Выбор сервера клиентским RequestServerLogin (игровой поток)");
+    println!("  --auto-login-synthetic-server-list   Отправлять RequestServerList из probe до соглашения (эксперимент)");
+    println!("  --auto-login-packet-delay-ms <MS>    Пауза перед каждым синтетическим кадром (default: 5000)");
+    println!("  --auto-login-user <LOGIN>            Логин для клиентского RequestAuthLogin");
+    println!("  --auto-login-password <PASS>         Пароль для клиентского RequestAuthLogin");
+    println!("  --auto-login-type <N>                Третий параметр RequestAuthLogin (default: 0)");
     println!("  --raw                Принято для совместимости: сырые байты пишутся по умолчанию");
     println!("  --no-raw             Не писать сырые байты (только метаданные)");
     println!("  --json               JSON вывод");
@@ -1909,6 +2176,65 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_login_from_ini_and_args() {
+        // Автовход включается в ini и настраивается сервером и слотом.
+        let mut opts = default_options();
+        assert!(!opts.auto_login);
+        assert_eq!(opts.auto_login_server, 1);
+        assert_eq!(opts.auto_login_slot, 1);
+        assert_eq!(opts.auto_login_packet_delay_ms, 5000);
+        assert!(!opts.auto_login_synthetic_server_list);
+        apply_ini_content(
+            &mut opts,
+            "[launcher]\nauto_login=1\nauto_login_server=4\nauto_login_slot=2\nauto_login_packet_delay_ms=2000\nauto_login_synthetic_server_list=1\n",
+        );
+        assert!(opts.auto_login);
+        assert_eq!(opts.auto_login_server, 4);
+        assert_eq!(opts.auto_login_slot, 2);
+        assert_eq!(opts.auto_login_packet_delay_ms, 2000);
+        assert!(opts.auto_login_synthetic_server_list);
+
+        // Аргументы переопределяют ini.
+        let args: Vec<String> = [
+            "--auto-login",
+            "--auto-login-server",
+            "7",
+            "--auto-login-slot",
+            "3",
+            "--auto-login-packet-delay-ms",
+            "1200",
+            "--auto-login-synthetic-server-list",
+        ]
+        .map(String::from)
+        .to_vec();
+        let opts = parse_options(&args).unwrap();
+        assert!(opts.auto_login);
+        assert_eq!(opts.auto_login_server, 7);
+        assert_eq!(opts.auto_login_slot, 3);
+        assert_eq!(opts.auto_login_packet_delay_ms, 1200);
+        assert!(opts.auto_login_synthetic_server_list);
+
+        // Нулевой serverId отвергается: probe отправил бы неверный запрос.
+        let bad: Vec<String> = ["--auto-login-server", "0"].map(String::from).to_vec();
+        assert!(parse_options(&bad).is_err());
+    }
+
+    #[test]
+    fn test_auto_login_rejects_send_hex() {
+        // Два режима несовместимы: автовход сам управляет кадрами, эхо-тест
+        // отправляет один заданный кадр. Смешение дало бы непредсказуемый вход.
+        let mixed: Vec<String> = ["--auto-login", "--send-hex", "030038"]
+            .map(String::from)
+            .to_vec();
+        assert!(parse_options(&mixed).is_err());
+
+        let mut opts = default_options();
+        opts.auto_login = true;
+        opts.send_hex = Some("030038".to_owned());
+        assert!(validate_options(&opts).is_err());
+    }
+
+    #[test]
     fn test_default_capture_window_is_sixty_seconds() {
         // Окно по умолчанию — 60 с: вход и первые действия в мире успевают
         // без увеличения `duration_ms`.
@@ -1970,6 +2296,16 @@ mod tests {
         assert_eq!(parse_traffic("run: stop_reason=x"), None);
         assert_eq!(parse_traffic("traffic: packet_in=abc packet_out=1"), None);
         assert_eq!(parse_traffic("traffic: packet_in=1"), None);
+    }
+
+    #[test]
+    fn test_parse_auto_login_finds_summary_line() {
+        let out = "traffic: packet_in=6 (780 байт) packet_out=6 (471 байт)\nauto_login: sent=1 acks=1 ack_errors=0 entered_world=true\n";
+        assert_eq!(
+            parse_auto_login(out),
+            Some("auto_login: sent=1 acks=1 ack_errors=0 entered_world=true")
+        );
+        assert_eq!(parse_auto_login("run: stop_reason=duration_elapsed"), None);
     }
 
     #[test]

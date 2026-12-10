@@ -73,6 +73,10 @@ pub enum FrameKind {
     PacketOut = 0x0031,
     SendPacket = 0x0032,
     SendPacketAck = 0x0033,
+    ServerLogin = 0x0034,
+    ServerLoginAck = 0x0035,
+    AuthLogin = 0x0036,
+    AuthLoginAck = 0x0037,
 
     Stop = 0x0040,
     StopAck = 0x0041,
@@ -96,6 +100,10 @@ impl FrameKind {
             0x0031 => Ok(Self::PacketOut),
             0x0032 => Ok(Self::SendPacket),
             0x0033 => Ok(Self::SendPacketAck),
+            0x0034 => Ok(Self::ServerLogin),
+            0x0035 => Ok(Self::ServerLoginAck),
+            0x0036 => Ok(Self::AuthLogin),
+            0x0037 => Ok(Self::AuthLoginAck),
             0x0040 => Ok(Self::Stop),
             0x0041 => Ok(Self::StopAck),
             other => Err(ProtoError::UnsupportedKind(other)),
@@ -385,6 +393,34 @@ pub enum Message {
         status: u32,
         bridge_tick_ms: u64,
     },
+    /// Просьба вызвать клиентский `UNetworkHandler::RequestServerLogin`.
+    ///
+    /// В отличие от `SendPacket` кадр собирает не probe, а сам клиент: движку
+    /// передаётся тот же `L2ParamStack` (`serverId`, `ip`, `port`), который
+    /// строит обработчик окна выбора сервера. Так клиент сам открывает игровое
+    /// соединение после `PlayOk`.
+    ServerLogin {
+        server_id: u32,
+        ip: u32,
+        port: u32,
+    },
+    ServerLoginAck {
+        status: u32,
+    },
+    /// Просьба вызвать клиентский `UNetworkHandler::RequestAuthLogin`.
+    ///
+    /// Метод сам копирует реквизиты в клиентские буферы, разрешает имя
+    /// auth-сервера, открывает соединение и отправляет `RequestGGAuth`.
+    /// `login_type` — третий аргумент метода (в штатном входе клиент передаёт
+    /// тип входа сохранённого аккаунта).
+    AuthLogin {
+        user: String,
+        password: String,
+        login_type: u32,
+    },
+    AuthLoginAck {
+        status: u32,
+    },
     Stop {
         reason: String,
     },
@@ -411,6 +447,10 @@ impl Message {
             Self::PacketOut { .. } => FrameKind::PacketOut,
             Self::SendPacket { .. } => FrameKind::SendPacket,
             Self::SendPacketAck { .. } => FrameKind::SendPacketAck,
+            Self::ServerLogin { .. } => FrameKind::ServerLogin,
+            Self::ServerLoginAck { .. } => FrameKind::ServerLoginAck,
+            Self::AuthLogin { .. } => FrameKind::AuthLogin,
+            Self::AuthLoginAck { .. } => FrameKind::AuthLoginAck,
             Self::Stop { .. } => FrameKind::Stop,
             Self::StopAck { .. } => FrameKind::StopAck,
         }
@@ -551,6 +591,36 @@ impl Message {
             } => {
                 payload.extend_from_slice(&status.to_le_bytes());
                 payload.extend_from_slice(&bridge_tick_ms.to_le_bytes());
+            }
+            Self::ServerLogin {
+                server_id,
+                ip,
+                port,
+            } => {
+                payload.extend_from_slice(&server_id.to_le_bytes());
+                payload.extend_from_slice(&ip.to_le_bytes());
+                payload.extend_from_slice(&port.to_le_bytes());
+            }
+            Self::ServerLoginAck { status } => {
+                payload.extend_from_slice(&status.to_le_bytes());
+            }
+            Self::AuthLogin {
+                user,
+                password,
+                login_type,
+            } => {
+                for text in [user, password] {
+                    let bytes = text.as_bytes();
+                    let len = u16::try_from(bytes.len()).map_err(|_| {
+                        ProtoError::FrameTooLarge(HEADER_LEN + 6 + bytes.len())
+                    })?;
+                    payload.extend_from_slice(&len.to_le_bytes());
+                    payload.extend_from_slice(bytes);
+                }
+                payload.extend_from_slice(&login_type.to_le_bytes());
+            }
+            Self::AuthLoginAck { status } => {
+                payload.extend_from_slice(&status.to_le_bytes());
             }
             Self::Stop { reason } => {
                 let bytes = reason.as_bytes();
@@ -727,6 +797,38 @@ impl Message {
                     bridge_tick_ms: read_u64(p, 4),
                 }
             }
+            FrameKind::ServerLogin => {
+                require_exact(p, 12)?;
+                Self::ServerLogin {
+                    server_id: read_u32(p, 0),
+                    ip: read_u32(p, 4),
+                    port: read_u32(p, 8),
+                }
+            }
+            FrameKind::ServerLoginAck => {
+                require_exact(p, 4)?;
+                Self::ServerLoginAck {
+                    status: read_u32(p, 0),
+                }
+            }
+            FrameKind::AuthLogin => {
+                let (user, offset) = read_auth_login_string(p, 0)?;
+                let (password, offset) = read_auth_login_string(p, offset)?;
+                if offset + 4 != p.len() {
+                    return Err(ProtoError::InvalidPayload("auth login login_type mismatch"));
+                }
+                Self::AuthLogin {
+                    user,
+                    password,
+                    login_type: read_u32(p, offset),
+                }
+            }
+            FrameKind::AuthLoginAck => {
+                require_exact(p, 4)?;
+                Self::AuthLoginAck {
+                    status: read_u32(p, 0),
+                }
+            }
             FrameKind::Stop => {
                 if p.len() < 2 {
                     return Err(ProtoError::InvalidPayload("stop payload too short"));
@@ -756,6 +858,26 @@ fn require_exact(p: &[u8], expected: usize) -> Result<(), ProtoError> {
         return Err(ProtoError::InvalidPayload("unexpected fixed payload length"));
     }
     Ok(())
+}
+
+/// Читает строку автовхода (`u16` длина + UTF-8) начиная со смещения `offset`.
+///
+/// Возвращает саму строку и смещение сразу после неё. Ошибка `InvalidPayload`
+/// при нехватке байт длины/тела или неверной UTF-8.
+fn read_auth_login_string(p: &[u8], offset: usize) -> Result<(String, usize), ProtoError> {
+    if offset + 2 > p.len() {
+        return Err(ProtoError::InvalidPayload("auth login string length truncated"));
+    }
+    let len = read_u16(p, offset) as usize;
+    let start = offset + 2;
+    let end = start + len;
+    if end > p.len() {
+        return Err(ProtoError::InvalidPayload("auth login string body truncated"));
+    }
+    let text = std::str::from_utf8(&p[start..end])
+        .map_err(|_| ProtoError::InvalidPayload("auth login string is not valid utf-8"))?
+        .to_owned();
+    Ok((text, end))
 }
 
 fn decode_observed_packet(p: &[u8]) -> Result<(u64, StreamKind, u8, Vec<u8>), ProtoError> {
@@ -877,6 +999,18 @@ mod tests {
                 status: 0,
                 bridge_tick_ms: 1_000_005,
             },
+            Message::ServerLogin {
+                server_id: 1,
+                ip: 0x12ba_4b05,
+                port: 7778,
+            },
+            Message::ServerLoginAck { status: 0 },
+            Message::AuthLogin {
+                user: "test-user".to_owned(),
+                password: "p@ss word".to_owned(),
+                login_type: 0,
+            },
+            Message::AuthLoginAck { status: 0 },
             Message::Stop {
                 reason: "user requested stop".to_owned(),
             },
@@ -1040,6 +1174,8 @@ mod tests {
             FrameKind::PacketOut,
             FrameKind::SendPacket,
             FrameKind::SendPacketAck,
+            FrameKind::ServerLogin,
+            FrameKind::ServerLoginAck,
             FrameKind::Stop,
             FrameKind::StopAck,
         ] {

@@ -462,6 +462,139 @@ pub fn resolve_socket_classes<M: ImageMemory>(
     ResolutionReport { classes }
 }
 
+/// RVA всех vtables класса по его RTTI-имени (`.?AVClass@@`).
+///
+/// Повторяет проверки 1–4 [`resolve_class`] (имя → `TypeDescriptor` → `COL` →
+/// `vtbl`) без привязки к сокетным слотам. Нужна, когда слот виртуального
+/// метода неизвестен по смещению: таблицы находят по классу, а нужный слот —
+/// по телу функции ([`crate::hook::runtime`]).
+///
+/// Возвращается несколько таблиц: у класса с несколькими базами (например,
+/// `UNetworkHandler : UObject, FExec`) MSVC создаёт отдельную vtable на каждый
+/// подобъект, и все их `COL` ссылаются на общий `TypeDescriptor` с разным
+/// смещением. Поэтому вызывающий код сам ищет слот в каждой таблице.
+pub fn resolve_vtables_by_rtti_name<M: ImageMemory>(
+    memory: &M,
+    base: u32,
+    image_size: u32,
+    rtti_name: &str,
+) -> Result<Vec<u32>, String> {
+    let mut needle = Vec::with_capacity(rtti_name.len() + 1);
+    needle.extend_from_slice(rtti_name.as_bytes());
+    needle.push(0);
+
+    let name_hits = find_all_bytes(memory, image_size, &needle);
+    if name_hits.len() != 1 {
+        return Err(format!("строк '{rtti_name}' в образе: {}", name_hits.len()));
+    }
+    let name_rva = name_hits[0];
+
+    let type_descriptor_rva = name_rva
+        .checked_sub(TYPE_DESCRIPTOR_NAME_OFFSET)
+        .ok_or_else(|| format!("строка 0x{name_rva:x} ближе 8 байт к началу образа"))?;
+    let Some(p_vf_table) = read_u32_at(memory, type_descriptor_rva) else {
+        return Err(format!(
+            "TypeDescriptor 0x{type_descriptor_rva:x} не читается"
+        ));
+    };
+    if p_vf_table != 0 && (p_vf_table < base || p_vf_table.wrapping_sub(base) >= image_size) {
+        return Err(format!("pVFTable 0x{p_vf_table:08x} вне образа"));
+    }
+    if read_u32_at(memory, type_descriptor_rva + 4) != Some(0) {
+        return Err(format!(
+            "spare TypeDescriptor 0x{type_descriptor_rva:x} не равен нулю"
+        ));
+    }
+
+    let type_descriptor_va = base.wrapping_add(type_descriptor_rva);
+    let mut locators: Vec<u32> = find_all_u32(memory, image_size, type_descriptor_va)
+        .into_iter()
+        .filter_map(|hit| hit.checked_sub(LOCATOR_TYPE_DESCRIPTOR_OFFSET))
+        .filter(|&locator_rva| locator_readable(memory, image_size, locator_rva))
+        .filter(|&locator_rva| {
+            read_u32_at(memory, locator_rva) == Some(EXPECTED_LOCATOR_SIGNATURE)
+                && read_u32_at(memory, locator_rva + LOCATOR_TYPE_DESCRIPTOR_OFFSET)
+                    == Some(type_descriptor_va)
+        })
+        .collect();
+    locators.sort_unstable();
+    locators.dedup();
+    if locators.is_empty() {
+        return Err("подходящих COL: 0".to_string());
+    }
+
+    let mut vtables: Vec<u32> = Vec::new();
+    for locator_rva in locators {
+        let locator_va = base.wrapping_add(locator_rva);
+        vtables.extend(
+            find_all_u32(memory, image_size, locator_va)
+                .into_iter()
+                .filter_map(|hit| hit.checked_add(VTABLE_BACKLINK_OFFSET))
+                .filter(|&vtable_rva| {
+                    vtable_rva < image_size
+                        && read_u32_at(memory, vtable_rva.wrapping_sub(VTABLE_BACKLINK_OFFSET))
+                            == Some(locator_va)
+                }),
+        );
+    }
+    vtables.sort_unstable();
+    vtables.dedup();
+    if vtables.is_empty() {
+        return Err("кандидатов vtable по ссылке на COL: 0".to_string());
+    }
+    Ok(vtables)
+}
+
+/// Максимальная длина RTTI-имени, которую имеет смысл читать.
+const RTTI_NAME_MAX: usize = 200;
+/// Минимальная длина имени с учётом суффикса `@@`.
+const RTTI_NAME_MIN: usize = 8;
+
+/// Перечисляет RTTI-имена классов образа (`.?AV...@@`, `.?AU...@@`).
+///
+/// Диагностика для поиска классов экрана входа и списка сохранённых аккаунтов:
+/// `Engine.dll` и `l2.exe` недоступны на диске, поэтому имена можно получить
+/// только из памяти живого процесса. Возвращает отсортированный список без
+/// повторов; фильтрацию по ключевым словам делает вызывающий код.
+pub fn enumerate_rtti_names<M: ImageMemory>(memory: &M, image_size: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    for prefix in [&b".?AV"[..], &b".?AU"[..]] {
+        for hit in find_all_bytes(memory, image_size, prefix) {
+            if let Some(name) = read_rtti_name_at(memory, hit, image_size) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Читает одно RTTI-имя по адресу строки.
+///
+/// Чтение идёт одним блоком: побайтовые обращения к чужой памяти слишком дороги
+/// при перечислении тысяч типов. Строка обязана быть печатной ASCII и
+/// завершаться `@@` — так отсекаются случайные совпадения с `.?AV`.
+fn read_rtti_name_at<M: ImageMemory>(memory: &M, rva: u32, image_size: u32) -> Option<String> {
+    let end = rva.checked_add(RTTI_NAME_MAX as u32)?;
+    if end > image_size {
+        return None;
+    }
+    let mut buffer = [0_u8; RTTI_NAME_MAX];
+    if !memory.read(rva, &mut buffer) {
+        return None;
+    }
+    let terminator = buffer.iter().position(|&byte| byte == 0)?;
+    let name = &buffer[..terminator];
+    if name.len() < RTTI_NAME_MIN || !name.ends_with(b"@@") {
+        return None;
+    }
+    if !name.iter().all(|&byte| (0x20..=0x7e).contains(&byte)) {
+        return None;
+    }
+    String::from_utf8(name.to_vec()).ok()
+}
+
 fn resolve_class<M: ImageMemory>(
     memory: &M,
     base: u32,
@@ -1057,6 +1190,26 @@ mod tests {
     }
 
     #[test]
+    fn enumerates_rtti_names_and_skips_garbage() {
+        let mut builder = ImageBuilder::new();
+        builder.put_bytes(0x100, b".?AVCLoginWnd@@\0");
+        builder.put_bytes(0x200, b".?AUNCLoginWnd@@\0");
+        builder.put_bytes(0x300, b".?AVNoTerminator@\0");
+        // Строка без завершающего `@@` и с непечатным байтом отбрасывается.
+        builder.put_bytes(0x400, b".?AVBroken\0");
+        builder.put_bytes(0x500, b".?AVBad\x01Name@@\0");
+        let image = builder.build();
+        let names = enumerate_rtti_names(&image, IMAGE_SIZE);
+        assert_eq!(
+            names,
+            vec![
+                ".?AUNCLoginWnd@@".to_string(),
+                ".?AVCLoginWnd@@".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn resolves_all_three_classes_by_rtti() {
         let image = complete_image(0);
         let report = resolve_socket_classes(&image, BASE, IMAGE_SIZE);
@@ -1107,6 +1260,66 @@ mod tests {
             Ok(_) => panic!("дубликат строки обязан отклонять класс"),
         }
         assert!(report.resolved_vtables().is_none());
+    }
+
+    /// Собирает класс с произвольным RTTI-именем и заданными vtable.
+    ///
+    /// `resolve_vtables_by_rtti_name` не знает про сокетные классы, поэтому
+    /// проверяется на имени, которого нет в [`SocketClass`]. Каждая пара
+    /// `(locator_rva, vtable_rva)` — отдельная таблица того же класса, как у
+    /// класса с несколькими базами.
+    fn arbitrary_class_image(name: &str, vtables: &[(u32, u32)]) -> SyntheticImage {
+        let mut builder = ImageBuilder::new();
+        let type_descriptor_rva = 0x1FF8;
+
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        builder.put_bytes(type_descriptor_rva + TYPE_DESCRIPTOR_NAME_OFFSET, &bytes);
+        builder.put_u32(type_descriptor_rva, 0);
+        builder.put_u32(type_descriptor_rva + 4, 0);
+
+        for &(locator_rva, vtable_rva) in vtables {
+            builder.put_u32(locator_rva, EXPECTED_LOCATOR_SIGNATURE);
+            builder.put_u32(
+                locator_rva + LOCATOR_TYPE_DESCRIPTOR_OFFSET,
+                BASE + type_descriptor_rva,
+            );
+            builder.put_u32(vtable_rva - VTABLE_BACKLINK_OFFSET, BASE + locator_rva);
+        }
+
+        builder.put_jump(0x5000, 0x6000);
+        builder.put_body(0x6000);
+        builder.put_u32(vtables[0].1 + 8, BASE + 0x5000);
+        builder.build()
+    }
+
+    #[test]
+    fn finds_vtable_by_arbitrary_rtti_name() {
+        let image = arbitrary_class_image(".?AVUNetworkHandler@@", &[(0x3000, 0x4004)]);
+        let vtables =
+            resolve_vtables_by_rtti_name(&image, BASE, IMAGE_SIZE, ".?AVUNetworkHandler@@")
+                .expect("vtable доказана");
+        assert_eq!(vtables, vec![0x4004]);
+    }
+
+    #[test]
+    fn finds_all_vtables_of_class_with_several_bases() {
+        let image = arbitrary_class_image(
+            ".?AVUNetworkHandler@@",
+            &[(0x3000, 0x4004), (0x3100, 0x4114)],
+        );
+        let vtables =
+            resolve_vtables_by_rtti_name(&image, BASE, IMAGE_SIZE, ".?AVUNetworkHandler@@")
+                .expect("обе таблицы доказаны");
+        assert_eq!(vtables, vec![0x4004, 0x4114]);
+    }
+
+    #[test]
+    fn rejects_unknown_rtti_name() {
+        let image = arbitrary_class_image(".?AVUNetworkHandler@@", &[(0x3000, 0x4004)]);
+        let error = resolve_vtables_by_rtti_name(&image, BASE, IMAGE_SIZE, ".?AVUGameEngine@@")
+            .expect_err("чужое имя обязано отклоняться");
+        assert!(error.contains("строк"), "{error}");
     }
 
     #[test]

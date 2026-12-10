@@ -58,6 +58,10 @@ pub struct SessionTracker {
     /// отправка до первого кадра мира уходит серверу от ещё не вошедшего
     /// персонажа и теряется (прогон `0.1.204`, run A).
     world_ready: bool,
+    /// Клиент получил список персонажей (`CharSelectionInfo 0x13`). Только
+    /// после этого допустим `CharacterSelected`: до списка слот не к чему
+    /// применять, и сервер такой кадр отбрасывает.
+    char_list_ready: bool,
 }
 
 impl Default for SessionTracker {
@@ -73,6 +77,7 @@ impl SessionTracker {
             phase: SessionPhase::Disconnected,
             markers,
             world_ready: false,
+            char_list_ready: false,
         }
     }
 
@@ -87,6 +92,12 @@ impl SessionTracker {
     /// который ещё не загрузил мир.
     pub fn world_ready(&self) -> bool {
         self.world_ready
+    }
+
+    /// Получен ли список персонажей (`CharSelectionInfo 0x13`). До этого
+    /// `CharacterSelected` отклоняется: слот ещё не с чем сопоставить.
+    pub fn char_list_ready(&self) -> bool {
+        self.char_list_ready
     }
 
     /// Учитывает наблюдение и возвращает новую стадию, если она изменилась.
@@ -113,6 +124,7 @@ impl SessionTracker {
         // Вход в мир подтверждает первый кадр игрового потока, пришедший уже
         // в стадии `InGame`: сам маркер `0x15` ещё не означает загрузку мира.
         let confirms_world = stream == StreamKind::Game && self.phase == SessionPhase::InGame;
+        let opcode = packet_opcode(raw);
 
         let next = match stream {
             StreamKind::Login => {
@@ -125,13 +137,19 @@ impl SessionTracker {
                     SessionPhase::Login
                 }
             }
-            StreamKind::Game => packet_opcode(raw)
+            StreamKind::Game => opcode
                 .and_then(|opcode| self.markers.classify(opcode))
                 .unwrap_or(SessionPhase::InGame),
             StreamKind::Unknown => self.phase,
         };
 
         let changed = self.transition_to(next);
+        // Список персонажей поднимает готовность уже после перехода: кадр
+        // `0x13` может как впервые открыть `CharSelect`, так и вернуть в него
+        // из мира — в обоих случаях слот снова известен.
+        if stream == StreamKind::Game && opcode == Some(0x13) {
+            self.char_list_ready = true;
+        }
         // Мир подтверждён, только если кадр пришёл уже после `CharSelected` и
         // не вернул стадию назад.
         if confirms_world && changed.is_none() {
@@ -168,6 +186,10 @@ impl SessionTracker {
                 // Любой выход из мира обнуляет готовность: следующий вход
                 // обязан снова подтвердиться кадром мира.
                 self.world_ready = false;
+                // Список персонажей тоже относится к прошлому сеансу: после
+                // выхода из мира его нужно получить заново, иначе
+                // `CharacterSelected` прошёл бы без свежего `0x13`.
+                self.char_list_ready = false;
             }
             Some(next)
         }
@@ -266,6 +288,24 @@ mod tests {
         // Следующий вход обязан снова подтвердиться кадром мира.
         let _ = tracker.observe(PKT_DECRYPTED, &packet(0x15));
         assert!(!tracker.world_ready());
+    }
+
+    #[test]
+    fn char_list_ready_only_after_char_selection_info() {
+        let mut tracker = SessionTracker::new(calibrated_markers());
+        // KeyPacket приходит раньше списка: слот персонажа ещё неизвестен.
+        let _ = tracker.observe(PKT_DECRYPTED, &packet(0x00));
+        assert!(!tracker.char_list_ready());
+        // Список персонажей разрешает `CharacterSelected`.
+        let _ = tracker.observe(PKT_DECRYPTED, &packet(0x13));
+        assert!(tracker.char_list_ready());
+        // Возврат к выбору персонажа приходит тем же кадром списка.
+        let _ = tracker.observe(PKT_DECRYPTED, &packet(0x15));
+        let _ = tracker.observe(PKT_DECRYPTED, &packet(0x13));
+        assert!(tracker.char_list_ready());
+        // Новый сеанс авторизации требует новый список.
+        let _ = tracker.begin_new_login();
+        assert!(!tracker.char_list_ready());
     }
 
     #[test]

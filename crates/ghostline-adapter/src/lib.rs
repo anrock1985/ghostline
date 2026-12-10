@@ -1,6 +1,6 @@
 //! Client-side DLL adapter implementing the `ghostline` v1 Named Pipe server (`magic = 0x2501`).
 
-use ghostline_proto::{ABI_VERSION, PROTOCOL_VERSION};
+use ghostline_proto::{ABI_VERSION, PROTOCOL_VERSION, SessionPhase};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -649,6 +649,16 @@ mod win {
             Message::SendPacket { stream, pkt_flags, raw, .. } => {
                 handle_send_packet(state, stream, pkt_flags, raw, header.seq)
             }
+            Message::ServerLogin {
+                server_id,
+                ip,
+                port,
+            } => handle_server_login(state, server_id, ip, port, header.seq),
+            Message::AuthLogin {
+                user,
+                password,
+                login_type,
+            } => handle_auth_login(state, user, password, login_type, header.seq),
             Message::Stop { reason } => {
                 log_line(&format!("stop requested by client: {reason}"));
                 state.stop_requested = true;
@@ -991,30 +1001,51 @@ mod win {
         // выбора персонажа, игровой — только в мире. Иначе кадр ушёл бы в ещё
         // не выбранный или уже закрытый сокет.
         let phase = state.tracker.phase();
+        let opcode = ghostline_proto::packet_opcode(&raw);
         let expected_phase = if auth_stream {
             SessionPhase::Login
         } else {
             SessionPhase::InGame
         };
-        if phase != expected_phase {
-            return Message::Error {
-                error_code: ErrorCode::SessionNotReady as u32,
-                related_seq: seq,
-                message: format!(
+        // Кадры входа в мир проходят без `world_ready`, иначе автовход упирается
+        // в собственный гейт: `EnterWorld` нужен до появления первого кадра
+        // мира. Порядок жёсткий: `CharacterSelected 0x0d` — только после списка
+        // персонажей (`CharSelectionInfo 0x13`), `0xD0 0x0008` и `0x03` — уже
+        // после `CharSelected`.
+        let gate = evaluate_send_gate(
+            auth_stream,
+            phase,
+            opcode,
+            state.tracker.world_ready(),
+            state.tracker.char_list_ready(),
+        );
+        if gate != SendGate::Allowed {
+            let message = match gate {
+                SendGate::WrongStage => format!(
                     "engine_packet: SendPacket({stream:?}) requires {expected_phase:?}, current is {phase:?}"
                 ),
+                SendGate::CharacterListNotReady => {
+                    log_line("send_packet: rejected, character list has not arrived yet");
+                    "engine_packet: SendPacket(Game) waits for CharSelectionInfo before the entry command"
+                        .to_owned()
+                }
+                SendGate::EntryNotAllowed => {
+                    log_line("send_packet: rejected, entry command is not allowed in the current stage");
+                    format!(
+                        "engine_packet: SendPacket(Game) entry command is not allowed in {phase:?}"
+                    )
+                }
+                SendGate::StoreNotReady => {
+                    log_line("send_packet: rejected, character has not entered the world yet");
+                    "engine_packet: SendPacket(Game) waits for the character to enter the world"
+                        .to_owned()
+                }
+                SendGate::Allowed => unreachable!("allowed gate is handled above"),
             };
-        }
-        // `InGame` выставляется по `CharSelected`, но персонаж попадает в мир
-        // только после первого кадра мира. Отправка раньше уходит серверу от
-        // ещё не загруженного персонажа и теряется (прогон `0.1.204`, run A).
-        if !auth_stream && !state.tracker.world_ready() {
-            log_line("send_packet: rejected, character has not entered the world yet");
             return Message::Error {
                 error_code: ErrorCode::SessionNotReady as u32,
                 related_seq: seq,
-                message: "engine_packet: SendPacket(Game) waits for the character to enter the world"
-                    .to_owned(),
+                message,
             };
         }
         let path_ready = if auth_stream {
@@ -1057,6 +1088,83 @@ mod win {
         Message::SendPacketAck {
             status: 0,
             bridge_tick_ms: unsafe { GetTickCount64() },
+        }
+    }
+
+    /// Обрабатывает запрос `ServerLogin`: проверяет стадию и ставит вызов
+    /// клиентского `RequestServerLogin` в очередь игрового потока.
+    ///
+    /// Кадр `0x02` собирает сам клиент, поэтому здесь нет ни `raw`, ни проверки
+    /// длины: значения `serverId`/`ip`/`port` берутся из расшифрованного
+    /// `ServerList` и передаются в `L2ParamStack`.
+    fn handle_server_login(
+        state: &SessionState,
+        server_id: u32,
+        ip: u32,
+        port: u32,
+        seq: u32,
+    ) -> Message {
+        if state.bridge.is_none() {
+            return Message::Error {
+                error_code: ErrorCode::CapabilityNotSupported as u32,
+                related_seq: seq,
+                message: "CAP_SEND_PACKET not enabled (no engine backend)".to_owned(),
+            };
+        }
+        let phase = state.tracker.phase();
+        if phase != SessionPhase::Login {
+            return Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!("ServerLogin requires Login, current is {phase:?}"),
+            };
+        }
+        match hook::runtime::request_server_login(server_id, ip, port) {
+            Ok(()) => Message::ServerLoginAck { status: 0 },
+            Err(reason) => Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!("ServerLogin: {reason}"),
+            },
+        }
+    }
+
+    /// Обрабатывает запрос `AuthLogin`: проверяет стадию и ставит вызов
+    /// клиентского `RequestAuthLogin` в очередь игрового потока.
+    ///
+    /// Кадр `0x00` собирает сам клиент: метод копирует реквизиты из UTF-16,
+    /// разрешает имя auth-сервера, открывает соединение и запускает GameGuard.
+    /// Стадия до первого auth-пакета — `Disconnected`, поэтому обе стадии
+    /// входа допустимы.
+    fn handle_auth_login(
+        state: &SessionState,
+        user: String,
+        password: String,
+        login_type: u32,
+        seq: u32,
+    ) -> Message {
+        if state.bridge.is_none() {
+            return Message::Error {
+                error_code: ErrorCode::CapabilityNotSupported as u32,
+                related_seq: seq,
+                message: "CAP_SEND_PACKET not enabled (no engine backend)".to_owned(),
+            };
+        }
+        let phase = state.tracker.phase();
+        if !matches!(phase, SessionPhase::Disconnected | SessionPhase::Login) {
+            return Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!("AuthLogin requires Disconnected or Login, current is {phase:?}"),
+            };
+        }
+        match hook::runtime::request_auth_login(&user, &password, login_type) {
+            Ok(()) => Message::AuthLoginAck { status: 0 },
+            Err(reason) => Message::Error {
+                error_code: ErrorCode::SessionNotReady as u32,
+                related_seq: seq,
+                message: format!("AuthLogin: {reason}"),
+            },
         }
     }
 
@@ -1368,9 +1476,113 @@ fn init_once(
     outcome
 }
 
+/// Решение гейта `SendPacket` по стадии и готовности сессии.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendGate {
+    /// Отправка допустима.
+    Allowed,
+    /// Стадия не соответствует потоку.
+    WrongStage,
+    /// Кадр входа пришёл до `CharSelectionInfo`.
+    CharacterListNotReady,
+    /// Кадр входа пришёл не на той стадии.
+    EntryNotAllowed,
+    /// Игровой кадр пришёл до загрузки персонажа в мир.
+    StoreNotReady,
+}
+
+/// Проверяет, можно ли отправить кадр в текущем состоянии сессии.
+///
+/// Обычный игровой кадр требует `InGame` и первого кадра мира. Кадры входа
+/// (`CharacterSelected`, `0xD0 0x0008`, `EnterWorld`) — исключение: они и
+/// создают мир, поэтому проходят раньше `world_ready`, но строго по порядку —
+/// после списка персонажей и на своей стадии.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn evaluate_send_gate(
+    auth_stream: bool,
+    phase: SessionPhase,
+    opcode: Option<u8>,
+    world_ready: bool,
+    char_list_ready: bool,
+) -> SendGate {
+    if auth_stream {
+        return if phase == SessionPhase::Login {
+            SendGate::Allowed
+        } else {
+            SendGate::WrongStage
+        };
+    }
+    if world_ready {
+        return if phase == SessionPhase::InGame {
+            SendGate::Allowed
+        } else {
+            SendGate::WrongStage
+        };
+    }
+    let entry_opcode = matches!(opcode, Some(0x0d | 0xd0 | 0x03));
+    if entry_opcode {
+        if !char_list_ready {
+            return SendGate::CharacterListNotReady;
+        }
+        return match opcode {
+            Some(0x0d) if phase == SessionPhase::CharSelect => SendGate::Allowed,
+            Some(0xd0 | 0x03) if phase == SessionPhase::InGame => SendGate::Allowed,
+            _ => SendGate::EntryNotAllowed,
+        };
+    }
+    SendGate::StoreNotReady
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_gate_allows_entry_frames_without_world_ready() {
+        // Login: только после установленного auth-соединения.
+        assert_eq!(
+            evaluate_send_gate(true, SessionPhase::Login, Some(0x05), false, false),
+            SendGate::Allowed
+        );
+        assert_eq!(
+            evaluate_send_gate(true, SessionPhase::CharSelect, Some(0x05), false, false),
+            SendGate::WrongStage
+        );
+        // До списка персонажей слот неизвестен.
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::CharSelect, Some(0x0d), false, false),
+            SendGate::CharacterListNotReady
+        );
+        // CharacterSelected допустим только в CharSelect и после списка.
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::CharSelect, Some(0x0d), false, true),
+            SendGate::Allowed
+        );
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::InGame, Some(0x0d), false, true),
+            SendGate::EntryNotAllowed
+        );
+        // 0xD0 и EnterWorld — уже после CharSelected, но до кадра мира.
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::InGame, Some(0xd0), false, true),
+            SendGate::Allowed
+        );
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::InGame, Some(0x03), false, true),
+            SendGate::Allowed
+        );
+        // Обычная игровая команда до мира отклоняется.
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::InGame, Some(0x38), false, true),
+            SendGate::StoreNotReady
+        );
+        // После кадра мира допустима любая игровая команда.
+        assert_eq!(
+            evaluate_send_gate(false, SessionPhase::InGame, Some(0x38), true, true),
+            SendGate::Allowed
+        );
+    }
 
     #[test]
     fn version_packs_abi_and_protocol() {
