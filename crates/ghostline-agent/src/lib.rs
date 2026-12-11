@@ -12,8 +12,11 @@
 pub mod diag;
 pub mod event;
 pub mod launch;
+mod movement;
+mod packet_dump;
 pub mod session;
 pub mod tools;
+mod trace;
 pub mod world;
 
 pub mod client;

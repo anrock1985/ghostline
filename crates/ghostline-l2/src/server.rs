@@ -4,6 +4,7 @@
 //! (`кто появился`, `куда пошёл`, `что сказали`). Накопление и правила — в
 //! `ghostline-agent`.
 
+use crate::interlude_events::{self, InterludeEvent};
 use crate::wire::{DecodeError, Reader, body};
 use crate::{
     Actor, ActorKind, AttackHit, CharacterSummary, InventoryChange, InventoryEntry, Item, Position,
@@ -50,6 +51,7 @@ pub struct CharTemplate {
 /// Событие игрового соединения.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldEvent {
+    Interlude(InterludeEvent),
     /// Сервер подтвердил выбор персонажа (`0x15`, игровое соединение).
     CharacterSelected {
         name: String,
@@ -639,10 +641,13 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 .collect::<Result<Vec<_>, DecodeError>>()?;
             Ok(WorldEvent::QuestList { quests })
         }
-        other => Ok(WorldEvent::Unknown {
-            opcode: other,
-            frame: frame.to_vec(),
-        }),
+        other => match interlude_events::decode(other, &mut reader)? {
+            Some(event) => Ok(WorldEvent::Interlude(event)),
+            None => Ok(WorldEvent::Unknown {
+                opcode: other,
+                frame: frame.to_vec(),
+            }),
+        },
     }
 }
 

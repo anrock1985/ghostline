@@ -9,11 +9,11 @@ use ghostline_proto::control::{Status, WorldSnapshot};
 use std::collections::BTreeMap;
 
 /// Идентификаторы атрибутов `StatusUpdate` (Interlude).
-pub const ATTR_MAX_HP: u32 = 0x01;
-pub const ATTR_MAX_MP: u32 = 0x02;
+pub const ATTR_LEVEL: u32 = 0x01;
 pub const ATTR_CUR_HP: u32 = 0x09;
-pub const ATTR_CUR_MP: u32 = 0x0A;
-pub const ATTR_LEVEL: u32 = 0x0F;
+pub const ATTR_MAX_HP: u32 = 0x0A;
+pub const ATTR_CUR_MP: u32 = 0x0B;
+pub const ATTR_MAX_MP: u32 = 0x0C;
 
 /// Что дало применение события.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -617,10 +617,14 @@ mod tests {
             WorldEvent::Status {
                 object_id: 7,
                 attributes: vec![
-                    (ATTR_CUR_HP, 42),
-                    (ATTR_MAX_HP, 500),
-                    (ATTR_CUR_MP, 11),
-                    (ATTR_LEVEL, 20),
+                    (0x01, 9),
+                    (0x02, 9876),
+                    (0x09, 42),
+                    (0x0A, 61),
+                    (0x0B, 11),
+                    (0x0C, 187),
+                    (0x0E, 4802),
+                    (0x0F, 185947684),
                     (0x7f, 99),
                 ],
             },
@@ -628,9 +632,10 @@ mod tests {
         );
         let own = world.own().unwrap();
         assert_eq!(own.hp, 42);
-        assert_eq!(own.max_hp, 500);
+        assert_eq!(own.max_hp, 61);
         assert_eq!(own.mp, 11);
-        assert_eq!(own.level, 20);
+        assert_eq!(own.max_mp, 187);
+        assert_eq!(own.level, 9);
     }
 
     #[test]

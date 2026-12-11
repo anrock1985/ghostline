@@ -21,6 +21,7 @@ winapi = { version = "0.3", features = [
     "processthreadsapi",
     "securitybaseapi",
     "sddl",
+    "sysinfoapi",
     "shellapi",
     "synchapi",
     "winbase",

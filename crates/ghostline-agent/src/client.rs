@@ -8,8 +8,11 @@
 use crate::diag;
 use crate::event::EventBus;
 use crate::launch;
+use crate::movement::{CommandOrigin, MovementEpoch, adapter_clock_ms, confirms_position};
+use crate::packet_dump::{Direction, PacketDump};
 use crate::session::{LoginAction, LoginMachine};
 use crate::tools::Tools;
+use crate::trace::{self, Trace};
 use crate::world::World;
 use ghostline_l2::client;
 use ghostline_l2::server::{decode_game, decode_login};
@@ -71,6 +74,7 @@ pub struct SessionConfig {
     pub backend: u32,
     /// Способ отправки кадра создания персонажа (см. [`CreateMode`]).
     pub create_mode: CreateMode,
+    pub(crate) trace: Trace,
 }
 
 /// Состояние, которое читают управляющие соединения без обращения к потоку.
@@ -169,6 +173,7 @@ impl Outcome {
 /// Запрос к потоку сессии.
 pub enum SessionRequest {
     Command {
+        subscriber: u64,
         command_id: u32,
         command: Command,
         reply: Sender<Outcome>,
@@ -237,6 +242,10 @@ fn run_session(
         }
     };
     shared.set_pid(pid);
+    config.trace.record(format_args!(
+        "event=session_ready session={session_id} client_pid={pid} backend={}",
+        config.backend
+    ));
 
     if !already_attached {
         let flag = session_log_dir(&config, session_id).join("scan_complete.flag");
@@ -260,7 +269,11 @@ fn run_session(
         bus,
         shared,
         log_dir: config.log_dir.clone(),
+        trace: config.trace.clone(),
+        packet_dump: PacketDump::start_if_enabled(&config.log_dir, session_id, pid),
         world: World::default(),
+        movement_epoch: None,
+        command_origin: CommandOrigin::default(),
         machine: None,
         templates: Vec::new(),
         characters: Vec::new(),
@@ -375,7 +388,11 @@ struct Runtime {
     /// Базовый каталог журналов: ошибки сессии пишутся с тем же кодом, что
     /// уходит приложению.
     log_dir: PathBuf,
+    trace: Trace,
+    packet_dump: Option<PacketDump>,
     world: World,
+    movement_epoch: Option<MovementEpoch>,
+    command_origin: CommandOrigin,
     machine: Option<LoginMachine>,
     /// Последняя таблица классов `CharTemplates` (`0x17`) текущей сессии.
     templates: Vec<CharTemplate>,
@@ -511,29 +528,60 @@ impl Runtime {
                 let _ = self.send_message(pong, header.seq);
             }
             Message::SessionState {
-                state, reason_code, ..
+                state,
+                reason_code,
+                tick_ms,
             } => {
+                self.trace.record(format_args!(
+                    "event=adapter_state session={} adapter_seq={} adapter_tick={tick_ms} state={state:?} reason={reason_code}",
+                    self.session_id, header.seq
+                ));
                 self.on_session_state(state, reason_code);
             }
             Message::PacketIn {
+                tick_ms,
                 stream,
                 pkt_flags,
                 raw,
-                ..
             } => {
+                let fields = trace::packet_fields(stream, pkt_flags, &raw, true);
+                self.trace.record(format_args!(
+                    "event=packet_in session={} adapter_seq={} adapter_tick={tick_ms} own_id={} {fields}",
+                    self.session_id, header.seq, self.world.own_id
+                ));
+                if let Some(dump) = &self.packet_dump {
+                    dump.record(Direction::In, tick_ms, stream, pkt_flags, &raw);
+                }
                 if pkt_flags & PKT_DECRYPTED == 0 {
                     return;
                 }
-                self.on_packet_in(stream, &raw);
+                self.on_packet_in(stream, &raw, header.seq, tick_ms);
             }
             Message::PacketOut {
+                tick_ms,
                 stream,
                 pkt_flags,
                 raw,
-                ..
             } => {
+                let fields = trace::packet_fields(stream, pkt_flags, &raw, false);
+                self.trace.record(format_args!(
+                    "event=packet_out session={} adapter_seq={} adapter_tick={tick_ms} own_id={} {fields}",
+                    self.session_id, header.seq, self.world.own_id
+                ));
+                if let Some(dump) = &self.packet_dump {
+                    dump.record(Direction::Out, tick_ms, stream, pkt_flags, &raw);
+                }
                 if pkt_flags & PKT_DECRYPTED == 0 {
                     return;
+                }
+                if let Some(event) = self
+                    .current_movement_epoch()
+                    .and_then(|epoch| epoch.observe(stream, pkt_flags, tick_ms, &raw))
+                {
+                    if let SessionEvent::ClientPositionReported { position, .. } = &event {
+                        self.command_origin.client_position(tick_ms, *position);
+                    }
+                    self.publish_movement(event, None);
                 }
                 if let Some(opcode) = ghostline_proto::packet_opcode(&raw) {
                     let now = Instant::now();
@@ -545,6 +593,15 @@ impl Runtime {
                         }
                     }
                 }
+            }
+            Message::SendPacketAck {
+                status,
+                bridge_tick_ms,
+            } => {
+                self.trace.record(format_args!(
+                    "event=adapter_send_ack session={} adapter_seq={} adapter_tick={bridge_tick_ms} status={status}",
+                    self.session_id, header.seq
+                ));
             }
             Message::Error { message, .. } => {
                 self.publish_error(Status::Transport, message);
@@ -574,12 +631,19 @@ impl Runtime {
         }
     }
 
-    fn on_packet_in(&mut self, stream: StreamKind, raw: &[u8]) {
+    fn on_packet_in(
+        &mut self,
+        stream: StreamKind,
+        raw: &[u8],
+        adapter_seq: u32,
+        adapter_tick_ms: u64,
+    ) {
         match stream {
             StreamKind::Login => {
                 let event = match decode_login(raw) {
                     Ok(event) => event,
                     Err(error) => {
+                        self.trace_decode_result(adapter_seq, "login_error");
                         self.publish_error(
                             Status::Transport,
                             format!("login-кадр не разобран: {error}"),
@@ -587,6 +651,7 @@ impl Runtime {
                         return;
                     }
                 };
+                self.trace_decode_result(adapter_seq, "login");
                 if let LoginEvent::CharacterSelected { name, object_id } = &event {
                     self.world.set_own(*object_id, name);
                     self.shared.set_character(name);
@@ -606,6 +671,7 @@ impl Runtime {
             StreamKind::Game => {
                 let event = match decode_game(raw) {
                     Ok(ServerEvent::Login(event)) => {
+                        self.trace_decode_result(adapter_seq, "login");
                         // Список персонажей и ответы создания сервер присылает
                         // по игровому соединению: это шаги входа, не событие мира.
                         self.publish_login_event(&event);
@@ -623,6 +689,7 @@ impl Runtime {
                     }
                     Ok(ServerEvent::World(event)) => event,
                     Err(error) => {
+                        self.trace_decode_result(adapter_seq, "world_error");
                         self.publish_error(
                             Status::Transport,
                             format!("игровой кадр не разобран: {error}"),
@@ -636,7 +703,28 @@ impl Runtime {
                     .as_mut()
                     .map(|machine| machine.on_world_event(&event, now))
                     .unwrap_or_default();
+                let event_name = trace::world_name(&event);
+                let details = trace::world_fields(&event);
+                let previous_own_id = self.world.own_id;
+                let own_position = confirms_position(&event, previous_own_id);
+                let own_teleported = matches!(&event, ghostline_l2::WorldEvent::Teleported { object_id, .. }
+                    if *object_id == previous_own_id);
                 let applied = self.world.apply(event, tick_ms());
+                if self.world.entered_world
+                    && (applied.entered_world
+                        || own_teleported
+                        || previous_own_id != self.world.own_id)
+                {
+                    self.movement_epoch = Some(MovementEpoch {
+                        generation: self.world.generation,
+                        object_id: self.world.own_id,
+                        since_tick_ms: adapter_tick_ms,
+                    });
+                    self.command_origin = CommandOrigin::default();
+                    self.command_origin.server_position(adapter_tick_ms);
+                } else if own_position {
+                    self.command_origin.server_position(adapter_tick_ms);
+                }
                 if applied.entered_world
                     && let Some(own) = self.world.own()
                 {
@@ -651,16 +739,49 @@ impl Runtime {
                     self.shared.set_phase(SessionPhase::CharSelect);
                     self.publish_phase(SessionPhase::CharSelect, 0);
                 }
-                if let Some(forward) = applied.forward {
+                let filtered = applied.forward.is_none();
+                let subscribers = if let Some(forward) = applied.forward {
                     self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
                         revision: self.world.revision,
                         event: SessionEvent::World(forward),
-                    });
-                }
+                    })
+                } else {
+                    0
+                };
+                self.trace.record(format_args!(
+                    "event=world_applied session={} adapter_seq={adapter_seq} generation={} revision={} own_id={} world_event={event_name} queued={} subscribers={subscribers} filtered={filtered}{details}",
+                    self.session_id, self.world.generation, self.world.revision, self.world.own_id, subscribers > 0
+                ));
                 self.apply_actions(actions);
             }
             StreamKind::Unknown => {}
+        }
+    }
+
+    fn trace_decode_result(&self, adapter_seq: u32, result: &str) {
+        self.trace.record(format_args!(
+            "event=decode session={} adapter_seq={adapter_seq} result={result}",
+            self.session_id
+        ));
+    }
+
+    fn current_movement_epoch(&self) -> Option<MovementEpoch> {
+        self.movement_epoch
+            .filter(|epoch| epoch.matches(&self.world))
+    }
+
+    fn publish_movement(&mut self, event: SessionEvent, subscriber: Option<u64>) {
+        self.world.revision = self.world.revision.wrapping_add(1);
+        let message = ControlMessage::SessionEvent {
+            session_id: self.session_id,
+            revision: self.world.revision,
+            event,
+        };
+        if let Some(subscriber) = subscriber {
+            self.bus.publish_to(subscriber, 0, &message);
+        } else {
+            self.bus.publish(&message);
         }
     }
 
@@ -838,13 +959,28 @@ impl Runtime {
     }
 
     fn send_message(&mut self, message: Message, related_seq: u32) -> Result<(), String> {
+        let adapter_seq = self.seq;
         let frame = message
             .encode_frame(0, self.seq)
             .map_err(|error| format!("кадр к адаптеру: {error}"))?;
         self.seq = self.seq.wrapping_add(1);
-        self.transport
+        let result = self
+            .transport
             .send(&frame, Some(Instant::now() + Duration::from_secs(2)))
-            .map_err(|error| format!("отправка в адаптер (seq={related_seq}): {error}"))
+            .map_err(|error| format!("отправка в адаптер (seq={related_seq}): {error}"));
+        if let Message::SendPacket {
+            stream,
+            pkt_flags,
+            raw,
+        } = &message
+        {
+            let fields = trace::packet_fields(*stream, *pkt_flags, raw, false);
+            self.trace.record(format_args!(
+                "event=adapter_send session={} adapter_seq={adapter_seq} own_id={} sent={} {fields}",
+                self.session_id, self.world.own_id, result.is_ok()
+            ));
+        }
+        result
     }
 
     fn send_game_frame(&mut self, frame: Vec<u8>) -> Result<(), String> {
@@ -860,8 +996,18 @@ impl Runtime {
 
     fn handle_request(&mut self, request: SessionRequest) -> bool {
         match request {
-            SessionRequest::Command { command, reply, .. } => {
-                let outcome = self.run_command(command);
+            SessionRequest::Command {
+                subscriber,
+                command_id,
+                command,
+                reply,
+            } => {
+                let details = trace::command_fields(&command);
+                self.trace.record(format_args!(
+                    "event=command session={} command_id={command_id} generation={} revision={} own_id={}{details}",
+                    self.session_id, self.world.generation, self.world.revision, self.world.own_id
+                ));
+                let outcome = self.run_command(command, subscriber, command_id);
                 let _ = reply.send(outcome);
                 false
             }
@@ -895,6 +1041,13 @@ impl Runtime {
                 // Снимок идёт через шину в том же порядке, что и события:
                 // приложение не увидит состояние новее последующих изменений.
                 let snapshot = self.world.snapshot(tick_ms());
+                if let Some(own) = &snapshot.own {
+                    let at = trace::position(own.position);
+                    self.trace.record(format_args!(
+                        "event=snapshot session={} connection={subscriber} seq={seq} generation={} revision={} own_id={} position={at} target={}",
+                        self.session_id, snapshot.generation, snapshot.revision, own.object_id, snapshot.target_id
+                    ));
+                }
                 self.bus.publish_to(
                     subscriber,
                     seq,
@@ -950,16 +1103,25 @@ impl Runtime {
         }
     }
 
-    fn run_command(&mut self, command: Command) -> Outcome {
-        let origin = self
+    fn run_command(&mut self, command: Command, subscriber: u64, command_id: u32) -> Outcome {
+        let server_position = self
             .world
             .own()
             .map(|actor| actor.position)
             .unwrap_or_default();
+        let origin = if self.current_movement_epoch().is_some() {
+            self.command_origin.position(server_position)
+        } else {
+            server_position
+        };
         match command {
             Command::MoveTo { x, y, z } => {
-                self.send_game(client::move_to(Position::new(x, y, z), origin, 1))
+                self.request_move(Position::new(x, y, z), origin, subscriber, command_id)
             }
+            Command::MoveToFrom {
+                origin,
+                destination,
+            } => self.request_move(destination, origin, subscriber, command_id),
             Command::Attack { object_id } => self.send_game(client::attack(object_id, origin, 0)),
             Command::Action {
                 object_id,
@@ -1076,6 +1238,33 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    fn request_move(
+        &mut self,
+        destination: Position,
+        origin: Position,
+        subscriber: u64,
+        command_id: u32,
+    ) -> Outcome {
+        let frame = client::move_to(destination, origin, 1);
+        let epoch = self.current_movement_epoch();
+        let requested_tick = adapter_clock_ms();
+        let outcome = self.send_game(frame);
+        if outcome.is_ok()
+            && let (Some(epoch), Some(adapter_tick_ms)) = (epoch, requested_tick)
+        {
+            self.publish_movement(
+                SessionEvent::MoveToRequested {
+                    command_id,
+                    generation: epoch.generation,
+                    object_id: epoch.object_id,
+                    adapter_tick_ms,
+                },
+                Some(subscriber),
+            );
+        }
+        outcome
     }
 
     /// Отправляет кадр создания персонажа (`0x0B`).

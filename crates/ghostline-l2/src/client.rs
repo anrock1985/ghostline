@@ -5,7 +5,7 @@
 //! кадрами (`runs/`): смещения и размеры полей совпадают.
 
 use crate::Position;
-use crate::wire::{DecodeError, frame, put_utf16};
+use crate::wire::{DecodeError, Reader, body, frame, put_utf16};
 
 fn build(opcode: u8, body: &[u8]) -> Result<Vec<u8>, DecodeError> {
     frame(opcode, body)
@@ -29,6 +29,34 @@ pub fn move_to(
     put_position(&mut body, origin);
     body.extend_from_slice(&move_by_mouse.to_le_bytes());
     build(0x01, &body)
+}
+
+/// Исходящий `MoveBackwardToLocation`: назначение, начальная позиция, режим.
+pub fn observed_move_to(raw: &[u8]) -> Option<(Position, Position)> {
+    let body = body(raw).ok()?;
+    if body.len() != 29 || body[0] != 0x01 {
+        return None;
+    }
+    let mut reader = Reader::new(&body[1..]);
+    Some((read_position(&mut reader)?, read_position(&mut reader)?))
+}
+
+/// Исходящий `ValidatePosition`: координаты и направление, сообщённые клиентом.
+pub fn observed_validate_position(raw: &[u8]) -> Option<(Position, i32)> {
+    let body = body(raw).ok()?;
+    if body.len() != 21 || body[0] != 0x48 {
+        return None;
+    }
+    let mut reader = Reader::new(&body[1..]);
+    Some((read_position(&mut reader)?, reader.i32().ok()?))
+}
+
+fn read_position(reader: &mut Reader<'_>) -> Option<Position> {
+    Some(Position::new(
+        reader.i32().ok()?,
+        reader.i32().ok()?,
+        reader.i32().ok()?,
+    ))
 }
 
 /// `Say2` (`0x38`): текст, тип чата и адресат.

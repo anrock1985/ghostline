@@ -199,7 +199,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 |---|---|---|
 | `protocol` | `u16` | `2` |
 | `abi` | `u16` | `1` |
-| `agent_version` | `string` | Версия агента, например `0.1.237` |
+| `agent_version` | `string` | Версия агента, например `0.1.242` |
 | `capabilities` | `u32` | Маска возможностей |
 | `session_count` | `u16` | Число активных сессий |
 
@@ -216,8 +216,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `0x0040` | `AGENT_CAP_CREATE_CHARACTER` | Создание, выбор и список персонажей |
 | `0x0080` | `AGENT_CAP_CHARACTER_STATE` | `QueryCharacters`: список и исход создания после обрыва |
 | `0x0100` | `AGENT_CAP_SERVER_LIST` | Событие `Servers` со списком игровых миров |
-
-Текущая версия объявляет все девять битов.
+| `0x0200` | `AGENT_CAP_CLIENT_MOVEMENT` | Команда `MoveToFrom` и три события наблюдения движения |
 
 ### 4.3. `Error` (`0x000F`)
 
@@ -332,6 +331,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `21` | `DestroyItem` | `object_id: u32`, `count: u32` |
 | `22` | `ChooseNpcDialogAction` | `dialog_revision: u32`, `action_index: u16` |
 | `23` | `RequestQuestList` | — |
+| `24` | `MoveToFrom` | `origin: Position`, `destination: Position` |
 
 `chat_type` для `Say`: `0` — общий чат, `1` — шёпот, остальные значения
 передаются как есть. `target` — имя адресата для шёпота, иначе пустая строка.
@@ -385,6 +385,9 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 | `0x0005` | `CharacterCreated` | `ok: bool`, `reason: u32` |
 | `0x0006` | `CharacterTemplates` | `count: u16`, затем записи `race: u32`, `class_id: u32`, `str: u32`, `dex: u32`, `con: u32`, `int: u32`, `wit: u32`, `men: u32` |
 | `0x0007` | `Servers` | `selected_id: u32`, `count: u16`, затем записи `id: u32`, `ip: u32`, `port: u32`, `load: u16` |
+| `0x0008` | `MoveToRequested` | `command_id: u32`, `generation: u32`, `object_id: u32`, `adapter_tick_ms: u64` |
+| `0x0009` | `MoveToObserved` | `generation: u32`, `object_id: u32`, `adapter_tick_ms: u64`, `synthetic: bool`, `destination: Position`, `origin: Position` |
+| `0x000A` | `ClientPositionReported` | `generation: u32`, `object_id: u32`, `adapter_tick_ms: u64`, `position: Position`, `heading: i32` |
 
 Стадии (`phase`):
 
@@ -425,6 +428,35 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 и вход завершается, не переключаясь на другой мир. `ip` и `port` переданы в
 том виде, в каком их прислал сервер; отображаемое имя мира агент не получает.
 
+#### Наблюдение клиентского движения
+
+С версии `0.1.241`, при наличии `AGENT_CAP_CLIENT_MOVEMENT`:
+
+- `MoveToRequested` приходит только в соединение, отправившее `MoveTo`
+  или `MoveToFrom`, и связывается с запросом по `command_id`. Отметка
+  взята **до** передачи команды в адаптер; событие означает только
+  успешную передачу в канал адаптера, не отправку в игру. Порядок
+  относительно `CommandAck` не гарантирован.
+- `MoveToObserved` публикуется по наблюдаемому игровому `OUT 0x01`
+  собственного клиента. При `synthetic=true` адаптер вызвал клиентскую
+  отправку; `false` означает штатное действие клиента. Событие несёт
+  отметку наблюдения, назначение и исходную точку. У него нет
+  `command_id`: низкоуровневое наблюдение не различает одинаковые кадры
+  от двух одновременных запросов. Доставка пакета по сети не гарантируется.
+- `ClientPositionReported` публикуется по штатному расшифрованному
+  игровому `OUT 0x48`. Синтетический `ValidatePosition` не публикуется.
+  Источник — отчёт клиента; он не меняет `Actor.position`, не подтверждает
+  остановку и не означает, что сервер принял координаты.
+
+Во всех трёх событиях `adapter_tick_ms` — миллисекунды от загрузки Windows,
+та же шкала, что у отметок игровых кадров адаптера. Сравнивайте их только
+для той же сессии, поколения и `object_id`. До подтверждения собственного
+объекта и после ухода из мира события не публикуются. После телепорта
+собственного объекта агент отбрасывает клиентские отчёты с отметкой
+не новее телепорта. События движения одноразовые; `QueryWorld` не
+восстанавливает ни их, ни потерянные отметки. Сценарий сопоставления —
+в [руководстве по интеграции, §12](06-integration-guide.md#12-что-дальше).
+
 ### 4.11. `WorldEvent`
 
 | `kind` | Имя | Поля |
@@ -462,9 +494,12 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 | `31` | `SkillCanceled` | `object_id: u32` |
 | `32` | `NpcDialog` | `dialog_id: u32`, `html: raw` (UTF-8), `count: u16`, затем `count` × `action: raw` (UTF-8) |
 | `33` | `QuestList` | `count: u16`, затем `count` записей `quest_id: u32`, `condition: u32` |
+| `34` | `Interlude` | `subtype: u16`, затем поля из таблицы дополнительных наблюдений |
 
-Известные атрибуты `Status`: `0x01` — максимальное HP, `0x02` — максимальное
-MP, `0x09` — текущее HP, `0x0A` — текущее MP, `0x0F` — уровень.
+Атрибуты `Status` для `Actor`: `0x01` — уровень, `0x09`/`0x0A` — текущее/
+максимальное HP, `0x0B`/`0x0C` — текущее/максимальное MP. `0x02` — опыт,
+`0x0E`/`0x0F` — текущая/максимальная нагрузка: они передаются в списке
+атрибутов, но не меняют уровень, HP или MP в снимке.
 
 `Moved` сообщает назначение отрезка движения. `MovedToPawn` сообщает подход
 к объекту: `distance` — дистанция подхода из серверного кадра, `origin` —
@@ -497,6 +532,36 @@ MP, `0x09` — текущее HP, `0x0A` — текущее MP, `0x0F` — ур�
 значение стадии задания из серверного кадра; `0` не следует интерпретировать
 как признак завершения. Дополнительные данные журнала за пределами списка
 пар ID/стадия пока не публикуются.
+
+#### Дополнительные наблюдения Interlude
+
+С версии `0.1.240` агент пересылает эти серверные наблюдения в
+`SessionEvent::World`, не меняя формат `WorldSnapshot`. Размер списка `count`
+всегда `u16`; перечисленные пары и записи повторяются `count` раз.
+Для расширенных сообщений старший байт `subtype` равен `FE`.
+
+| `subtype` | Событие | Поля после подвида |
+|---|---|---|
+| `0x002D` | `SocialAction` | `object_id: u32`, `action_id: u32` |
+| `0x0045` | `ShortcutList` | `count`, записи: `kind: u32`, `slot: u32`, `reference_id: u32`, `level: u32` только при `kind = 2`, затем `character_type: u32` |
+| `0x0058` | `SkillList` | `count`, записи: `passive: bool`, `level: u32`, `skill_id: u32`, `flags: u8` |
+| `0x007F` | `EffectIcons` | `count`, записи: `skill_id: u32`, `level: u16`, `duration_seconds: i32` (`-1` — неограниченное время в формате Interlude) |
+| `0x0083` | `PledgeInfo` | `clan_id: u32`, `clan_name: string`, `alliance_name: string` |
+| `0x00C1` | `SkillReuseList` | `count`, записи: `skill_id: u32`, `level: u32`, `reuse_seconds: u32`, `remaining_seconds: u32` |
+| `0x00E4` | `HennaInfo` | шесть знаковых байтов модификаторов в порядке сервера, `slots: u32`, `count`, пары `slot: u32`, `symbol_id: u32` |
+| `0x00E7` | `MacroUpdate` | `revision: u32`, `total: u8`, `has_entry: bool`; при `true`: `id: u32`, `name: string`, `description: string`, `acronym: string`, `icon: u8`, `count`, затем записи `index: u8`, `kind: u8`, `reference_id: u32`, `shortcut_id: u8`, `text: string` |
+| `0x00EC` | `GameTime` | `game_minutes: u32`, `time_parameter: u32` — второе значение передаётся без трактовки |
+| `0x00F3` | `EtcStatus` | семь `u32` в порядке сервера; отдельным полям пока не приписывается игровой смысл |
+| `0x00F8` | `SevenSigns` | `state: u16` — код сервера |
+| `0x00FA` | `FriendList` | `count`, записи: `id: u32`, `name: string`, `online: bool`, `object_id: u32` |
+| `0xFE2E` | `StorageLimits` | семь `u32`: инвентарь, склад, груз, частная продажа, частная покупка, ремесленные рецепты гномов, общие рецепты |
+| `0xFE32` | `CompassZone` | `code: u32` — код зоны без интерпретации игровых ограничений |
+
+У ярлыков `slot` — сквозной номер с учётом страницы. Неподтверждённые
+служебные поля ярлыка предмета не входят в событие. `MacroUpdate` сообщает
+одно обновление; `total` не означает, что все макросы находятся в этом
+событии. Живыми кадрами LS [x10] проверены пустые `EffectIcons`,
+`SkillReuseList` и `FriendList`; непустые формы требуют отдельного прогона.
 
 ### 4.12. `ListSessions` / `ListSessionsAck`
 

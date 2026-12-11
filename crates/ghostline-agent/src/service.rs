@@ -12,11 +12,13 @@ use crate::client::{
 use crate::diag;
 use crate::event::{BusMessage, EventBus};
 use crate::tools::Tools;
+use crate::trace::{self, Trace};
 use ghostline_proto::control::{
-    AGENT_CAP_CHARACTER_STATE, AGENT_CAP_COMMANDS, AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_LAUNCH,
-    AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
-    AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage, LaunchSettings,
-    LoginRequest, SessionEvent, SessionSummary, Status,
+    AGENT_CAP_CHARACTER_STATE, AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS,
+    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN,
+    AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_WORLD_EVENTS, CharacterState,
+    ControlHeader, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, SessionSummary,
+    Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -50,6 +52,7 @@ impl AgentConfig {
             | AGENT_CAP_CREATE_CHARACTER
             | AGENT_CAP_CHARACTER_STATE
             | AGENT_CAP_SERVER_LIST
+            | AGENT_CAP_CLIENT_MOVEMENT
     }
 }
 
@@ -63,6 +66,7 @@ struct SessionEntry {
 pub struct Agent {
     config: AgentConfig,
     bus: Arc<EventBus>,
+    trace: Trace,
     sessions: Mutex<BTreeMap<u32, SessionEntry>>,
     next_id: AtomicU32,
     shutting_down: AtomicBool,
@@ -70,9 +74,11 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(config: AgentConfig) -> Arc<Self> {
+        let trace = Trace::start(&config.log_dir);
         Arc::new(Self {
             config,
             bus: Arc::new(EventBus::new()),
+            trace,
             sessions: Mutex::new(BTreeMap::new()),
             next_id: AtomicU32::new(1),
             shutting_down: AtomicBool::new(false),
@@ -122,6 +128,7 @@ impl Agent {
             log_dir,
             backend,
             create_mode: self.config.create_mode,
+            trace: self.trace.clone(),
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let tx = start_session(
@@ -258,10 +265,12 @@ impl Agent {
     pub fn command(
         &self,
         session_id: u32,
+        subscriber: u64,
         command_id: u32,
         command: ghostline_proto::control::Command,
     ) -> ControlMessage {
         match self.request_session(session_id, |reply| SessionRequest::Command {
+            subscriber,
             command_id,
             command,
             reply,
@@ -529,25 +538,39 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
         Err(_) => return,
     };
 
+    let (subscriber, events) = agent.subscribe();
     let writer_alive = alive.clone();
+    let writer_trace = agent.trace.clone();
     let mut writer_pipe = pipe;
     std::thread::spawn(move || {
         while let Ok((seq, message)) = out_rx.recv() {
+            let session_id = message.session_id();
+            let kind = message.kind();
+            let details = trace::control_fields(&message);
             let Ok(frame) = message.with_error_code().encode_frame(0, seq) else {
+                writer_trace.record(format_args!(
+                    "event=control_write result=encode_error connection={subscriber} session={session_id} seq={seq} kind={kind:?}{details}"
+                ));
                 continue;
             };
             if writer_pipe.write_all(&frame).is_err() {
+                writer_trace.record(format_args!(
+                    "event=control_write result=io_error connection={subscriber} session={session_id} seq={seq} kind={kind:?}{details}"
+                ));
                 break;
             }
+            writer_trace.record(format_args!(
+                "event=control_write result=written connection={subscriber} session={session_id} seq={seq} kind={kind:?}{details}"
+            ));
             let _ = writer_pipe.flush();
         }
         writer_alive.store(false, Ordering::Relaxed);
     });
 
-    let (subscriber, events) = agent.subscribe();
     let forward_tx = out_tx.clone();
     let forward_alive = alive.clone();
     let forward_log = agent.config().log_dir.clone();
+    let forward_trace = agent.trace.clone();
     std::thread::spawn(move || {
         // Потерянные при переполнении события нельзя скрывать: приложение
         // должно узнать, что модель мира устарела, и обновить её запросом.
@@ -575,6 +598,9 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                                     let entry = dropped.entry(*session_id).or_insert((0, 0));
                                     entry.0 += 1;
                                     entry.1 = entry.1.max(*revision);
+                                    forward_trace.record(format_args!(
+                                        "event=control_drop connection={subscriber} session={session_id} revision={revision} reason=queue_full"
+                                    ));
                                 }
                                 continue;
                             }
@@ -632,6 +658,12 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             }
         };
         let request_session = message.session_id();
+        let kind = message.kind();
+        let seq = header.seq;
+        let details = trace::control_fields(&message);
+        agent.trace.record(format_args!(
+            "event=control_read connection={subscriber} session={request_session} seq={seq} kind={kind:?}{details}"
+        ));
         let reply = dispatch(&agent, subscriber, header.seq, message);
         if let Some(reply) = reply {
             let scope = match reply.session_id() {
@@ -645,6 +677,10 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
         }
     }
 
+    agent.bus.unsubscribe(subscriber);
+    agent.trace.record(format_args!(
+        "event=control_disconnected connection={subscriber}"
+    ));
     alive.store(false, Ordering::Relaxed);
 }
 
@@ -697,7 +733,7 @@ fn dispatch(
             session_id,
             command_id,
             command,
-        } => agent.command(session_id, command_id, command),
+        } => agent.command(session_id, subscriber, command_id, command),
         ControlMessage::ListSessions => agent.list(),
         ControlMessage::QueryWorld { session_id } => {
             return agent.query_world(session_id, subscriber, seq);

@@ -41,21 +41,25 @@ impl EventBus {
     }
 
     /// Рассылает событие всем живым подписчикам.
-    pub fn publish(&self, message: &ControlMessage) {
+    pub fn publish(&self, message: &ControlMessage) -> usize {
         let mut sinks = self.sinks.lock().expect("шина событий");
         sinks.retain(|(_, sink)| sink.send((0, message.clone())).is_ok());
+        sinks.len()
     }
 
     /// Отправляет кадр одному подписчику: ответ на его запрос.
     pub fn publish_to(&self, subscriber: u64, seq: u32, message: &ControlMessage) {
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.retain(|(id, sink)| {
-            *id != subscriber || sink.send((seq, message.clone())).is_ok()
-        });
+        sinks.retain(|(id, sink)| *id != subscriber || sink.send((seq, message.clone())).is_ok());
     }
 
     pub fn subscriber_count(&self) -> usize {
         self.sinks.lock().expect("шина событий").len()
+    }
+
+    pub(crate) fn unsubscribe(&self, subscriber: u64) {
+        let mut sinks = self.sinks.lock().expect("шина событий");
+        sinks.retain(|(id, _)| *id != subscriber);
     }
 }
 
@@ -80,7 +84,7 @@ mod tests {
         let bus = EventBus::new();
         let (_, first) = bus.subscribe();
         let (_, second) = bus.subscribe();
-        bus.publish(&ControlMessage::ListSessions);
+        assert_eq!(bus.publish(&ControlMessage::ListSessions), 2);
         assert!(matches!(
             first.try_recv(),
             Ok((0, ControlMessage::ListSessions))
@@ -90,9 +94,11 @@ mod tests {
             Ok((0, ControlMessage::ListSessions))
         ));
         drop(second);
-        bus.publish(&ControlMessage::ListSessions);
+        assert_eq!(bus.publish(&ControlMessage::ListSessions), 1);
         assert_eq!(bus.subscriber_count(), 1);
         assert!(first.try_recv().is_ok());
+        drop(first);
+        assert_eq!(bus.publish(&ControlMessage::ListSessions), 0);
     }
 
     #[test]
@@ -119,5 +125,9 @@ mod tests {
         assert_eq!(second.try_recv().expect("первое событие").0, 0);
         assert_eq!(second.try_recv().expect("второе событие").0, 0);
         assert!(second.try_recv().is_err());
+        bus.unsubscribe(first_id);
+        assert_eq!(bus.publish(&event(3)), 1);
+        assert!(first.try_recv().is_err());
+        assert!(second.try_recv().is_ok());
     }
 }

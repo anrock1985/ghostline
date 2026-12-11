@@ -10,6 +10,10 @@
 //! `u16` длиной. Пароль передаётся только по локальному каналу и никогда не
 //! пишется в журнал.
 
+use ghostline_l2::interlude_events::{
+    EffectIcon, FriendEntry, InterludeEvent, MacroEntry, MacroLine, ShortcutEntry, SkillEntry,
+    SkillReuse,
+};
 use ghostline_l2::{
     Actor, ActorKind, AttackHit, CharTemplate, InventoryChange, InventoryEntry, Item, Position,
     ServerInfo, WorldEvent,
@@ -35,6 +39,8 @@ pub const AGENT_CAP_CREATE_CHARACTER: u32 = 0x0040;
 pub const AGENT_CAP_CHARACTER_STATE: u32 = 0x0080;
 /// Событие со списком игровых миров (`SessionEvent::Servers`).
 pub const AGENT_CAP_SERVER_LIST: u32 = 0x0100;
+/// Отметки исходящего движения и координаты, сообщённые игровым клиентом.
+pub const AGENT_CAP_CLIENT_MOVEMENT: u32 = 0x0200;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +457,11 @@ pub enum Command {
         action_index: u16,
     },
     RequestQuestList,
+    /// Перемещение с исходной позицией, явно выбранной потребителем.
+    MoveToFrom {
+        origin: Position,
+        destination: Position,
+    },
 }
 
 /// Событие сессии или мира.
@@ -461,6 +472,27 @@ pub enum SessionEvent {
         reason: u32,
     },
     World(WorldEvent),
+    MoveToRequested {
+        command_id: u32,
+        generation: u32,
+        object_id: u32,
+        adapter_tick_ms: u64,
+    },
+    MoveToObserved {
+        generation: u32,
+        object_id: u32,
+        adapter_tick_ms: u64,
+        synthetic: bool,
+        destination: Position,
+        origin: Position,
+    },
+    ClientPositionReported {
+        generation: u32,
+        object_id: u32,
+        adapter_tick_ms: u64,
+        position: Position,
+        heading: i32,
+    },
     /// Список персонажей на стадии выбора (`0x13`), обновляется после входа,
     /// выхода и создания. Пустой список означает, что персонажа нет.
     CharacterList {
@@ -1418,6 +1450,14 @@ impl Writer {
                 self.u16(*action_index);
             }
             Command::RequestQuestList => self.u16(23),
+            Command::MoveToFrom {
+                origin,
+                destination,
+            } => {
+                self.u16(24);
+                self.position(*origin);
+                self.position(*destination);
+            }
         }
         Ok(())
     }
@@ -1482,6 +1522,48 @@ impl Writer {
             SessionEvent::World(event) => {
                 self.u16(0x0002);
                 self.world_event(event)?;
+            }
+            SessionEvent::MoveToRequested {
+                command_id,
+                generation,
+                object_id,
+                adapter_tick_ms,
+            } => {
+                self.u16(8);
+                self.u32(*command_id);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*adapter_tick_ms);
+            }
+            SessionEvent::MoveToObserved {
+                generation,
+                object_id,
+                adapter_tick_ms,
+                synthetic,
+                destination,
+                origin,
+            } => {
+                self.u16(9);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*adapter_tick_ms);
+                self.bool(*synthetic);
+                self.position(*destination);
+                self.position(*origin);
+            }
+            SessionEvent::ClientPositionReported {
+                generation,
+                object_id,
+                adapter_tick_ms,
+                position,
+                heading,
+            } => {
+                self.u16(10);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*adapter_tick_ms);
+                self.position(*position);
+                self.i32(*heading);
             }
             SessionEvent::CharacterList { characters } => {
                 self.u16(0x0004);
@@ -1828,6 +1910,143 @@ impl Writer {
                     self.u32(*condition);
                 }
             }
+            WorldEvent::Interlude(event) => {
+                self.u16(34);
+                self.interlude_event(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn interlude_event(&mut self, event: &InterludeEvent) -> Result<(), ControlError> {
+        use InterludeEvent::*;
+        self.u16(event.kind());
+        match event {
+            SocialAction {
+                object_id,
+                action_id,
+            } => {
+                self.u32(*object_id);
+                self.u32(*action_id);
+            }
+            ShortcutList { entries } => self.interlude_list(entries, |writer, entry| {
+                if (entry.kind == 2) != entry.level.is_some() {
+                    return Err(ControlError::InvalidPayload(
+                        "уровень ярлыка Interlude допустим только для умения".to_owned(),
+                    ));
+                }
+                writer.u32(entry.kind);
+                writer.u32(entry.slot);
+                writer.u32(entry.reference_id);
+                if let Some(level) = entry.level {
+                    writer.u32(level);
+                }
+                writer.u32(entry.character_type);
+                Ok(())
+            })?,
+            SkillList { skills } => self.interlude_list(skills, |writer, skill| {
+                writer.bool(skill.passive);
+                writer.u32(skill.level);
+                writer.u32(skill.skill_id);
+                writer.u8(skill.flags);
+                Ok(())
+            })?,
+            EffectIcons { effects } => self.interlude_list(effects, |writer, effect| {
+                writer.u32(effect.skill_id);
+                writer.u16(effect.level);
+                writer.i32(effect.duration_seconds);
+                Ok(())
+            })?,
+            PledgeInfo {
+                clan_id,
+                clan_name,
+                alliance_name,
+            } => {
+                self.u32(*clan_id);
+                self.string(clan_name)?;
+                self.string(alliance_name)?;
+            }
+            SkillReuseList { skills } => self.interlude_list(skills, |writer, skill| {
+                writer.u32(skill.skill_id);
+                writer.u32(skill.level);
+                writer.u32(skill.reuse_seconds);
+                writer.u32(skill.remaining_seconds);
+                Ok(())
+            })?,
+            HennaInfo {
+                stat_modifiers,
+                slots,
+                symbols,
+            } => {
+                for value in stat_modifiers {
+                    self.u8(*value as u8);
+                }
+                self.u32(*slots);
+                self.interlude_list(symbols, |writer, (slot, symbol_id)| {
+                    writer.u32(*slot);
+                    writer.u32(*symbol_id);
+                    Ok(())
+                })?;
+            }
+            MacroUpdate {
+                revision,
+                total,
+                entry,
+            } => {
+                self.u32(*revision);
+                self.u8(*total);
+                self.bool(entry.is_some());
+                if let Some(entry) = entry {
+                    self.u32(entry.id);
+                    self.string(&entry.name)?;
+                    self.string(&entry.description)?;
+                    self.string(&entry.acronym)?;
+                    self.u8(entry.icon);
+                    self.interlude_list(&entry.lines, |writer, line| {
+                        writer.u8(line.index);
+                        writer.u8(line.kind);
+                        writer.u32(line.reference_id);
+                        writer.u8(line.shortcut_id);
+                        writer.string(&line.text)
+                    })?;
+                }
+            }
+            GameTime {
+                game_minutes,
+                time_parameter,
+            } => {
+                self.u32(*game_minutes);
+                self.u32(*time_parameter);
+            }
+            EtcStatus { values } | StorageLimits { limits: values } => {
+                for value in values {
+                    self.u32(*value);
+                }
+            }
+            SevenSigns { state } => self.u16(*state),
+            FriendList { friends } => self.interlude_list(friends, |writer, friend| {
+                writer.u32(friend.id);
+                writer.string(&friend.name)?;
+                writer.bool(friend.online);
+                writer.u32(friend.object_id);
+                Ok(())
+            })?,
+            CompassZone { code } => self.u32(*code),
+        }
+        Ok(())
+    }
+
+    fn interlude_list<T>(
+        &mut self,
+        entries: &[T],
+        mut write_entry: impl FnMut(&mut Self, &T) -> Result<(), ControlError>,
+    ) -> Result<(), ControlError> {
+        let count = u16::try_from(entries.len()).map_err(|_| {
+            ControlError::InvalidPayload("слишком много записей Interlude".to_owned())
+        })?;
+        self.u16(count);
+        for entry in entries {
+            write_entry(self, entry)?;
         }
         Ok(())
     }
@@ -2058,6 +2277,10 @@ impl<'a> Reader<'a> {
                 action_index: self.u16()?,
             },
             23 => Command::RequestQuestList,
+            24 => Command::MoveToFrom {
+                origin: self.position()?,
+                destination: self.position()?,
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестная команда {other}"
@@ -2152,6 +2375,27 @@ impl<'a> Reader<'a> {
                 reason: self.u32()?,
             },
             2 => SessionEvent::World(self.world_event()?),
+            8 => SessionEvent::MoveToRequested {
+                command_id: self.u32()?,
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                adapter_tick_ms: self.u64()?,
+            },
+            9 => SessionEvent::MoveToObserved {
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                adapter_tick_ms: self.u64()?,
+                synthetic: self.bool()?,
+                destination: self.position()?,
+                origin: self.position()?,
+            },
+            10 => SessionEvent::ClientPositionReported {
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                adapter_tick_ms: self.u64()?,
+                position: self.position()?,
+                heading: self.i32()?,
+            },
             3 => SessionEvent::Error {
                 code: self.u32()?,
                 message: self.string()?,
@@ -2430,12 +2674,157 @@ impl<'a> Reader<'a> {
                     .collect::<Result<Vec<_>, ControlError>>()?;
                 WorldEvent::QuestList { quests }
             }
+            34 => WorldEvent::Interlude(self.interlude_event()?),
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие мира {other}"
                 )));
             }
         })
+    }
+
+    fn interlude_event(&mut self) -> Result<InterludeEvent, ControlError> {
+        use InterludeEvent::*;
+        Ok(match self.u16()? {
+            0x2D => SocialAction {
+                object_id: self.u32()?,
+                action_id: self.u32()?,
+            },
+            0x45 => ShortcutList {
+                entries: self.interlude_list(|reader| {
+                    let kind = reader.u32()?;
+                    let slot = reader.u32()?;
+                    let reference_id = reader.u32()?;
+                    let level = (kind == 2).then(|| reader.u32()).transpose()?;
+                    Ok(ShortcutEntry {
+                        kind,
+                        slot,
+                        reference_id,
+                        level,
+                        character_type: reader.u32()?,
+                    })
+                })?,
+            },
+            0x58 => SkillList {
+                skills: self.interlude_list(|reader| {
+                    Ok(SkillEntry {
+                        passive: reader.bool()?,
+                        level: reader.u32()?,
+                        skill_id: reader.u32()?,
+                        flags: reader.u8()?,
+                    })
+                })?,
+            },
+            0x7F => EffectIcons {
+                effects: self.interlude_list(|reader| {
+                    Ok(EffectIcon {
+                        skill_id: reader.u32()?,
+                        level: reader.u16()?,
+                        duration_seconds: reader.i32()?,
+                    })
+                })?,
+            },
+            0x83 => PledgeInfo {
+                clan_id: self.u32()?,
+                clan_name: self.string()?,
+                alliance_name: self.string()?,
+            },
+            0xC1 => SkillReuseList {
+                skills: self.interlude_list(|reader| {
+                    Ok(SkillReuse {
+                        skill_id: reader.u32()?,
+                        level: reader.u32()?,
+                        reuse_seconds: reader.u32()?,
+                        remaining_seconds: reader.u32()?,
+                    })
+                })?,
+            },
+            0xE4 => {
+                let mut stat_modifiers = [0; 6];
+                for value in &mut stat_modifiers {
+                    *value = self.u8()? as i8;
+                }
+                let slots = self.u32()?;
+                let symbols = self.interlude_list(|reader| Ok((reader.u32()?, reader.u32()?)))?;
+                HennaInfo {
+                    stat_modifiers,
+                    slots,
+                    symbols,
+                }
+            }
+            0xE7 => {
+                let revision = self.u32()?;
+                let total = self.u8()?;
+                let entry = if self.bool()? {
+                    Some(MacroEntry {
+                        id: self.u32()?,
+                        name: self.string()?,
+                        description: self.string()?,
+                        acronym: self.string()?,
+                        icon: self.u8()?,
+                        lines: self.interlude_list(|reader| {
+                            Ok(MacroLine {
+                                index: reader.u8()?,
+                                kind: reader.u8()?,
+                                reference_id: reader.u32()?,
+                                shortcut_id: reader.u8()?,
+                                text: reader.string()?,
+                            })
+                        })?,
+                    })
+                } else {
+                    None
+                };
+                MacroUpdate {
+                    revision,
+                    total,
+                    entry,
+                }
+            }
+            0xEC => GameTime {
+                game_minutes: self.u32()?,
+                time_parameter: self.u32()?,
+            },
+            0xF3 => EtcStatus {
+                values: self.interlude_words()?,
+            },
+            0xF8 => SevenSigns { state: self.u16()? },
+            0xFA => FriendList {
+                friends: self.interlude_list(|reader| {
+                    Ok(FriendEntry {
+                        id: reader.u32()?,
+                        name: reader.string()?,
+                        online: reader.bool()?,
+                        object_id: reader.u32()?,
+                    })
+                })?,
+            },
+            0xFE2E => StorageLimits {
+                limits: self.interlude_words()?,
+            },
+            0xFE32 => CompassZone { code: self.u32()? },
+            other => {
+                return Err(ControlError::InvalidPayload(format!(
+                    "неизвестный подвид Interlude 0x{other:04x}"
+                )));
+            }
+        })
+    }
+
+    fn interlude_words(&mut self) -> Result<[u32; 7], ControlError> {
+        let mut values = [0; 7];
+        for value in &mut values {
+            *value = self.u32()?;
+        }
+        Ok(values)
+    }
+
+    fn interlude_list<T>(
+        &mut self,
+        mut read_entry: impl FnMut(&mut Self) -> Result<T, ControlError>,
+    ) -> Result<Vec<T>, ControlError> {
+        let count = self.u16()?;
+        (0..count).map(|_| read_entry(self)).collect()
     }
 
     fn snapshot(&mut self) -> Result<WorldSnapshot, ControlError> {
@@ -2674,6 +3063,10 @@ mod tests {
                 action_index: 1,
             },
             Command::RequestQuestList,
+            Command::MoveToFrom {
+                origin: Position::new(1, -2, 3),
+                destination: Position::new(4, 5, -6),
+            },
         ] {
             roundtrip(ControlMessage::Command {
                 session_id: 1,
@@ -2685,6 +3078,35 @@ mod tests {
 
     #[test]
     fn session_events_roundtrip() {
+        for event in [
+            SessionEvent::MoveToRequested {
+                command_id: 55,
+                generation: 3,
+                object_id: 7,
+                adapter_tick_ms: 0x1_0000_0000,
+            },
+            SessionEvent::MoveToObserved {
+                generation: 3,
+                object_id: 7,
+                adapter_tick_ms: 0x1_0000_0001,
+                synthetic: true,
+                destination: Position::new(1, -2, 3),
+                origin: Position::new(4, 5, -6),
+            },
+            SessionEvent::ClientPositionReported {
+                generation: 3,
+                object_id: 7,
+                adapter_tick_ms: 0x1_0000_0002,
+                position: Position::new(3, 4, -5),
+                heading: 48157,
+            },
+        ] {
+            roundtrip(ControlMessage::SessionEvent {
+                session_id: 1,
+                revision: 42,
+                event,
+            });
+        }
         for event in [
             WorldEvent::MoveTypeChanged {
                 object_id: 7,
@@ -2853,6 +3275,53 @@ mod tests {
     }
 
     #[test]
+    fn observed_interlude_game_frames_roundtrip_through_control_v2() {
+        let cases = [
+            (0x2D, "0700000002000000"),
+            (
+                0x45,
+                "0200000002000000010000009904000003000000000100000003000000020000000500000001000000",
+            ),
+            (0x58, "0100000001000000030000009904000000"),
+            (0x7F, "0100990400000300ffffffff"),
+            (0x83, "070000004b0000000000"),
+            (0xC1, "0100000099040000030000000a00000002000000"),
+            (0xE4, "ff01000000000300000000000000"),
+            (
+                0xE7,
+                "02000000000101e80300004d00000000000000060101030000000000680069000000",
+            ),
+            (0xEC, "0e1e000006000000"),
+            (
+                0xF3,
+                "00000000000000000000000000000000000000000000000000000000",
+            ),
+            (0xF8, "0001"),
+            (0xFA, "00000000"),
+            (
+                0xFE,
+                "2e00f0000000640000006400000004000000040000003200000032000000",
+            ),
+            (0xFE, "32000c000000"),
+        ];
+        for (opcode, hex) in cases {
+            let body: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+                .collect();
+            let packet = ghostline_l2::frame(opcode, &body).unwrap();
+            let event = ghostline_l2::server::decode_world(&packet)
+                .unwrap_or_else(|error| panic!("опкод {opcode:#04x}: {error}"));
+            assert!(matches!(event, WorldEvent::Interlude(_)));
+            roundtrip(ControlMessage::SessionEvent {
+                session_id: 1,
+                revision: 42,
+                event: SessionEvent::World(event),
+            });
+        }
+    }
+
+    #[test]
     fn snapshot_roundtrip() {
         roundtrip(ControlMessage::QueryWorld { session_id: 1 });
         roundtrip(ControlMessage::QueryCharacters { session_id: 1 });
@@ -2942,8 +3411,9 @@ mod tests {
             | AGENT_CAP_RELOGIN
             | AGENT_CAP_CREATE_CHARACTER
             | AGENT_CAP_CHARACTER_STATE
-            | AGENT_CAP_SERVER_LIST;
-        assert_eq!(all.count_ones(), 9);
+            | AGENT_CAP_SERVER_LIST
+            | AGENT_CAP_CLIENT_MOVEMENT;
+        assert_eq!(all.count_ones(), 10);
     }
 
     #[test]

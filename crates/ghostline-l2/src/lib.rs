@@ -11,6 +11,7 @@
 //! (кто мой персонаж, что считать целью) живут в `ghostline-agent`.
 
 pub mod client;
+pub mod interlude_events;
 pub mod server;
 pub mod wire;
 
