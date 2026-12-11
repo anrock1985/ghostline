@@ -216,7 +216,7 @@ fn put_raw(out: &mut Vec<u8>, value: &[u8]) {
 ```rust
 fn hello_payload() -> Vec<u8> {
     let mut payload = Vec::new();
-    put_u16(&mut payload, 1); // client_protocol
+    put_u16(&mut payload, 2); // client_protocol
     put_u16(&mut payload, 1); // client_abi
     put_u32(&mut payload, 0); // client_flags
     payload
@@ -562,7 +562,7 @@ def open_pipe():
 
 
 def send(stream, kind, seq, payload):
-    header = struct.pack("<HHHHII", 0x2502, 1, kind, 0, seq, len(payload))
+    header = struct.pack("<HHHHII", 0x2502, 2, kind, 0, seq, len(payload))
     stream.write(header + payload)
 
 
@@ -582,12 +582,12 @@ def recv(stream):
     magic, version, kind, _flags, seq, size = struct.unpack(
         "<HHHHII", recv_exact(stream, 16)
     )
-    assert (magic, version) == (0x2502, 1)
+    assert (magic, version) == (0x2502, 2)
     return kind, seq, recv_exact(stream, size)
 
 
 stream = open_pipe()
-send(stream, 0x0001, 1, struct.pack("<HHI", 1, 1, 0))
+send(stream, 0x0001, 1, struct.pack("<HHI", 2, 1, 0))
 kind, _seq, payload = recv(stream)
 assert kind == 0x0002, hex(kind)
 
@@ -679,7 +679,7 @@ def select_body(slot):
 
 
 stream = open_pipe()
-send(stream, 0x0001, 1, struct.pack("<HHI", 1, 1, 0))   # Hello
+send(stream, 0x0001, 1, struct.pack("<HHI", 2, 1, 0))   # Hello
 kind, _seq, payload = recv(stream)
 assert kind == 0x0002, hex(kind)                        # HelloAck
 

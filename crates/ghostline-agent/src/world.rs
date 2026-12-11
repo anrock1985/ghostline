@@ -36,6 +36,9 @@ pub struct World {
     /// единичным: одно серверное событие может менять несколько полей.
     pub revision: u32,
     pub own_id: u32,
+    /// Имя выбранного персонажа: устойчивый признак, если сервер выдаёт
+    /// в мире другой объектный идентификатор.
+    pub own_name: String,
     pub target_id: u32,
     pub actors: BTreeMap<u32, Actor>,
     pub items: BTreeMap<u32, Item>,
@@ -51,6 +54,7 @@ impl Default for World {
             generation: 0,
             revision: 0,
             own_id: 0,
+            own_name: String::new(),
             target_id: 0,
             actors: BTreeMap::new(),
             items: BTreeMap::new(),
@@ -63,8 +67,17 @@ impl Default for World {
 
 impl World {
     /// Запоминает выбранного персонажа до первого пакета мира.
+    ///
+    /// Идентификатор из подтверждения выбора — предварительный: некоторые
+    /// серверы выдают в мире другой объектный ID. После появления персонажа
+    /// запись уточняется по имени, а повторный служебный кадр выбора не
+    /// подменяет уже подтверждённый объект.
     pub fn set_own(&mut self, object_id: u32, name: &str) {
+        if self.entered_world && self.own_id != 0 && self.own_id != object_id {
+            return;
+        }
         self.own_id = object_id;
+        self.own_name = name.to_owned();
         self.revision = self.revision.wrapping_add(1);
         let actor = self
             .actors
@@ -87,6 +100,40 @@ impl World {
         self.actors.get(&self.own_id)
     }
 
+    /// Совпадает ли объект с выбранным персонажем.
+    ///
+    /// Имя — запасной признак: подтверждение выбора приносит идентификатор
+    /// выбора, а `UserInfo` в мире может описывать тот же персонаж под другим
+    /// объектным идентификатором. Имена персонажей уникальны в сессии.
+    fn is_own_identity(&self, object_id: u32, name: &str) -> bool {
+        (self.own_id != 0 && object_id == self.own_id)
+            || (!self.own_name.is_empty()
+                && !name.is_empty()
+                && name.eq_ignore_ascii_case(&self.own_name))
+    }
+
+    /// Приводит собственного персонажа к фактическому объекту мира.
+    ///
+    /// Предварительная запись, созданная по подтверждению выбора, заменяется
+    /// объектом с фактическим ID и позицией; иначе `own` в снимке остаётся без
+    /// данных мира, а события движения относятся к другому идентификатору.
+    fn adopt_own(&mut self, actor: &Actor) {
+        if self.own_id != 0
+            && self.own_id != actor.object_id
+            && !self.entered_world
+            && self
+                .actors
+                .get(&self.own_id)
+                .is_some_and(|known| known.name.eq_ignore_ascii_case(&actor.name))
+        {
+            self.actors.remove(&self.own_id);
+        }
+        self.own_id = actor.object_id;
+        if !actor.name.is_empty() {
+            self.own_name = actor.name.clone();
+        }
+    }
+
     /// Применяет событие и решает, что отдать внешнему приложению.
     pub fn apply(&mut self, event: WorldEvent, tick_ms: u64) -> Applied {
         let mut applied = Applied::default();
@@ -99,22 +146,32 @@ impl World {
                 self.set_own(*object_id, name);
             }
             WorldEvent::CharacterInfo { actor } => {
+                let is_own = self.is_own_identity(actor.object_id, &actor.name);
+                if is_own {
+                    self.adopt_own(actor);
+                }
                 self.upsert_actor(actor.clone());
-                if actor.object_id == self.own_id && self.own_id != 0 && !self.entered_world {
+                if is_own && !self.entered_world {
                     self.entered_world = true;
                     self.set_phase(3);
                     applied.entered_world = true;
                 }
             }
             WorldEvent::UserInfo { actor } => {
-                if self.own_id == 0 {
-                    self.own_id = actor.object_id;
-                }
-                self.upsert_actor(actor.clone());
-                if actor.object_id == self.own_id && !self.entered_world {
-                    self.entered_world = true;
-                    self.set_phase(3);
-                    applied.entered_world = true;
+                // `UserInfo` описывает собственного персонажа. Даже если его
+                // объектный ID отличается от подтверждения выбора, это вход
+                // в мир: заменяем предварительную запись фактическим объектом.
+                let is_own = self.own_id == 0 || self.is_own_identity(actor.object_id, &actor.name);
+                if is_own {
+                    self.adopt_own(actor);
+                    self.upsert_actor(actor.clone());
+                    if !self.entered_world {
+                        self.entered_world = true;
+                        self.set_phase(3);
+                        applied.entered_world = true;
+                    }
+                } else {
+                    self.upsert_actor(actor.clone());
                 }
             }
             WorldEvent::NpcInfo { actor } => {
@@ -328,6 +385,36 @@ mod tests {
         assert_eq!(world.phase, 3);
         assert_eq!(world.own().unwrap().name, "Pawn");
         assert!(applied.forward.is_some());
+    }
+
+    #[test]
+    fn world_object_id_differs_from_selected_character_id() {
+        // Живой прогон: `CharacterSelected` принёс `charId` 0x30b7a, а
+        // `UserInfo` описал того же персонажа объектом 0x105fe2c5.
+        let mut world = World::default();
+        world.set_own(0x0003_0b7a, "Pawn");
+
+        let applied = world.apply(user_info(0x105f_e2c5), 100);
+
+        assert!(applied.entered_world);
+        assert_eq!(world.own_id, 0x105f_e2c5);
+        assert_eq!(world.phase, 3);
+        assert_eq!(world.own().unwrap().position, Position::new(1, 2, 3));
+        // Предварительная запись по `charId` не должна остаться фантомом.
+        assert!(!world.actors.contains_key(&0x0003_0b7a));
+        let snapshot = world.snapshot(101);
+        assert_eq!(snapshot.own.expect("свой персонаж").object_id, 0x105f_e2c5);
+    }
+
+    #[test]
+    fn selection_frame_after_world_entry_does_not_replace_own_object() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+
+        world.set_own(99, "Pawn");
+
+        assert_eq!(world.own_id, 7);
+        assert_eq!(world.own().unwrap().object_id, 7);
     }
 
     #[test]

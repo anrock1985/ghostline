@@ -49,6 +49,18 @@ pub fn backend_mode_code(name: &str) -> Option<u32> {
     }
 }
 
+/// Имя режима бэкенда по его коду для `ghostline-ctl attach --backend <name>`.
+///
+/// Обратное преобразование к [`backend_mode_code`]. Неизвестный код — `None`,
+/// чтобы агент не передавал CLI число вместо документированного имени.
+pub fn backend_mode_name(code: u32) -> Option<&'static str> {
+    match code {
+        BACKEND_MODE_NONE => Some("none"),
+        BACKEND_MODE_ENGINE_PACKET => Some("engine_packet"),
+        _ => None,
+    }
+}
+
 pub fn pipe_name_for_pid(pid: u32) -> String {
     format!(r"\\.\pipe\ghostline-{pid}")
 }
@@ -1255,6 +1267,15 @@ mod tests {
         assert_eq!(backend_mode_code(" engine_packet "), Some(BACKEND_MODE_ENGINE_PACKET));
         assert_eq!(backend_mode_code("engine_call"), None);
         assert_eq!(backend_mode_code("typo"), None);
+    }
+
+    #[test]
+    fn backend_mode_codes_map_back_to_names() {
+        for name in ["none", "engine_packet"] {
+            let code = backend_mode_code(name).expect("код режима");
+            assert_eq!(backend_mode_name(code), Some(name));
+        }
+        assert_eq!(backend_mode_name(9), None);
     }
 
     /// Строит кадр PacketIn с объявленной `raw_len` в поле и произвольным числом

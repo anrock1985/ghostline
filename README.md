@@ -18,7 +18,7 @@
 
 | Поле | Значение |
 |---|---|
-| Текущая версия | `0.1.231` |
+| Текущая версия | `0.1.234` |
 | Состав | Кодек, адаптер, CLI, probe, лаунчер, высокоуровневый агент |
 | Целевая сборка клиента | LS [x10], `Engine.dll` SHA-256 `508974c7…232d` |
 | Платформа | Windows x64; адаптер — 32-битная DLL для `l2.exe` |
@@ -38,7 +38,8 @@
 [`docs/ghostline/04-ipc-v1.md`](docs/ghostline/04-ipc-v1.md), управляющего —
 в [`docs/external/03-control-protocol.md`](docs/external/03-control-protocol.md).
 Коды ошибок и действия по ним — в
-[справочнике](docs/error-catalog.md).
+[справочнике](docs/error-catalog.md). Недостающая возможность внешнего
+интерфейса и её ответ — в [реестре запросов](docs/interface-requests.md).
 
 ## Как устроено
 
@@ -143,8 +144,8 @@ cargo check --workspace --target i686-pc-windows-gnu
 | [`docs/external`](docs/external/README.md) | Разработчик внешнего приложения | Управляющий протокол, модель мира, команды, примеры интеграции |
 | [`docs/archive`](docs/archive/README.md) | — | История этапов, исследований и прогонов (не поддерживается) |
 
-Реестры: [Требования](docs/requirements.md) и
-[Инварианты](INVARIANTS.md).
+Реестры: [Требования](docs/requirements.md),
+[Инварианты](INVARIANTS.md), [Запросы к внешнему интерфейсу](docs/interface-requests.md).
 
 ## Ограничения и безопасность
 

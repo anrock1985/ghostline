@@ -43,6 +43,7 @@ pub enum LoginAction {
     },
     Phase(SessionEvent),
     Error(String),
+    NotReady(String),
 }
 
 #[derive(Debug, Clone)]
@@ -61,12 +62,19 @@ pub struct LoginMachine {
     selected_character: bool,
     #[allow(dead_code)]
     character_object_id: u32,
+    /// Имя выбранного персонажа: им же подтверждается вход в мир, если сервер
+    /// выдал собственный объект под другим идентификатором.
+    character_name: String,
     char_selected_at: Option<Instant>,
     entered_world: bool,
     fallback_sent: bool,
     pending: Option<Pending>,
     server_login_attempts: u8,
     character_select_attempts: u8,
+    /// Адаптер один раз объявляет текущую стадию сразу после `Hello`.
+    /// Для нового процесса это `Disconnected`: соединения ещё нет, и такое
+    /// сообщение не должно выглядеть потерей связи.
+    initial_state_announced: bool,
     started_at: Instant,
     failed: bool,
 }
@@ -81,12 +89,14 @@ impl LoginMachine {
             client_selected_server: false,
             selected_character: false,
             character_object_id: 0,
+            character_name: String::new(),
             char_selected_at: None,
             entered_world: false,
             fallback_sent: false,
             pending: None,
             server_login_attempts: 0,
             character_select_attempts: 0,
+            initial_state_announced: false,
             started_at: now,
             failed: false,
         }
@@ -238,9 +248,10 @@ impl LoginMachine {
                 );
                 Vec::new()
             }
-            LoginEvent::CharacterSelected { object_id, .. } => {
+            LoginEvent::CharacterSelected { name, object_id } => {
                 self.cancel_pending_character_select();
                 self.character_object_id = *object_id;
+                self.character_name = name.clone();
                 if self.char_selected_at.is_none() {
                     self.char_selected_at = Some(now);
                 }
@@ -308,20 +319,29 @@ impl LoginMachine {
         if self.entered_world {
             return Vec::new();
         }
-        if let WorldEvent::CharacterSelected { object_id, .. } = event {
+        if let WorldEvent::CharacterSelected { name, object_id } = event {
             self.character_object_id = *object_id;
+            self.character_name = name.clone();
             if self.char_selected_at.is_none() {
                 self.char_selected_at = Some(now);
             }
             self.cancel_pending_character_select();
             return Vec::new();
         }
-        let is_own =
-            |object_id: u32| self.character_object_id != 0 && object_id == self.character_object_id;
         let entered = match event {
-            WorldEvent::CharacterInfo { actor } => is_own(actor.object_id),
+            WorldEvent::CharacterInfo { actor } => {
+                self.is_own_identity(actor.object_id, &actor.name)
+            }
             WorldEvent::UserInfo { actor } => {
-                self.character_object_id == 0 || is_own(actor.object_id)
+                let is_own = self.character_object_id == 0
+                    || self.is_own_identity(actor.object_id, &actor.name);
+                if is_own && self.character_object_id != actor.object_id {
+                    // В мире собственный объект может прийти под другим
+                    // идентификатором, чем при подтверждении выбора. Имя уже
+                    // совпало, поэтому дальше опираемся на фактический ID.
+                    self.character_object_id = actor.object_id;
+                }
+                is_own
             }
             _ => false,
         };
@@ -334,6 +354,14 @@ impl LoginMachine {
         Vec::new()
     }
 
+    /// Совпадает ли объект с выбранным персонажем по ID или имени.
+    fn is_own_identity(&self, object_id: u32, name: &str) -> bool {
+        (self.character_object_id != 0 && object_id == self.character_object_id)
+            || (!self.character_name.is_empty()
+                && !name.is_empty()
+                && name.eq_ignore_ascii_case(&self.character_name))
+    }
+
     pub fn on_session_state(
         &mut self,
         phase: SessionPhase,
@@ -343,7 +371,15 @@ impl LoginMachine {
         if self.entered_world || self.failed {
             return Vec::new();
         }
+        let is_initial_announcement = !self.initial_state_announced;
+        self.initial_state_announced = true;
         if phase == SessionPhase::Disconnected {
+            // Адаптер сразу после `Hello` объявляет текущую стадию. Для нового
+            // процесса это `Disconnected` до начала соединения: терять ещё
+            // нечего, поэтому первый такой кадр не является ошибкой входа.
+            if is_initial_announcement && self.login_ids.is_none() {
+                return Vec::new();
+            }
             // Клиент мог потерять только игровое соединение и остаться на
             // экране входа: процесс жив, поэтому это ошибка шага, а не смерть
             // сессии. Приложение может повторить `Login`.
@@ -386,7 +422,11 @@ impl LoginMachine {
             // Без автоматического входа машина доводит только до выбора
             // персонажа: ожидание ручного входа не является ошибкой.
             if self.request.auto_enter_world {
-                return self.fail("вход не завершился за отведённое время".to_owned());
+                return self.fail_not_ready(format!(
+                    "вход не завершился за {} с: проверьте окно клиента \
+                     (соглашение, GameGuard) и сеть",
+                    LOGIN_TIMEOUT.as_secs()
+                ));
             }
             return Vec::new();
         }
@@ -500,6 +540,16 @@ impl LoginMachine {
     }
 
     fn fail(&mut self, message: String) -> Vec<LoginAction> {
+        self.fail_with(LoginAction::Error(message))
+    }
+
+    /// Вход не завершился за отведённое время: это не отказ клиента или игры,
+    /// а отсутствие прогресса, поэтому код результата — `NOT_READY`.
+    fn fail_not_ready(&mut self, message: String) -> Vec<LoginAction> {
+        self.fail_with(LoginAction::NotReady(message))
+    }
+
+    fn fail_with(&mut self, action: LoginAction) -> Vec<LoginAction> {
         self.failed = true;
         self.pending = None;
         // Ошибка шага входа не делает процесс мёртвым. Стадия остаётся той,
@@ -507,7 +557,7 @@ impl LoginMachine {
         // персонажа — нужен `Relogin`, потому что auth-соединение уже прошло.
         let phase = self.phase;
         vec![
-            LoginAction::Error(message),
+            action,
             LoginAction::Phase(SessionEvent::PhaseChanged {
                 phase: phase as u8,
                 reason: 1,
@@ -673,6 +723,46 @@ mod tests {
     }
 
     #[test]
+    fn user_info_with_other_world_object_id_enters_world_by_name() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(request(), now);
+
+        // Подтверждение выбора приносит идентификатор выбора...
+        let selected = WorldEvent::CharacterSelected {
+            name: "Pawn".to_owned(),
+            object_id: 77,
+        };
+        assert!(machine.on_world_event(&selected, now).is_empty());
+
+        // ...а сервер в мире описывает того же персонажа другим объектом.
+        let mut actor = ghostline_l2::Actor::new(0x105f_e2c5, ghostline_l2::ActorKind::Player);
+        actor.name = "Pawn".to_owned();
+        let entered = machine.on_world_event(&WorldEvent::UserInfo { actor }, now);
+
+        assert!(entered.is_empty());
+        assert!(machine.entered_world());
+        assert_eq!(machine.character_object_id(), 0x105f_e2c5);
+    }
+
+    #[test]
+    fn user_info_with_other_name_does_not_enter_world() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(request(), now);
+        let selected = WorldEvent::CharacterSelected {
+            name: "Pawn".to_owned(),
+            object_id: 77,
+        };
+        assert!(machine.on_world_event(&selected, now).is_empty());
+
+        let mut actor = ghostline_l2::Actor::new(0x105f_e2c5, ghostline_l2::ActorKind::Player);
+        actor.name = "Other".to_owned();
+        machine.on_world_event(&WorldEvent::UserInfo { actor }, now);
+
+        assert!(!machine.entered_world());
+        assert_eq!(machine.character_object_id(), 77);
+    }
+
+    #[test]
     fn game_stream_character_selected_arms_enter_world_fallback() {
         let now = Instant::now();
         let mut machine = LoginMachine::new(request(), now);
@@ -730,6 +820,71 @@ mod tests {
             action,
             LoginAction::Phase(SessionEvent::PhaseChanged { phase: 0, .. })
         )));
+    }
+
+    #[test]
+    fn initial_disconnected_announcement_does_not_fail_login() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(request(), now);
+        machine.start(now);
+
+        // Адаптер объявляет текущую стадию сразу после `Hello`: у нового
+        // процесса соединения ещё нет, поэтому `Disconnected` — не ошибка.
+        let actions = machine.on_session_state(SessionPhase::Disconnected, 0, now);
+        assert!(actions.is_empty());
+        assert!(!machine.failed());
+
+        // Следующее состояние `Disconnected` уже означает реальную потерю:
+        // к этому моменту машина получила признаки начатого соединения.
+        machine.on_login_event(&login_ok(), now);
+        let request_list = drain_due(&mut machine);
+        assert!(matches!(
+            &request_list[0],
+            LoginAction::SendPacket {
+                stream: StreamKind::Login,
+                ..
+            }
+        ));
+        let actions = machine.on_session_state(SessionPhase::Disconnected, 0, now);
+        assert!(machine.failed());
+        assert!(matches!(&actions[0], LoginAction::Error(_)));
+    }
+
+    #[test]
+    fn repeated_disconnect_before_login_ok_is_an_error() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(request(), now);
+        machine.start(now);
+
+        assert!(
+            machine
+                .on_session_state(SessionPhase::Disconnected, 0, now)
+                .is_empty()
+        );
+        let actions = machine.on_session_state(SessionPhase::Disconnected, 0, now);
+        assert!(machine.failed());
+        assert!(matches!(&actions[0], LoginAction::Error(_)));
+    }
+
+    #[test]
+    fn login_timeout_is_not_ready_not_rejected() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(request(), now);
+        machine.start(now);
+
+        let actions = machine.tick(now + LOGIN_TIMEOUT);
+        assert!(machine.failed());
+        assert!(matches!(
+            &actions[0],
+            LoginAction::NotReady(message) if message.contains("окно клиента")
+        ));
+        assert!(matches!(
+            actions[1],
+            LoginAction::Phase(SessionEvent::PhaseChanged {
+                phase: 1,
+                reason: 1
+            })
+        ));
     }
 
     #[test]

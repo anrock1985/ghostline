@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ghostline_proto::backend_mode_name;
+
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
 const REQUIRED: [(&str, &[u8]); 3] = [
@@ -78,6 +80,9 @@ impl Tools {
     }
 
     /// Запускает `ghostline-ctl attach` и ждёт завершения в пределах бюджета.
+    ///
+    /// `backend` — код режима внешнего протокола; CLI принимает имя режима,
+    /// поэтому число переводится обратно в `none` / `engine_packet`.
     pub fn attach(
         &self,
         pid: u32,
@@ -85,6 +90,8 @@ impl Tools {
         log_dir: &Path,
         timeout: Duration,
     ) -> Result<AttachReport, String> {
+        let backend_name = backend_mode_name(backend)
+            .ok_or_else(|| format!("неизвестный режим бэкенда: {backend}"))?;
         std::fs::create_dir_all(log_dir)
             .map_err(|error| format!("не удалось создать {}: {error}", log_dir.display()))?;
         let started = Instant::now();
@@ -93,7 +100,7 @@ impl Tools {
             .arg("--pid")
             .arg(pid.to_string())
             .arg("--backend")
-            .arg(backend.to_string())
+            .arg(backend_name)
             .arg("--log-dir")
             .arg(log_dir)
             .arg("--json")

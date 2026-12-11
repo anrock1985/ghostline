@@ -728,6 +728,9 @@ impl Runtime {
                 LoginAction::Error(message) => {
                     self.publish_error(Status::Rejected, message);
                 }
+                LoginAction::NotReady(message) => {
+                    self.publish_error(Status::NotReady, message);
+                }
             }
         }
         // Неудачный шаг входа освобождает машину, только если клиент остался

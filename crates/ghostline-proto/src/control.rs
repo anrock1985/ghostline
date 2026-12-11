@@ -2737,7 +2737,7 @@ mod tests {
         assert_eq!(ControlMessage::HelloAck {
             protocol: 2,
             abi: 1,
-            agent_version: "0.1.231".to_owned(),
+            agent_version: "0.1.234".to_owned(),
             capabilities: 0,
             session_count: 0,
         }
