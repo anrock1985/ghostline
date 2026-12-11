@@ -166,7 +166,7 @@ ghostline-agent.exe --pipe \\.\pipe\myapp-b --log-dir C:\ghostline\b
 `capabilities`, а не строкой версии. Если протокол несовместим, `Hello`
 вернёт `Error` с кодом `INVALID_REQUEST`: обновите приложение или агент.
 
-Версия релиза — `0.1.234`.
+Версия релиза — `0.1.235`.
 
 ## 10. Остановка
 

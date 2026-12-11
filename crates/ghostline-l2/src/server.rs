@@ -71,7 +71,7 @@ pub enum WorldEvent {
     },
     Moved {
         object_id: u32,
-        position: Position,
+        destination: Position,
     },
     Stopped {
         object_id: u32,
@@ -388,10 +388,13 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
         }),
         0x01 => {
             let object_id = reader.u32()?;
+            // Interlude присылает исходную точку, затем назначение. Назначение
+            // — вторая позиция; первая описывает, откуда объект начал путь.
+            let _origin = read_position(&mut reader)?;
             let destination = read_position(&mut reader)?;
             Ok(WorldEvent::Moved {
                 object_id,
-                position: destination,
+                destination,
             })
         }
         0x47 => {
@@ -782,6 +785,20 @@ mod tests {
         assert!(actor.attackable);
         assert_eq!(actor.position, Position::new(0x79a8, 0x35a8, -0xe60));
         assert_eq!(actor.heading, 0x2ef5);
+    }
+
+    #[test]
+    fn moved_from_live_frame_keeps_destination_not_origin() {
+        // Живой кадр `MoveToLocation`: сначала исходная точка, затем назначение.
+        // Остановка объекта позже пришла ровно во вторую точку.
+        let frame = parse_hex("1f000153340b10a86300007825000090f1ffff48630000d825000090f1ffff");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::Moved {
+                object_id: 0x100b_3453,
+                destination: Position::new(25416, 9688, -3696),
+            }
+        );
     }
 
     #[test]

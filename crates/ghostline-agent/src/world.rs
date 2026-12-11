@@ -182,13 +182,10 @@ impl World {
                 // отдельно через `ItemList` и `InventoryUpdate`.
                 self.upsert_actor(actor.clone());
             }
-            WorldEvent::Moved {
-                object_id,
-                position,
-            } => {
-                if let Some(actor) = self.actors.get_mut(object_id) {
-                    actor.position = *position;
-                }
+            WorldEvent::Moved { .. } => {
+                // `Moved` сообщает, куда объект направляется, а не где он
+                // находится. Позиция в снимке остаётся последней подтверждённой
+                // сервером; назначение доступно в самом событии.
             }
             WorldEvent::Stopped {
                 object_id,
@@ -404,6 +401,46 @@ mod tests {
         assert!(!world.actors.contains_key(&0x0003_0b7a));
         let snapshot = world.snapshot(101);
         assert_eq!(snapshot.own.expect("свой персонаж").object_id, 0x105f_e2c5);
+    }
+
+    #[test]
+    fn moved_destination_does_not_replace_confirmed_position() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+
+        let applied = world.apply(
+            WorldEvent::Moved {
+                object_id: 7,
+                destination: Position::new(10, 20, 30),
+            },
+            2,
+        );
+
+        // Назначение движения не выдаётся за подтверждённое прибытие.
+        assert_eq!(world.own().unwrap().position, Position::new(1, 2, 3));
+        assert!(matches!(
+            applied.forward,
+            Some(WorldEvent::Moved { destination, .. }) if destination == Position::new(10, 20, 30)
+        ));
+    }
+
+    #[test]
+    fn stopped_confirms_position_and_heading() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+
+        world.apply(
+            WorldEvent::Stopped {
+                object_id: 7,
+                position: Position::new(10, 20, 30),
+                heading: 42,
+            },
+            2,
+        );
+
+        let own = world.own().unwrap();
+        assert_eq!(own.position, Position::new(10, 20, 30));
+        assert_eq!(own.heading, 42);
     }
 
     #[test]

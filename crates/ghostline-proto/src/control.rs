@@ -1517,11 +1517,11 @@ impl Writer {
             }
             WorldEvent::Moved {
                 object_id,
-                position,
+                destination,
             } => {
                 self.u16(5);
                 self.u32(*object_id);
-                self.position(*position);
+                self.position(*destination);
             }
             WorldEvent::Stopped {
                 object_id,
@@ -2081,7 +2081,7 @@ impl<'a> Reader<'a> {
             },
             5 => WorldEvent::Moved {
                 object_id: self.u32()?,
-                position: self.position()?,
+                destination: self.position()?,
             },
             6 => WorldEvent::Stopped {
                 object_id: self.u32()?,
@@ -2737,7 +2737,7 @@ mod tests {
         assert_eq!(ControlMessage::HelloAck {
             protocol: 2,
             abi: 1,
-            agent_version: "0.1.234".to_owned(),
+            agent_version: "0.1.235".to_owned(),
             capabilities: 0,
             session_count: 0,
         }

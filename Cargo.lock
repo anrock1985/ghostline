@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "ghostline-adapter"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "ghostline-proto",
  "serde",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "ghostline-agent"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "ctrlc",
  "ghostline-l2",
@@ -154,18 +154,18 @@ dependencies = [
 
 [[package]]
 name = "ghostline-ctl"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "ghostline-proto",
 ]
 
 [[package]]
 name = "ghostline-l2"
-version = "0.1.234"
+version = "0.1.235"
 
 [[package]]
 name = "ghostline-launcher"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "chrono",
  "ctrlc",
@@ -176,14 +176,14 @@ dependencies = [
 
 [[package]]
 name = "ghostline-probe"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "ghostline-proto",
 ]
 
 [[package]]
 name = "ghostline-proto"
-version = "0.1.234"
+version = "0.1.235"
 dependencies = [
  "ghostline-l2",
 ]

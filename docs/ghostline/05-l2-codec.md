@@ -124,7 +124,8 @@ let frame = ghostline_l2::frame(0x38, &body)?;
 | `CharacterSelected` | Сервер подтвердил выбор персонажа (`0x15`) |
 | `CharacterInfo`, `UserInfo`, `NpcInfo` | Появился или обновился объект |
 | `ItemAppeared` | Предмет на земле |
-| `Moved`, `Stopped`, `Teleported` | Движение и позиция |
+| `Moved` | Назначение движения (`0x01`), не фактическая позиция |
+| `Stopped`, `Teleported` | Подтверждённые позиция и направление |
 | `Removed` | Объект исчез |
 | `Status` | Пары `attribute → value` |
 | `Attack` | Атака, урон и попадания |
@@ -137,6 +138,11 @@ let frame = ghostline_l2::frame(0x38, &body)?;
 | `InventoryUpdate`, `ItemList` | Инвентарь |
 | `Logout` | Выход из мира |
 | `Unknown` | Неизвестный опкод и сырой кадр |
+
+`MoveToLocation` (`0x01`) в Interlude несёт исходную точку и назначение;
+декодер берёт вторую и публикует её как `destination`. Поэтому `Moved` не
+меняет `Actor.position`: подтверждённую позицию дают `Stopped`, `Teleported`
+и события появления объекта.
 
 Декодер не ведёт состояние: он сообщает факт. Кто мой персонаж, что считать
 целью, как применять инвентарь — решает агент

@@ -67,7 +67,10 @@ put_i32(&mut payload, y);
 put_i32(&mut payload, z);
 ```
 
-Признак успеха — изменение позиции в `Moved`/`Stopped`/`Teleported`.
+`CommandAck { OK }` подтверждает только приём команды. `Moved` сообщает
+назначение движения, но не прибытие. Прибытие подтверждает `Stopped` или
+`Teleported`, обновляющие позицию снимка; новое `UserInfo`/`CharacterInfo`
+своего персонажа тоже даёт фактическую позицию.
 
 ### `ValidatePosition`
 

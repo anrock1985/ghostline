@@ -93,7 +93,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `name` | `string` | Имя или название |
 | `title` | `string` | Титул (может быть пустым) |
 | `level` | `u16` | Уровень |
-| `position` | `Position` | Координаты |
+| `position` | `Position` | Последняя подтверждённая сервером позиция; назначение `Moved` её не заменяет |
 | `heading` | `i32` | Направление |
 | `hp` / `max_hp` | `u32` / `u32` | Здоровье |
 | `mp` / `max_mp` | `u32` / `u32` | Мана |
@@ -199,7 +199,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 |---|---|---|
 | `protocol` | `u16` | `2` |
 | `abi` | `u16` | `1` |
-| `agent_version` | `string` | Версия агента, например `0.1.234` |
+| `agent_version` | `string` | Версия агента, например `0.1.235` |
 | `capabilities` | `u32` | Маска возможностей |
 | `session_count` | `u16` | Число активных сессий |
 
@@ -427,7 +427,7 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 | `2` | `UserInfo` | `actor: Actor` |
 | `3` | `NpcInfo` | `actor: Actor` |
 | `4` | `ItemAppeared` | `actor: Actor`, `item_id: u32`, `count: u32` |
-| `5` | `Moved` | `object_id: u32`, `position: Position` |
+| `5` | `Moved` | `object_id: u32`, `destination: Position` |
 | `6` | `Stopped` | `object_id: u32`, `position: Position`, `heading: i32` |
 | `7` | `Teleported` | `object_id: u32`, `position: Position` |
 | `8` | `Removed` | `object_id: u32` |
@@ -450,6 +450,13 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 
 Известные атрибуты `Status`: `0x01` — максимальное HP, `0x02` — максимальное
 MP, `0x09` — текущее HP, `0x0A` — текущее MP, `0x0F` — уровень.
+
+`Moved` сообщает, куда объект направляется. Это не подтверждение прибытия и не
+изменение позиции в снимке: `Actor.position` в `WorldSnapshot` остаётся
+последней подтверждённой сервером позицией. Подтверждённую позицию дают
+`Stopped`, `Teleported`, `UserInfo`, `CharacterInfo`, `NpcInfo` и
+`ItemAppeared`. Приложение, которому нужно прибытие, ждёт одно из этих событий
+и сравнивает позицию с `destination` из `Moved`.
 
 ### 4.12. `ListSessions` / `ListSessionsAck`
 
