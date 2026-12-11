@@ -19,6 +19,8 @@
 | Область | ID и определения |
 |---|---|
 | [Кодек IPC v1](crates/ghostline-proto/src/INVARIANTS.md) | [INV-GL-01](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-01), [INV-GL-41](crates/ghostline-proto/src/INVARIANTS.md#inv-gl-41) |
+| [Кодек игрового протокола L2](crates/ghostline-l2/src/INVARIANTS.md) | [INV-GL-50](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-50), [INV-GL-51](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-51), [INV-GL-52](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-52), [INV-GL-53](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-53), [INV-GL-54](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-54), [INV-GL-55](crates/ghostline-l2/src/INVARIANTS.md#inv-gl-55) |
+| [Агент](crates/ghostline-agent/src/INVARIANTS.md) | [INV-GL-42](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-42), [INV-GL-43](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-43), [INV-GL-44](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-44), [INV-GL-45](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-45), [INV-GL-46](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-46), [INV-GL-47](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-47), [INV-GL-48](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-48), [INV-GL-49](crates/ghostline-agent/src/INVARIANTS.md#inv-gl-49) |
 | [Сессия адаптера](crates/ghostline-adapter/src/INVARIANTS.md) | [INV-GL-02](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-02), [INV-GL-03](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03), [INV-GL-28](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-28), [INV-GL-31](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-31), [INV-GL-38](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-38), [INV-GL-39](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-39), [INV-GL-40](crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-40) |
 | [Очередь наблюдений](crates/ghostline-adapter/src/hook/INVARIANTS.md) | [INV-GL-32](crates/ghostline-adapter/src/hook/INVARIANTS.md#inv-gl-32), [INV-GL-37](crates/ghostline-adapter/src/hook/INVARIANTS.md#inv-gl-37) |
 | [Командная строка](crates/ghostline-ctl/src/INVARIANTS.md) | [INV-GL-05](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-05), [INV-GL-23](crates/ghostline-ctl/src/INVARIANTS.md#inv-gl-23) |
@@ -34,6 +36,8 @@
 | [Локальный контрольный прогон](tools/collect/test/INVARIANTS.md) | [INV-GL-19](tools/collect/test/INVARIANTS.md#inv-gl-19) |
 | [Статус сценариев](tools/collect/x64dbg/INVARIANTS.md) | [INV-GL-20](tools/collect/x64dbg/INVARIANTS.md#inv-gl-20) |
 | [Исходники исследовательских диаграмм](docs/archive/research/INVARIANTS.md) | [INV-GL-21](docs/archive/research/INVARIANTS.md#inv-gl-21) |
+| [Внутренняя документация](docs/ghostline/INVARIANTS.md) | [INV-GL-56](docs/ghostline/INVARIANTS.md#inv-gl-56) |
+| [Внешняя документация](docs/external/INVARIANTS.md) | [INV-GL-57](docs/external/INVARIANTS.md#inv-gl-57) |
 
 > `INV-GL-22` (отрицательные проверки этапа 0) снят вместе с архивным стендом
 > `archive/stage0`: стенд исключён, гарантии этапа 0 остаются в истории Git.
