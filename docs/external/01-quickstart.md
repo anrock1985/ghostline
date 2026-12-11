@@ -6,7 +6,7 @@
 ## 1. Предпосылки
 
 * Windows x64 с установленным клиентом Lineage 2 (целевая сборка Interlude).
-* Распакованный комплект `ghostline`: `ghostline-agent.exe` и `ghostline.ini`.
+* Распакованный релиз `ghostline`: `ghostline-agent.exe` и `ghostline.ini`.
 * Права администратора у процесса, который запускает агент.
 * Известный путь к клиенту: каталог `system` или сам `l2.exe`.
 * Учётная запись и имя персонажа.
@@ -27,6 +27,7 @@ ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\myapp\logs
 | `--pipe <имя>` | `\\.\pipe\ghostline-agent` | Отдельный канал на экземпляр приложения |
 | `--log-dir <путь>` | `logs` рядом с агентом | Журналы агента и сессий |
 | `--backend none\|engine_packet` | `engine_packet` | Режим подключения к клиенту |
+| `--create-mode client\|direct` | `client` | Способ отправки кадра создания персонажа |
 
 Имя канала обязано начинаться с `\\.\pipe\`. Уникальное имя позволяет держать
 несколько независимых экземпляров агента и не смешивать события.
@@ -49,7 +50,7 @@ ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\myapp\logs
 
 ### Hello
 
-Полезная нагрузка: `client_protocol: u16 = 1`, `client_abi: u16 = 1`,
+Полезная нагрузка: `client_protocol: u16 = 2`, `client_abi: u16 = 1`,
 `client_flags: u32 = 0`.
 
 Ответ `HelloAck`: `protocol`, `abi`, `agent_version`, `capabilities`,
@@ -57,7 +58,7 @@ ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\myapp\logs
 
 Проверьте:
 
-* `protocol == 1`;
+* `protocol == 2`;
 * `abi == 1`;
 * нужные биты `capabilities` (запуск, вход, команды, мир, снимок, релогин).
 
@@ -106,13 +107,14 @@ SessionEvent {
 
 В снимке:
 
-* `tick_ms`, `phase`, `generation`;
+* `tick_ms`, `phase`, `generation`, `revision`;
 * `has_own` и `own: Actor`;
 * `target_id`;
 * список объектов и предметов.
 
 Снимок согласован на момент запроса; между снимком и следующим событием
-состояние может измениться.
+состояние может измениться. Событие с `revision` не больше `snapshot.revision`
+уже учтено в снимке — повторно его не применяйте.
 
 ## 5. Первая команда
 

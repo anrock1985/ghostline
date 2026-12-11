@@ -171,7 +171,7 @@ gethostname, gethostbyname, WSAStartup, WSACleanup
 | Модуль | Размер | База | Что известно |
 |---|---|---|---|
 | `npkcrypt.dll` | 425 984 | `0x10880000` | nProtect KeyCrypt Driver Support DLL (INCA Internet) |
-| `npkpdb.dll` | 57 344 | `0x10730000` | модуль из комплекта `npk*`; по имени связан с отладочными символами nProtect |
+| `npkpdb.dll` | 57 344 | `0x10730000` | модуль из релиза `npk*`; по имени связан с отладочными символами nProtect |
 | `npkscrypt.dll` | 1 486 848 | `0x72AA0000` | модуль из семейства nProtect KeyCrypt, встречается в L2-клиентах |
 | `iPerfect.dll` | 12 062 720 | `0x73810000` | назначение по отчёту не установлено; размер требует проверки подписи и назначения |
 

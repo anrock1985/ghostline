@@ -128,7 +128,7 @@ graph LR
 
 ### Validation Approach
 Проверка выполняется в два уровня:
-1. **Локальная валидация сборки и контракта**: `cargo test --workspace` (проверка `ghostline-proto`, `ghostline-adapter`, `ghostline-probe` и инвариантов `INV-GL-01..06`) и кросс-сборка Windows-комплекта через `bash scripts/build-windows.sh`.
+1. **Локальная валидация сборки и контракта**: `cargo test --workspace` (проверка `ghostline-proto`, `ghostline-adapter`, `ghostline-probe` и инвариантов `INV-GL-01..06`) и кросс-сборка Windows-релиза через `bash scripts/build-windows.sh`.
 2. **Живая проверка на Windows с клиентом LS [x10]**: последовательный прогон каждого из трёх вариантов (`GHOSTLINE_BACKEND=engine_packet`, `engine_call`, `winsock`) на чистом запуске `l2.exe` с помощью `ghostline-ctl attach` и `ghostline-probe`.
 
 ### Key Scenarios
@@ -172,14 +172,14 @@ graph LR
 - Реализовать модуль `crates/ghostline-adapter/src/backend_engine_packet.rs` с хуками входящего (`PacketIn`) и исходящего (`PacketOut`) трафика `Engine.dll` на уровне расшифрованных пакетов (`PKT_DECRYPTED`).
 - Реализовать безопасную отправку `SendPacket` в контексте игрового потока (очередь команд + диспетчеризация в game thread) с возвратом `SendPacketAck`.
 - Выставить флаги `CAP_PACKET_IN | CAP_PACKET_OUT | CAP_SEND_PACKET` в `HelloAck` при активном бэкенде.
-- Собрать Windows-комплект через `scripts/build-windows.sh` и прогнать через `ghostline-probe` три команды на LS [x10]: безопасное действие/чат, выбор NPC по ID (`MyTargetSelected`), короткий шаг (`MoveToLocation`), сохранив журнал прогона.
+- Собрать Windows-релиз через `scripts/build-windows.sh` и прогнать через `ghostline-probe` три команды на LS [x10]: безопасное действие/чат, выбор NPC по ID (`MyTargetSelected`), короткий шаг (`MoveToLocation`), сохранив журнал прогона.
 
 ### Step 4: Реализовать и проверить Вариант B (вызов методов Engine.dll)
 Вариант B (прямой вызов методов `Engine.dll`) реализован и проверен на живом сервере LS [x10] по всем трём контрольным командам.
 
 - Реализовать модуль `crates/ghostline-adapter/src/backend_engine_call.rs` с вызовом внутренних методов `UNetworkHandler` (`Say`/`SocialAction`, `Action`/Target, `MoveToLocation`) с корректным соглашением о вызове (`__thiscall` / x86) в потоке игры.
 - Подключить минимальный диспетчер тестовых команд поверх `SendPacket` с флагом `PKT_SYNTHETIC` (без изменения заголовка `protocol-v1.md` и без нарушения [`INV-GL-04`](../../../INVARIANTS.md#inv-gl-04)) и наблюдение результата (через `PacketIn` или чтение состояния героя).
-- Собрать комплект и прогнать те же три команды через `ghostline-probe` на LS [x10], зафиксировав факт исполнения в окне клиента, ответ и возможные краши/ограничения.
+- Собрать релиз и прогнать те же три команды через `ghostline-probe` на LS [x10], зафиксировав факт исполнения в окне клиента, ответ и возможные краши/ограничения.
 
 ### Step 5: Реализовать Вариант C (Winsock + XOR) и оформить сводную матрицу
 Вариант C (хук `ws2_32.dll` + XOR-криптослой) проверен на LS [x10], а результаты всех трёх подходов сведены в итоговую матрицу выбора архитектуры.

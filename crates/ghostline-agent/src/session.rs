@@ -9,7 +9,7 @@
 //! не отправляются. Поэтому сценарий проверяется на хосте без Windows.
 
 use ghostline_l2::{LoginEvent, ServerInfo, WorldEvent, client};
-use ghostline_proto::control::{LoginRequest, SessionEvent};
+use ghostline_proto::control::{LoginRequest, ServerEntry, SessionEvent};
 use ghostline_proto::{SessionPhase, StreamKind};
 use std::time::{Duration, Instant};
 
@@ -153,18 +153,25 @@ impl LoginMachine {
             }
             LoginEvent::ServerList { servers } => {
                 self.cancel_pending_login();
+                // Список миров публикуется наружу: приложение проверяет, что
+                // нужный мир доступен, и подтверждает выбор по `selected_id`.
+                let mut actions = vec![LoginAction::Phase(SessionEvent::Servers {
+                    servers: servers.iter().copied().map(ServerEntry::from).collect(),
+                    selected_id: u32::from(self.request.server_id),
+                })];
                 if self.client_selected_server {
-                    return Vec::new();
+                    return actions;
                 }
                 if self.server_login_attempts >= MAX_ATTEMPTS {
-                    return Vec::new();
+                    return actions;
                 }
                 if self.request.engine_server_login {
                     let Some(entry) = select_server(servers, self.request.server_id) else {
-                        return self.fail(format!(
+                        actions.extend(self.fail(format!(
                             "сервер {} отсутствует в списке",
                             self.request.server_id
-                        ));
+                        )));
+                        return actions;
                     };
                     self.server_login_attempts += 1;
                     let attempt = self.server_login_attempts;
@@ -177,14 +184,14 @@ impl LoginMachine {
                         },
                         now,
                     );
-                    return Vec::new();
+                    return actions;
                 }
                 if self.request.synthetic_server_login {
                     self.server_login_attempts += 1;
                     let attempt = self.server_login_attempts;
                     self.schedule(attempt, self.request_server_login_action(), now);
                 }
-                Vec::new()
+                actions
             }
             LoginEvent::PlayOk { .. } => {
                 self.cancel_pending_login();
@@ -195,6 +202,12 @@ impl LoginMachine {
                 })]
             }
             LoginEvent::CharacterSelection { characters } => {
+                // Вход без автоматического выбора: приложение само решает,
+                // когда выбрать персонажа (команда `SelectCharacter`), поэтому
+                // машина останавливается на стадии выбора и ничего не шлёт.
+                if !self.request.auto_enter_world {
+                    return Vec::new();
+                }
                 if self.selected_character && self.char_selected_at.is_none() {
                     // Сервер прислал список повторно: выбор не принят.
                     if self.character_select_attempts >= MAX_ATTEMPTS {
@@ -236,7 +249,11 @@ impl LoginMachine {
             LoginEvent::LoginFailed { reason } => {
                 self.fail(format!("сервер отклонил вход (reason={reason})"))
             }
-            LoginEvent::KeyInit { .. } | LoginEvent::Unknown { .. } => Vec::new(),
+            LoginEvent::KeyInit { .. }
+            | LoginEvent::Unknown { .. }
+            | LoginEvent::CharTemplates { .. }
+            | LoginEvent::CharCreateOk
+            | LoginEvent::CharCreateFail { .. } => Vec::new(),
         }
     }
 
@@ -595,7 +612,14 @@ mod tests {
                 ..
             }
         ));
-        assert!(machine.on_login_event(&server_list(), now).is_empty());
+        let servers = machine.on_login_event(&server_list(), now);
+        assert!(matches!(
+            servers.as_slice(),
+            [LoginAction::Phase(SessionEvent::Servers {
+                selected_id: 1,
+                ..
+            })]
+        ));
         let select_server = drain_due(&mut machine);
         assert!(matches!(
             select_server[0],
@@ -799,6 +823,35 @@ mod tests {
     }
 
     #[test]
+    fn manual_login_does_not_auto_select_a_character() {
+        // `auto_enter_world = false`: приложение само выбирает персонажа
+        // командой `SelectCharacter`, поэтому на список машина не реагирует.
+        let now = Instant::now();
+        let mut request = request();
+        request.auto_enter_world = false;
+        let mut machine = LoginMachine::new(request, now);
+        machine.start(now);
+        machine.on_login_event(&login_ok(), now);
+        drain_due(&mut machine);
+        machine.on_login_event(&server_list(), now);
+        drain_due(&mut machine);
+        machine.on_login_event(&LoginEvent::PlayOk { id1: 1, id2: 2 }, now);
+        let actions = machine.on_login_event(
+            &LoginEvent::CharacterSelection {
+                characters: vec![CharacterSummary {
+                    slot: 0,
+                    name: "Pawn".to_owned(),
+                    object_id: 77,
+                    login_name: "account".to_owned(),
+                }],
+            },
+            now,
+        );
+        assert!(actions.is_empty());
+        assert!(!machine.failed());
+    }
+
+    #[test]
     fn client_request_server_list_cancels_synthetic_frame() {
         let now = Instant::now();
         let mut machine = LoginMachine::new(request(), now);
@@ -813,7 +866,14 @@ mod tests {
         let mut machine = LoginMachine::new(request(), now);
         machine.on_login_event(&login_ok(), now);
         machine.on_login_out(0x02, ghostline_proto::PKT_DECRYPTED, now);
-        assert!(machine.on_login_event(&server_list(), now).is_empty());
+        let servers = machine.on_login_event(&server_list(), now);
+        assert!(matches!(
+            servers.as_slice(),
+            [LoginAction::Phase(SessionEvent::Servers {
+                selected_id: 1,
+                ..
+            })]
+        ));
         assert!(machine.tick(now + INITIAL_DELAY).is_empty());
     }
 

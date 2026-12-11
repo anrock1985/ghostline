@@ -503,6 +503,18 @@ fn take_actor(payload: &mut &[u8]) -> io::Result<Actor> {
 3. Выполнить `Hello`.
 4. Запросить `ListSessions`, если нужно восстановить список.
 5. Для каждой нужной сессии выполнить `QueryWorld`.
+6. Если на стадии `CharSelect` исход создания неизвестен — выполнить
+   `QueryCharacters` и не повторять `CreateCharacter` до определённого ответа.
+
+`ListSessions` возвращает `server_id` мира: по нему легко проверить, что
+соединение ведёт тот мир, который ждёт приложение. Список доступных миров
+приходит событием `SessionEvent::Servers`; `selected_id` в нём — мир, который
+агент выбирает по `LoginRequest.server_id`. Если нужного мира в списке нет,
+вход завершается `SessionEvent::Error { REJECTED }`, а не подменой мира.
+
+Событие несёт `revision`, а снимок — `revision` своего состояния. Событие с
+ревизией не больше снимка уже в нём учтено и повторно не применяется:
+это восстанавливает модель без «откатов» к старым координатам.
 
 `session_id` живёт в агенте, а не в соединении: после переподключения
 идентификаторы остаются действительными, пока агент не перезапущен. После
@@ -519,6 +531,11 @@ fn take_actor(payload: &mut &[u8]) -> io::Result<Actor> {
 - [ ] `CommandAck { OK }` не считается игровым эффектом.
 - [ ] После `Relogin` используется новый `session_id`.
 - [ ] Снимок запрашивается после переполнения очереди (`BUSY`).
+- [ ] События с `revision` не больше `WorldSnapshot.revision` отбрасываются.
+- [ ] После обрыва на `CharSelect` исход создания проверяется
+      `QueryCharacters`, а не повторным `CreateCharacter`.
+- [ ] Выбранный мир подтверждается `server_id` из `ListSessions` и списком
+      `SessionEvent::Servers`.
 - [ ] Пароль не попадает в журналы, сообщения и телеметрию.
 - [ ] При выходе приложения агент останавливается или клиенты закрываются
       явно.
@@ -607,7 +624,142 @@ for _ in range(count):
 
 Если скрипт печатает версию и число сессий, канал и протокол работают.
 
-## 11. Что дальше
+## 11. Создание персонажа на Python
+
+Пример полного пути создания: запуск без автоматического выбора, ожидание
+списка персонажей, создание и выбор.
+
+```python
+import struct
+import time
+
+PIPE = r"\\.\pipe\ghostline-agent"
+
+# (recv/send/open_pipe — из §10)
+
+
+def put_string(value):
+    data = value.encode()
+    return struct.pack("<H", len(data)) + data
+
+
+def launch_payload(game_path, user, password):
+    payload = put_string(game_path)
+    payload += put_string("l2.exe")
+    payload += struct.pack("<I", 0)          # backend: как у агента
+    payload += put_string("")                # log_dir: каталог агента
+    payload += struct.pack("<I", 120_000)    # attach_timeout_ms
+    payload += struct.pack("<B", 0)          # deelevate_client: false
+
+    # LoginRequest: приложение само управляет выбором персонажа.
+    payload += put_string(user)
+    payload += put_string(password)
+    payload += struct.pack("<I", 0)          # login_type
+    payload += struct.pack("<B", 1)          # server_id
+    payload += struct.pack("<I", 0)          # slot
+    payload += put_string("")                # character_name
+    payload += struct.pack("<I", 0x0002 | 0x0004)  # без auto_enter_world
+    return payload
+
+
+def command_payload(session_id, command_id, body):
+    return struct.pack("<II", session_id, command_id) + body
+
+
+# Команды: kind u16 + поля.
+def create_body(name, race, sex, class_id, hair, color, face):
+    body = put_string(name)
+    body += struct.pack("<III", race, sex, class_id)
+    body += struct.pack("<III", hair, color, face)
+    return struct.pack("<H", 16) + body
+
+
+def select_body(slot):
+    return struct.pack("<H", 17) + struct.pack("<I", slot)
+
+
+stream = open_pipe()
+send(stream, 0x0001, 1, struct.pack("<HHI", 1, 1, 0))   # Hello
+kind, _seq, payload = recv(stream)
+assert kind == 0x0002, hex(kind)                        # HelloAck
+
+send(stream, 0x0010, 2, launch_payload(r"C:\L2CAT\system", "account", "secret"))
+kind, _seq, payload = recv(stream)
+assert kind == 0x0011, hex(kind)          # LaunchAck
+session_id, status, pid = struct.unpack_from("<III", payload)
+assert status == 0, status
+
+# Читаем события: создаём при пустом списке, иначе выбираем персонажа.
+command_id = 1
+created = False
+while True:
+    kind, _seq, payload = recv(stream)
+    if kind != 0x0040:       # SessionEvent
+        continue
+    _sid, event = struct.unpack_from("<IH", payload)
+    offset = 6
+    if event == 0x0004:      # CharacterList
+        count = struct.unpack_from("<H", payload, offset)[0]
+        if count == 0 and not created:
+            send(stream, 0x0030, command_id, command_payload(
+                session_id, command_id,
+                create_body("Ghostline", 0, 1, 0, 0, 0, 0)))
+            created = True
+            command_id += 1
+        elif count > 0:
+            slot = struct.unpack_from("<I", payload, offset + 2)[0]
+            send(stream, 0x0030, command_id, command_payload(
+                session_id, command_id, select_body(slot)))
+            command_id += 1
+    elif event == 0x0005:    # CharacterCreated
+        ok = payload[offset]
+        reason = struct.unpack_from("<I", payload, offset + 1)[0]
+        if not ok:
+            # Своевременное оповещение: корректируем параметры и повторяем.
+            created = False
+            print(f"создание отклонено: reason={reason}")
+```
+
+Порядок: `Hello` → `HelloAck` → `LaunchClient` с `auto_enter_world = false` →
+`LaunchAck` → `PhaseChanged { CharSelect }` → `CharacterList` (пусть пустой) →
+команда `CreateCharacter` → `CharacterCreated` → новый `CharacterList` со
+слотом → `SelectCharacter` → `EnterWorld` (`kind = 8`).
+
+`CharacterCreated { ok = false, reason }` — своевременное оповещение об отказе:
+приложение корректирует имя, расу, класс или внешность и повторяет
+`CreateCharacter` без перезапуска клиента. Расу и класс подбирайте по событию
+`CharacterTemplates` (`0x0006`), которое несёт характеристики классов из
+`0x17`; подробнее — в `05-commands.md`.
+
+### 11.1. Проверка обоих режимов создания
+
+Кадр `0x0B` собирается одинаково; различается способ получения характеристик
+класса. Режим задаёт флаг агента `--create-mode`:
+
+| Режим | Что делает агент | Наблюдаемые кадры на клиенте |
+|---|---|---|
+| `client` (по умолчанию) | Сначала шлёт `NewCharacter` (`0x0E`), получает `CharTemplates` (`0x17`), публикует `CharacterTemplates` и берёт характеристики из таблицы | OUT `0x0E` → IN `0x17` → OUT `0x0B` |
+| `direct` | Сразу шлёт `0x0B` с нулевыми характеристиками | OUT `0x0B` без `0x0E`/`0x17` |
+
+Порядок проверки на живом клиенте:
+
+1. Запустить агент нужным режимом, например
+   `ghostline-agent.exe --create-mode client --log-dir C:\ghostline\logs`.
+2. Запустить скрипт §11 до появления `SessionEvent::CharacterTemplates`
+   (только для `client`): событие `0x0006` подтверждает, что агент получил
+   таблицу `0x17` и готов подставить характеристики.
+3. Отправить `CreateCharacter` с парой `(race, class_id)`, взятой из события
+   `CharacterTemplates` (для `client`): ожидается `CharacterCreated { ok = true }`.
+4. Повторить п. 3 с парой вне таблицы (для `client`): ожидается
+   `SessionEvent::Error { INVALID_REQUEST }` до отправки кадра `0x0B`.
+5. Перезапустить агент с `--create-mode direct` и повторить п. 3: кадр уходит
+   с нулевыми характеристиками, а `CharacterTemplates` не публикуется.
+
+В обоих режимах отказ сервера приходит одинаково — событием
+`CharacterCreated { ok = false, reason }`, и приложение может исправить
+параметры и повторить `CreateCharacter`.
+
+## 12. Что дальше
 
 * [03. Управляющий протокол](03-control-protocol.md) — точные поля кадров.
 * [04. Модель мира](04-world-model.md) — как читать состояние.

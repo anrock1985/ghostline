@@ -5,9 +5,11 @@
 //! входит персонажами, отдаёт команды и получает события мира. Пакеты L2,
 //! адаптер, загрузчик и автовход остаются внутри агента.
 
+use ghostline_agent::client::CreateMode;
 use ghostline_agent::service::{Agent, AgentConfig};
 use ghostline_agent::tools::Tools;
 use ghostline_agent::{AGENT_VERSION, DEFAULT_CONTROL_PIPE};
+use ghostline_proto::ErrorCode;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,6 +20,7 @@ struct Options {
     pipe: String,
     log_dir: PathBuf,
     backend: u32,
+    create_mode: CreateMode,
     show_help: bool,
     show_version: bool,
 }
@@ -26,7 +29,10 @@ fn main() -> ExitCode {
     let options = match parse_args() {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("ghostline-agent: {message}");
+            eprintln!(
+                "ghostline-agent: {} — {message}",
+                ErrorCode::InvalidPayload.as_str()
+            );
             return ExitCode::from(2);
         }
     };
@@ -47,8 +53,11 @@ fn main() -> ExitCode {
     let tools = match Tools::materialize(&exe_dir) {
         Ok(tools) => tools,
         Err(message) => {
-            log_line(&options.log_dir, &format!("ERR-GL-024 — {message}"));
-            eprintln!("ghostline-agent: {message}");
+            // Встроенные компоненты не разложены: каталог недоступен или нет
+            // прав на запись.
+            let code = ErrorCode::AccessDenied.as_str();
+            log_line(&options.log_dir, &format!("{code} — {message}"));
+            eprintln!("ghostline-agent: {code} — {message}");
             return ExitCode::from(3);
         }
     };
@@ -59,6 +68,7 @@ fn main() -> ExitCode {
         log_dir: options.log_dir.clone(),
         backend: options.backend,
         pipe_name: options.pipe.clone(),
+        create_mode: options.create_mode,
     };
     let agent = Agent::new(config);
     log_line(
@@ -96,8 +106,9 @@ fn main() -> ExitCode {
     match serve(agent) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // `log_line` дублирует строку в stderr, поэтому код виден и в
+            // журнале, и в выводе процесса.
             log_line(&options.log_dir, &format!("ERR-GL-024 — {error}"));
-            eprintln!("ghostline-agent: {error}");
             ExitCode::from(1)
         }
     }
@@ -125,6 +136,7 @@ fn parse_args() -> Result<Options, String> {
         pipe: DEFAULT_CONTROL_PIPE.to_owned(),
         log_dir: exe_dir.join("logs"),
         backend: 1,
+        create_mode: CreateMode::Client,
         show_help: false,
         show_version: false,
     };
@@ -148,6 +160,18 @@ fn parse_args() -> Result<Options, String> {
                     other => return Err(format!("неизвестный режим бэкенда {other:?}")),
                 };
             }
+            "--create-mode" => {
+                let value = args.next().ok_or("--create-mode требует режим")?;
+                options.create_mode = match value.as_str() {
+                    "client" => CreateMode::Client,
+                    "direct" => CreateMode::Direct,
+                    other => {
+                        return Err(format!(
+                            "неизвестный режим создания {other:?}: допустимы client и direct"
+                        ));
+                    }
+                };
+            }
             "--help" | "-h" => options.show_help = true,
             "--version" | "-V" => options.show_version = true,
             other => {
@@ -163,7 +187,7 @@ fn print_help() {
         "ghostline-agent {AGENT_VERSION} — управление клиентами Lineage 2\n\
          \n\
          Использование:\n\
-         \x20 ghostline-agent [--pipe <имя>] [--log-dir <каталог>] [--backend none|engine_packet]\n\
+         \x20 ghostline-agent [--pipe <имя>] [--log-dir <каталог>] [--backend none|engine_packet] [--create-mode client|direct]\n\
          \n\
          Без режимов агент работает как сервер управляющего канала.\n\
          Управление клиентом выполняет внешнее приложение по протоколу control.\n\
@@ -172,6 +196,7 @@ fn print_help() {
          \x20 --pipe <имя>      имя канала (по умолчанию \\\\.\\pipe\\ghostline-agent)\n\
          \x20 --log-dir <путь> каталог журналов (по умолчанию logs рядом с агентом)\n\
          \x20 --backend <реж.> none или engine_packet (по умолчанию engine_packet)\n\
+         \x20 --create-mode <реж.> client (как живой клиент) или direct (по умолчанию client)\n\
          \x20 --version         версия агента\n\
          \x20 --help            эта справка"
     );

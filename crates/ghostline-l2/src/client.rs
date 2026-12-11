@@ -175,6 +175,62 @@ pub fn request_key_mapping() -> Result<Vec<u8>, DecodeError> {
     build(0xD0, &0x0008u16.to_le_bytes())
 }
 
+/// Параметры создания персонажа для `CharCreate` (`0x0B`).
+///
+/// Порядок и состав полей сверены с живым OUT-кадром целевой сборки (ручное
+/// создание персонажа, сборка релиза `0.1.228`): имя, раса, пол, класс, шесть
+/// базовых характеристик в порядке `INT`, `STR`, `CON`, `MEN`, `DEX`, `WIT`,
+/// затем причёска, цвет волос и лицо. Все числовые поля — `u32`. Живой клиент
+/// подставляет сюда базовые характеристики класса из `CharTemplates`
+/// (`0x17`); сервер, по спецификации Interlude, берёт их из класса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharacterCreation<'a> {
+    pub name: &'a str,
+    pub race: u32,
+    pub sex: u32,
+    pub class_id: u32,
+    pub int: u32,
+    pub str: u32,
+    pub con: u32,
+    pub men: u32,
+    pub dex: u32,
+    pub wit: u32,
+    pub hair_style: u32,
+    pub hair_color: u32,
+    pub face: u32,
+}
+
+/// `RequestNewCharacter` (`0x0E`): запрос таблицы классов для окна создания.
+///
+/// Пустой кадр. Живой клиент целевой сборки отправляет его перед `CharCreate`
+/// (`0x0B`); сервер отвечает таблицей `CharTemplates` (`0x17`).
+pub fn request_new_character() -> Result<Vec<u8>, DecodeError> {
+    build(0x0E, &[])
+}
+
+/// `CharCreate` (`0x0B`): создание персонажа на стадии выбора.
+pub fn create_character(creation: &CharacterCreation<'_>) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(creation.name.len() * 2 + 2 + 12 * 4);
+    put_utf16(&mut body, creation.name);
+    for value in [
+        creation.race,
+        creation.sex,
+        creation.class_id,
+        creation.int,
+        creation.str,
+        creation.con,
+        creation.men,
+        creation.dex,
+        creation.wit,
+        creation.hair_style,
+        creation.hair_color,
+        creation.face,
+    ] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    build(0x0B, &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +299,65 @@ mod tests {
     fn overlong_text_is_rejected_not_truncated() {
         let long = "a".repeat(40_000);
         assert!(say(0, &long, "").is_err());
+    }
+
+    #[test]
+    fn request_new_character_is_an_empty_frame() {
+        // Живой OUT-кадр целевой сборки: запрос таблицы классов пуст.
+        assert_eq!(hex(&request_new_character().unwrap()), "03000e");
+    }
+
+    #[test]
+    fn create_character_matches_live_client_frame() {
+        // Живой OUT-кадр целевой сборки (сборка релиза `0.1.228`): создание
+        // дворфа-женщины. Сервер прислал те же базовые характеристики в
+        // `CharTemplates` (класс 53), поэтому кадр воспроизводится байт-в-байт.
+        let creation = CharacterCreation {
+            name: "ghostline1",
+            race: 4,
+            sex: 1,
+            class_id: 53,
+            int: 20,
+            str: 39,
+            con: 45,
+            men: 27,
+            dex: 29,
+            wit: 10,
+            hair_style: 0,
+            hair_color: 0,
+            face: 0,
+        };
+        let frame = create_character(&creation).unwrap();
+        assert_eq!(
+            hex(&frame),
+            "49000b670068006f00730074006c0069006e0065003100000004000000010000003500000014000000270000002d0000001b0000001d0000000a000000000000000000000000000000"
+        );
+    }
+
+    #[test]
+    fn create_character_matches_live_frame_with_invalid_name() {
+        // Живой OUT-кадр с недопустимым именем (`ghostline-1`): сервер ответил
+        // `CharCreateFail` (reason `4`). Отличается только телом,
+        // характеристики те же.
+        let creation = CharacterCreation {
+            name: "ghostline-1",
+            race: 4,
+            sex: 1,
+            class_id: 53,
+            int: 20,
+            str: 39,
+            con: 45,
+            men: 27,
+            dex: 29,
+            wit: 10,
+            hair_style: 0,
+            hair_color: 0,
+            face: 0,
+        };
+        let frame = create_character(&creation).unwrap();
+        assert_eq!(
+            hex(&frame),
+            "4b000b670068006f00730074006c0069006e0065002d003100000004000000010000003500000014000000270000002d0000001b0000001d0000000a000000000000000000000000000000"
+        );
     }
 }

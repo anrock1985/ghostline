@@ -19,8 +19,32 @@ pub enum LoginEvent {
     PlayOk { id1: u32, id2: u32 },
     CharacterSelection { characters: Vec<CharacterSummary> },
     CharacterSelected { name: String, object_id: u32 },
+    /// Сервер прислал базовые характеристики классов (`0x17`, `CharTemplates`).
+    CharTemplates { templates: Vec<CharTemplate> },
+    /// Персонаж успешно создан (`0x19`, `CharCreateSuccess`).
+    CharCreateOk,
+    /// Сервер отклонил создание персонажа (`0x1A`, `CharCreateFail`).
+    CharCreateFail { reason: u32 },
     LoginFailed { reason: u32 },
     Unknown { opcode: u8, frame: Vec<u8> },
+}
+
+/// Базовые характеристики одного класса из `CharTemplates` (`0x17`).
+///
+/// Раскладка сверена с живым кадром целевой сборки (сборка релиза `0.1.228`):
+/// сервер присылает таблицу после запроса `NewCharacter` (`0x0E`), а клиент
+/// подставляет эти характеристики в кадр `CharCreate` (`0x0B`). Сам сервер, по
+/// спецификации Interlude, значения из `CharCreate` не использует.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharTemplate {
+    pub race: u32,
+    pub class_id: u32,
+    pub str: u32,
+    pub dex: u32,
+    pub con: u32,
+    pub int: u32,
+    pub wit: u32,
+    pub men: u32,
 }
 
 /// Событие игрового соединения.
@@ -144,7 +168,9 @@ pub enum ServerEvent {
 /// Список персонажей (`0x13`) сервер присылает уже по игровому соединению,
 /// поэтому для этой сессии он относится к шагам входа, а не к модели мира.
 pub fn decode_game(frame: &[u8]) -> Result<ServerEvent, DecodeError> {
-    if crate::opcode(frame).ok() == Some(0x13) {
+    // Список персонажей (`0x13`) и ответы создания (`0x17`/`0x19`/`0x1A`)
+    // сервер присылает уже по игровому соединению, поэтому это шаги входа.
+    if matches!(crate::opcode(frame).ok(), Some(0x13 | 0x17 | 0x19 | 0x1A)) {
         return decode_login(frame).map(ServerEvent::Login);
     }
     decode_world(frame).map(ServerEvent::World)
@@ -216,6 +242,50 @@ pub fn decode_login(frame: &[u8]) -> Result<LoginEvent, DecodeError> {
             let object_id = reader.u32()?;
             Ok(LoginEvent::CharacterSelected { name, object_id })
         }
+        0x17 => {
+            let count = usize::try_from(reader.u32()?)
+                .map_err(|_| DecodeError::new("CharTemplates: слишком много записей"))?;
+            if count > 64 {
+                return Err(DecodeError::new(format!(
+                    "CharTemplates: неправдоподобное число шаблонов {count}"
+                )));
+            }
+            let mut templates = Vec::with_capacity(count);
+            for _ in 0..count {
+                let race = reader.u32()?;
+                let class_id = reader.u32()?;
+                // Каждая характеристика — тройка `u32`: служебное значение,
+                // базовая величина, служебное значение.
+                reader.skip(4)?;
+                let str = reader.u32()?;
+                reader.skip(8)?;
+                let dex = reader.u32()?;
+                reader.skip(8)?;
+                let con = reader.u32()?;
+                reader.skip(8)?;
+                let int = reader.u32()?;
+                reader.skip(8)?;
+                let wit = reader.u32()?;
+                reader.skip(8)?;
+                let men = reader.u32()?;
+                reader.skip(4)?;
+                templates.push(CharTemplate {
+                    race,
+                    class_id,
+                    str,
+                    dex,
+                    con,
+                    int,
+                    wit,
+                    men,
+                });
+            }
+            Ok(LoginEvent::CharTemplates { templates })
+        }
+        0x19 => Ok(LoginEvent::CharCreateOk),
+        0x1A => Ok(LoginEvent::CharCreateFail {
+            reason: reader.u32()?,
+        }),
         0x01 | 0x06 | 0x14 => Ok(LoginEvent::LoginFailed {
             reason: reader.u32()?,
         }),
@@ -822,5 +892,46 @@ mod tests {
                 frame,
             }
         );
+    }
+
+    #[test]
+    fn char_create_result_from_live_frames() {
+        // Живые входящие кадры целевой сборки (сборка релиза `0.1.228`):
+        // `0x19` — успех (тело `ok`), `0x1A` — отказ (reason `4` —
+        // недопустимое имя).
+        assert_eq!(
+            decode_game(&parse_hex("07001901000000")).unwrap(),
+            ServerEvent::Login(LoginEvent::CharCreateOk)
+        );
+        assert_eq!(
+            decode_game(&parse_hex("07001a04000000")).unwrap(),
+            ServerEvent::Login(LoginEvent::CharCreateFail { reason: 4 })
+        );
+    }
+
+    #[test]
+    fn char_templates_from_live_frame() {
+        // Живой кадр `0x17` целевой сборки: девять классов. На класс —
+        // `race`, `class_id`, служебное поле, затем для каждой из шести
+        // характеристик четыре служебных и базовое значение, и завершающее
+        // служебное поле (всего 20 `u32`).
+        let frame = parse_hex(
+            "d7021709000000000000000000000046000000280000000a000000460000001e0000000a000000460000002b0000000a00000046000000150000000a000000460000000b0000000a00000046000000190000000a000000000000000a00000046000000160000000a00000046000000150000000a000000460000001b0000000a00000046000000290000000a00000046000000140000000a00000046000000270000000a000000010000001200000046000000240000000a00000046000000230000000a00000046000000240000000a00000046000000170000000a000000460000000e0000000a000000460000001a0000000a000000010000001900000046000000150000000a00000046000000180000000a00000046000000190000000a00000046000000250000000a00000046000000170000000a00000046000000280000000a000000020000001f00000046000000290000000a00000046000000220000000a00000046000000200000000a00000046000000190000000a000000460000000c0000000a000000460000001a0000000a000000020000002600000046000000170000000a00000046000000170000000a00000046000000180000000a000000460000002c0000000a00000046000000130000000a00000046000000250000000a000000030000002c00000046000000280000000a000000460000001a0000000a000000460000002f0000000a00000046000000120000000a000000460000000c0000000a000000460000001b0000000a0000000300000031000000460000001b0000000a00000046000000180000000a000000460000001f0000000a000000460000001f0000000a000000460000000f0000000a000000460000002a0000000a000000040000003500000046000000270000000a000000460000001d0000000a000000460000002d0000000a00000046000000140000000a000000460000000a0000000a000000460000001b0000000a000000",
+        );
+        let ServerEvent::Login(LoginEvent::CharTemplates { templates }) =
+            decode_game(&frame).unwrap()
+        else {
+            panic!("ожидались шаблоны классов");
+        };
+        assert_eq!(templates.len(), 9);
+        // Дворф (class `53`): значения совпадают с живым кадром `0x0B`.
+        assert_eq!(templates[8].race, 4);
+        assert_eq!(templates[8].class_id, 53);
+        assert_eq!(templates[8].str, 39);
+        assert_eq!(templates[8].dex, 29);
+        assert_eq!(templates[8].con, 45);
+        assert_eq!(templates[8].int, 20);
+        assert_eq!(templates[8].wit, 10);
+        assert_eq!(templates[8].men, 27);
     }
 }

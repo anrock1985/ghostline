@@ -31,6 +31,10 @@ pub struct Applied {
 pub struct World {
     pub phase: u8,
     pub generation: u32,
+    /// Ревизия модели: возрастает при каждом изменении, включая события,
+    /// не попавшие в наружу из-за фильтров. Приращение не обязано быть
+    /// единичным: одно серверное событие может менять несколько полей.
+    pub revision: u32,
     pub own_id: u32,
     pub target_id: u32,
     pub actors: BTreeMap<u32, Actor>,
@@ -45,6 +49,7 @@ impl Default for World {
         Self {
             phase: 0,
             generation: 0,
+            revision: 0,
             own_id: 0,
             target_id: 0,
             actors: BTreeMap::new(),
@@ -60,6 +65,7 @@ impl World {
     /// Запоминает выбранного персонажа до первого пакета мира.
     pub fn set_own(&mut self, object_id: u32, name: &str) {
         self.own_id = object_id;
+        self.revision = self.revision.wrapping_add(1);
         let actor = self
             .actors
             .entry(object_id)
@@ -73,6 +79,7 @@ impl World {
         if self.phase != phase {
             self.phase = phase;
             self.generation = self.generation.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -84,6 +91,7 @@ impl World {
     pub fn apply(&mut self, event: WorldEvent, tick_ms: u64) -> Applied {
         let mut applied = Applied::default();
         self.last_event_ms = tick_ms;
+        self.revision = self.revision.wrapping_add(1);
         match &event {
             WorldEvent::CharacterSelected { name, object_id } => {
                 // Сервер подтвердил выбор персонажа до загрузки мира: имя и
@@ -287,6 +295,7 @@ impl World {
             tick_ms,
             phase: self.phase,
             generation: self.generation,
+            revision: self.revision,
             own: self.own().cloned(),
             target_id: self.target_id,
             actors: self.actors.values().cloned().collect(),
@@ -472,5 +481,26 @@ mod tests {
         assert_eq!(snapshot.own.unwrap().object_id, 7);
         assert_eq!(snapshot.actors.len(), 1);
         assert_eq!(snapshot.phase, 3);
+    }
+
+    #[test]
+    fn revision_grows_with_every_change_and_reaches_snapshot() {
+        let mut world = World::default();
+        assert_eq!(world.revision, 0);
+        let before = world.revision;
+        world.apply(user_info(7), 1);
+        assert!(world.revision > before, "событие должно менять ревизию");
+        let applied = world.revision;
+        // Повторный вход в мир не меняет стадию, но событие всё равно
+        // относится к новой ревизии: приложение отличит его от снимка.
+        world.apply(user_info(7), 2);
+        assert!(world.revision > applied);
+        let snapshot = world.snapshot(3);
+        assert_eq!(snapshot.revision, world.revision);
+        assert_eq!(snapshot.generation, world.generation);
+        // Стадия меняется — возрастает и поколение состояния.
+        world.set_phase(2);
+        assert_eq!(world.generation, snapshot.generation + 1);
+        assert!(world.revision > snapshot.revision);
     }
 }

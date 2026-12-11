@@ -1229,7 +1229,7 @@ fn log_keyword_rtti(label: &str, image: &impl ImageMemory, size: u32) {
 /// Печатает слоты vtable класса с именами ближайших тел экспортов.
 ///
 /// Слот `Connect` у `CAuthSocket` — штатная точка открытия auth-соединения.
-/// Имена нужны, чтобы следующий комплект поставил хук на конкретный слот, а не
+/// Имена нужны, чтобы следующий релиз поставил хук на конкретный слот, а не
 /// искал метод перебором.
 #[cfg(target_arch = "x86")]
 fn log_vtable_methods(base: u32, label: &str, vtable_rva: u32, link_slot_va: u32) {
@@ -4810,7 +4810,7 @@ unsafe extern "C" fn iat_send_simple_record(orig_esp: *const u32) {
 /// `connect`/`WSAConnect` открывают авторизационное соединение при входе, а
 /// `getaddrinfo` показывает, по какому имени клиент его ищет. Пробы нужны один
 /// раз: по аргументам видно адрес и порт auth-сервера, а по цепочке — обработчик
-/// экрана входа (`l2.exe`), который следующий комплект вызовет автоматически.
+/// экрана входа (`l2.exe`), который следующий релиз вызовет автоматически.
 static IAT_CONNECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static IAT_WSA_CONNECT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static IAT_GETADDRINFO_TRAMP: AtomicUsize = AtomicUsize::new(0);

@@ -1,6 +1,6 @@
 //! Централизованный диагностический лог адаптера.
 //!
-//! Основная точка записи — `logs\ghostline-adapter-<pid>.log` рядом с комплектом
+//! Основная точка записи — `logs\ghostline-adapter-<pid>.log` рядом с релизом
 //! (каталог передаёт `ghostline-ctl` через `GhostlineSetLogDir` до
 //! `GhostlineInit`). Дополнительно та же строка пишется в
 //! `%TEMP%\ghostline-adapter-<pid>.log` — как запасной путь, если каталог не
@@ -38,7 +38,7 @@ mod platform {
         format!(r"{temp}\ghostline-adapter-{pid}.log")
     }
 
-    /// Путь в переданном каталоге комплекта, если он задан.
+    /// Путь в переданном каталоге релиза, если он задан.
     fn configured_path(pid: u32) -> Option<String> {
         CONFIGURED_DIR
             .lock()
@@ -48,7 +48,7 @@ mod platform {
     }
 
     /// Список путей лога текущего процесса. Первый — основной (каталог
-    /// комплекта, если задан), затем `%TEMP%`, если он отличается.
+    /// релиза, если задан), затем `%TEMP%`, если он отличается.
     /// Вычисляется при каждом вызове, чтобы учитывать изменение CONFIGURED_DIR.
     fn paths() -> Vec<String> {
         let pid = unsafe { GetCurrentProcessId() };

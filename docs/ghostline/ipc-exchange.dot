@@ -9,7 +9,7 @@ digraph ipc_exchange {
 
   l1 [label="открыть\n\\\\.\\pipe\\ghostline-<pid>"];
   r1 [label="создать канал\nPIPE_WAIT, message mode"];
-  l2 [label="Hello\nprotocol=1 · abi=1 · pid"];
+  l2 [label="Hello\nprotocol=2 · abi=1 · pid"];
   r2 [label="проверить версию\nи собрать capabilities"];
   r3 [label="HelloAck\ncapabilities · pid · hwnd"];
   l3 [label="запомнить маску\nспособностей"];

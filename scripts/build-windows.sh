@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Сборка Windows-комплекта ghostline по принятому процессу выпуска.
+# Сборка Windows-релиза ghostline по принятому процессу выпуска.
 #
-# Процесс (каждый комплект):
+# Процесс (каждый релиз):
 #   0. удалить прежние выпуски этой цели, временные файлы и артефакты cargo;
 #   1. собрать из актуальных версий исходников;
-#   2. разложить комплект в builds/ghostline-<версия>/;
+#   2. разложить релиз в builds/ghostline-<версия>/;
 #   3. упаковать каталог в builds/ghostline-<версия>.zip;
 #   4. перенести zip на Windows-компьютер, распаковать и запустить
 #      ghostline-launcher.exe из распакованного каталога;
 #   5. журналы прогона — в logs/ распакованного каталога на том компьютере;
 #   6. вернуть logs/ архивом, прочитать журналы, выдать отчёт и дальнейшие действия;
-#   7. следующий запуск оформлять новым комплектом с увеличенным C.
+#   7. следующий запуск оформлять новым релизом с увеличенным C.
 #
 # Шаги 0-3 выполняет этот скрипт; шаги 4-7 — на Windows, см.
-# docs/archive/development/windows-environment.md#цикл-выпуска-комплекта.
+# docs/archive/development/windows-environment.md#цикл-выпуска-релиза.
 #
-# Версия комплекта — это `version` из Cargo.toml в формате A.B.C. Скрипт не
-# придумывает версию сам: чтобы выпустить следующий комплект, увеличьте C
-# (патч) в Cargo.toml. Так версия в cargo и версия комплекта всегда совпадают.
+# Версия релиза — это `version` из Cargo.toml в формате A.B.C. Скрипт не
+# придумывает версию сам: чтобы выпустить следующий релиз, увеличьте C
+# (патч) в Cargo.toml. Так версия в cargo и версия релиза всегда совпадают.
 #
 # Сборка идёт в промежуточный каталог на том же томе, что и `builds`, поэтому
 # недосборка не оставляет наполовину заполненного каталога версии.
@@ -30,7 +30,7 @@ cc64="${CC64:-x86_64-w64-mingw32-gcc}"
 command -v cargo >/dev/null || { echo "cargo not found" >&2; exit 1; }
 command -v "$cc32" >/dev/null || { echo "$cc32 not found" >&2; exit 1; }
 for tool in zip unzip; do
-    command -v "$tool" >/dev/null || { echo "Для упаковки комплекта требуется $tool." >&2; exit 1; }
+    command -v "$tool" >/dev/null || { echo "Для упаковки релиза требуется $tool." >&2; exit 1; }
 done
 
 # --- Служебные проверки -----------------------------------------------------
@@ -44,7 +44,7 @@ is_git_dirty() {
     [ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]
 }
 
-# Версия комплекта — строго A.B.C (ни pre-release, ни суффиксов, ни git-хеша).
+# Версия релиза — строго A.B.C (ни pre-release, ни суффиксов, ни git-хеша).
 is_semver_a_b_c() {
     [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
@@ -144,11 +144,11 @@ dest_dir="$builds_dir/$kit_name"
 archive_path="$builds_dir/$kit_name.zip"
 
 # --- Шаг 0. Чистая сборка: прежние выпуски и артефакты удаляются ------------
-# Каталог назначения очищается целиком: прежних комплектов и архивов не остаётся.
+# Каталог назначения очищается целиком: прежних релизов и архивов не остаётся.
 rm -rf "$builds_dir"
 mkdir -p "$builds_dir"
 # Артефакты cargo тоже удаляются: каждая сборка начинается с пустого target,
-# иначе в комплект может попасть бинарник от прежних исходников.
+# иначе в релиз может попасть бинарник от прежних исходников.
 ( cd "$root_dir" && cargo clean )
 
 # --- Шаг 1. Сборка во временном каталоге на том же томе --------------------
@@ -156,7 +156,7 @@ bundle_root="$(mktemp -d "$builds_dir/.bundle.XXXXXXXX")"
 trap 'rm -rf "$bundle_root"' EXIT
 dist="$bundle_root/$kit_name"
 mkdir -p "$dist"
-# Инструменты собираются отдельно и ВСТРАИВАЮТСЯ в лаунчер; в комплекте их нет.
+# Инструменты собираются отдельно и ВСТРАИВАЮТСЯ в лаунчер; в релизе их нет.
 tools="$bundle_root/tools"
 mkdir -p "$tools"
 
@@ -248,6 +248,9 @@ cp "$cli_dir/ghostline-agent.exe" "$dist/ghostline-agent.exe"
 
 cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
 cp "$root_dir/packaging/ghostline.ini" "$dist/ghostline.ini"
+# Справочник ошибок входит в поставку: по коду из кадра или журнала оператор
+# находит причину и действия без обращения к репозиторию.
+cp "$root_dir/docs/error-catalog.md" "$dist/error-catalog.md"
 
 # --- Контрольные суммы и проверка манифеста --------------------------------
 sha256_of() {
@@ -263,12 +266,12 @@ git_rev="$(compute_git_rev "$root_dir")"
 git_dirty=0
 if is_git_dirty "$root_dir"; then git_dirty=1; fi
 
-# README генерируется до манифеста: он тоже файл комплекта и должен быть
+# README генерируется до манифеста: он тоже файл релиза и должен быть
 # покрыт контрольной суммой.
 cat > "$dist/README.md" <<EOF
-# Комплект ghostline ${pkg_version}
+# Релиз ghostline ${pkg_version}
 
-Готовый Windows-комплект для управления игровым клиентом \`l2.exe\`:
+Готовый Windows-релиз для управления игровым клиентом \`l2.exe\`:
 высокоуровневый агент для внешних приложений и ручной лаунчер для проверки.
 Подробная пошаговая инструкция — в \`INSTRUCTIONS.md\`.
 
@@ -277,10 +280,10 @@ cat > "$dist/README.md" <<EOF
 | Назначение | Управление \`l2.exe\` и наблюдение потока: агент по каналу, лаунчер вручную (backend \`engine_packet\`) |
 | Причина создания | Внешний высокоуровневый интерфейс (запуск, вход, команды, мир, ошибки) и проверка снятия plaintext L2 |
 | Дата подготовки | ${now} |
-| Версия комплекта | ${pkg_version} |
-| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец комплекта |
+| Версия релиза | ${pkg_version} |
+| Состояние проверки | Не проверен на Windows: приёмочный прогон выполняет владелец релиза |
 
-## Состав комплекта
+## Состав релиза
 
 | Файл | Назначение |
 |---|---|
@@ -288,6 +291,7 @@ cat > "$dist/README.md" <<EOF
 | \`ghostline-launcher.exe\` | Ручной запуск: само поднимает UAC, показывает меню, инжектирует адаптер, запускает наблюдение/расшифровку |
 | \`ghostline.ini\` | Настройки ручного лаунчера: путь к игре (\`game_path\`), длительность наблюдения, кадр эхо-теста (\`send_hex\`); по умолчанию \`C:\\L2CAT\\system\` |
 | \`INSTRUCTIONS.md\` | Подробная пошаговая инструкция |
+| \`error-catalog.md\` | Справочник кодов \`ERR-GL-*\`: значение, влияние, причина и действия |
 | \`BUILD-INFO.txt\` | Машиночитаемые сведения о сборке |
 | \`SHA256SUMS.txt\` | Контрольные суммы файлов |
 
@@ -322,14 +326,14 @@ cat > "$dist/README.md" <<EOF
 CLI и агент — \`${cli_target_name}\`, лаунчер — \`${launcher_target_name}\`.
 EOF
 
-# Манифест покрывает все файлы комплекта, кроме самих метаданных
+# Манифест покрывает все файлы релиза, кроме самих метаданных
 # (`BUILD-INFO.txt` и `SHA256SUMS.txt`): иначе `manifest_sha256` ссылался бы
 # на файл, который сам себя содержит.
 echo "Writing SHA256SUMS.txt..."
 (
     cd "$dist"
     : > SHA256SUMS.txt
-    for file in ghostline-agent.exe ghostline-launcher.exe INSTRUCTIONS.md ghostline.ini README.md; do
+    for file in ghostline-agent.exe ghostline-launcher.exe INSTRUCTIONS.md error-catalog.md ghostline.ini README.md; do
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$file" >> SHA256SUMS.txt
         else
@@ -359,7 +363,7 @@ echo "Verifying manifest..."
     exit "$verify_failed"
 )
 
-# --- Метаданные комплекта ---------------------------------------------------
+# --- Метаданные релиза ---------------------------------------------------
 cat > "$dist/BUILD-INFO.txt" <<EOF
 name=ghostline
 purpose=Высокоуровневое управление l2.exe и наблюдение потока (backend engine_packet)
@@ -374,8 +378,8 @@ rust_target_agent=${cli_target_name}
 windows_target=x64 (Intel/AMD)
 manifest=SHA256SUMS.txt
 manifest_sha256=${manifest_sha}
-manifest_files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md
-files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
+manifest_files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,error-catalog.md,ghostline.ini,README.md
+files=ghostline-agent.exe,ghostline-launcher.exe,INSTRUCTIONS.md,error-catalog.md,ghostline.ini,README.md,BUILD-INFO.txt,SHA256SUMS.txt
 embedded=ghostline_adapter_x86.dll,ghostline-loader-x86.exe,ghostline-ctl.exe,ghostline-probe.exe
 EOF
 
@@ -391,6 +395,6 @@ echo "Packaging $kit_name.zip..."
     unzip -tq "$archive_path"
 )
 
-echo "Комплект собран: $dest_dir"
+echo "Релиз собран: $dest_dir"
 echo "ZIP-архив: $archive_path"
 ls -la "$dest_dir" "$archive_path"

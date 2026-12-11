@@ -45,7 +45,7 @@ Workspace состоит из семи крейтов. Зависимости н
 | `ghostline-ctl` | bin | `ghostline-proto` | Поиск процесса, загрузка адаптера, `status`, `stop` |
 | `ghostline-adapter` | cdylib + rlib | `ghostline-proto` | DLL внутри игры: хуки, канал, диагностика |
 | `ghostline-agent` | bin | `ghostline-proto`, `ghostline-l2`, `ghostline-probe` | Сессии, запуск, вход, команды, мир |
-| `ghostline-launcher` | bin | `ghostline-proto` | Ручной запуск комплекта, меню, встроенные инструменты |
+| `ghostline-launcher` | bin | `ghostline-proto` | Ручной запуск релиза, меню, встроенные инструменты |
 
 `native/loader_x86.c` — отдельный нативный загрузчик, не входит в Cargo
 workspace. Он принимает PID, путь к DLL, режим бэкенда, каталог журналов и
@@ -232,4 +232,4 @@ IPC SendPacket
 * [Интеграция с клиентом](03-client-integration.md) — хуки, профиль, крипта.
 * [IPC v1](04-ipc-v1.md) — формат канала.
 * [Кодек Lineage 2](05-l2-codec.md) — кадры и события.
-* [Сборка и выпуск](06-build-release.md) — как всё это собирается в комплект.
+* [Сборка и выпуск](06-build-release.md) — как всё это собирается в релиз.

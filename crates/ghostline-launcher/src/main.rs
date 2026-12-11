@@ -45,7 +45,7 @@ use winapi::um::processthreadsapi::{STARTUPINFOW, PROCESS_INFORMATION};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-// Встроенные артефакты комплекта (см. build.rs). При обычной `cargo build` пусто,
+// Встроенные артефакты релиза (см. build.rs). При обычной `cargo build` пусто,
 // и лаунчер ищет `ghostline-ctl.exe` и остальные файлы рядом с собой.
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
@@ -228,7 +228,7 @@ fn relaunch_as_admin(args: &[String]) -> ExitCode {
             if err == 1223 {
                 eprintln!("[!] UAC отменен пользователем");
             } else {
-                eprintln!("[!] Ошибка UAC: {}", err);
+                eprintln!("[!] ERR-GL-020 — ошибка UAC: {}", err);
             }
             pause_and_exit_code(1);
         }
@@ -432,7 +432,7 @@ fn read_menu_key(_timeout: Duration) -> Option<char> {
 }
 
 /// Раскладывает встроенные артефакты во временный каталог и возвращает его.
-/// Если встраивания нет (обычная cargo-сборка) — каталог комплекта.
+/// Если встраивания нет (обычная cargo-сборка) — каталог релиза.
 fn materialize_tools(exe_dir: &Path) -> Result<PathBuf, String> {
     let all_embedded = !CTL_EXE.is_empty()
         && !PROBE_EXE.is_empty()
@@ -1334,7 +1334,7 @@ fn main() -> ExitCode {
             .map(|s| (*s).to_string())
             .collect();
         if !missing.is_empty() {
-            logger.error(&format!("ERR-GL-024 — В каталоге комплекта не хватает файлов: {}", missing.join(", ")));
+            logger.error(&format!("ERR-GL-024 — В каталоге релиза не хватает файлов: {}", missing.join(", ")));
             return pause_and_exit(&mut logger, 6);
         }
     }
@@ -1747,7 +1747,7 @@ fn main() -> ExitCode {
                 if packet_out == 0 {
                     logger.error("Приёмка НЕ пройдена: исходящее направление пусто (packet_out=0).");
                 }
-                logger.error("Разбор: logs\\ghostline-adapter-<pid-l2>.log рядом с комплектом.");
+                logger.error("Разбор: logs\\ghostline-adapter-<pid-l2>.log рядом с релизом.");
                 pause_and_exit(&mut logger, 5)
             }
             None => {

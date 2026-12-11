@@ -9,6 +9,7 @@
 //! части (`server`, `launch`, `tools`) собираются только на Windows, поэтому
 //! хостовая сборка остаётся рабочей.
 
+pub mod diag;
 pub mod event;
 pub mod launch;
 pub mod session;

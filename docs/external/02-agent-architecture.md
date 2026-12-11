@@ -134,6 +134,7 @@ CharSelected 0x15               → запомнить object_id, взвести
 | `actors` | Объекты мира по `object_id` |
 | `items` | Предметы по `object_id` |
 | `phase`, `generation` | Стадия и поколение состояния |
+| `revision` | Ревизия модели для сопоставления снимка и событий |
 | `entered_world` | Мир подтвердил вход |
 
 Правила:

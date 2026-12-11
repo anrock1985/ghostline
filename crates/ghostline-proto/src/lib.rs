@@ -1233,6 +1233,19 @@ mod tests {
         ] {
             assert!(DOC.contains(code.as_str()), "код {} не описан", code.as_str());
         }
+
+        for status in [
+            crate::control::Status::UnknownSession,
+            crate::control::Status::NotReady,
+            crate::control::Status::InvalidRequest,
+            crate::control::Status::Rejected,
+            crate::control::Status::Transport,
+            crate::control::Status::LaunchFailed,
+            crate::control::Status::Busy,
+        ] {
+            let code = status.error_code().expect("код ошибки");
+            assert!(DOC.contains(code), "код {code} не описан в спецификации");
+        }
     }
 
     #[test]

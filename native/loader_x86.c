@@ -258,7 +258,7 @@ int wmain(int argc, wchar_t **argv)
     FreeLibrary(local_module);
 
     // Передать каталог логов до GhostlineInit: адаптер пишет туда
-    // ghostline-adapter-<pid>.log рядом с комплектом. Строка в UTF-16.
+    // ghostline-adapter-<pid>.log рядом с релизом. Строка в UTF-16.
     if (log_dir != NULL && set_log_dir_rva != 0) {
         const size_t dir_bytes = (wcslen(log_dir) + 1) * sizeof(wchar_t);
         void *remote_dir = VirtualAllocEx(process, NULL, dir_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

@@ -1,4 +1,4 @@
-# Инварианты. Лаунчер комплекта
+# Инварианты. Лаунчер релиза
 
 [Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DOC-07](../../../docs/requirements.md#requirement-doc-07) · [Реализация](main.rs)
 

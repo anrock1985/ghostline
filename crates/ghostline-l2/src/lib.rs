@@ -15,7 +15,7 @@ pub mod server;
 pub mod wire;
 
 pub use client::*;
-pub use server::{LoginEvent, ServerEvent, WorldEvent};
+pub use server::{CharTemplate, LoginEvent, ServerEvent, WorldEvent};
 pub use wire::{DecodeError, Reader, body, frame, opcode, put_utf16};
 
 /// Позиция персонажа или объекта в мире.

@@ -11,12 +11,13 @@
 //! пишется в журнал.
 
 use ghostline_l2::{
-    Actor, ActorKind, AttackHit, InventoryChange, InventoryEntry, Item, Position, WorldEvent,
+    Actor, ActorKind, AttackHit, CharTemplate, InventoryChange, InventoryEntry, Item, Position,
+    ServerInfo, WorldEvent,
 };
 use std::fmt;
 
 pub const CONTROL_MAGIC: u16 = 0x2502;
-pub const CONTROL_VERSION: u16 = 1;
+pub const CONTROL_VERSION: u16 = 2;
 pub const CONTROL_HEADER_LEN: usize = 16;
 /// Верхняя граница полезной нагрузки: снимок мира с сотнями объектов.
 pub const CONTROL_MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
@@ -28,6 +29,12 @@ pub const AGENT_CAP_COMMANDS: u32 = 0x0004;
 pub const AGENT_CAP_WORLD_EVENTS: u32 = 0x0008;
 pub const AGENT_CAP_SNAPSHOT: u32 = 0x0010;
 pub const AGENT_CAP_RELOGIN: u32 = 0x0020;
+/// Создание персонажа и список персонажей.
+pub const AGENT_CAP_CREATE_CHARACTER: u32 = 0x0040;
+/// Запрос списка персонажей и результата создания после обрыва связи.
+pub const AGENT_CAP_CHARACTER_STATE: u32 = 0x0080;
+/// Событие со списком игровых миров (`SessionEvent::Servers`).
+pub const AGENT_CAP_SERVER_LIST: u32 = 0x0100;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +61,54 @@ impl Status {
             Self::Transport => "TRANSPORT_ERROR",
             Self::LaunchFailed => "LAUNCH_FAILED",
             Self::Busy => "BUSY",
+        }
+    }
+
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Ok,
+            1 => Self::UnknownSession,
+            2 => Self::NotReady,
+            3 => Self::InvalidRequest,
+            4 => Self::Rejected,
+            5 => Self::Transport,
+            6 => Self::LaunchFailed,
+            7 => Self::Busy,
+            _ => return None,
+        })
+    }
+
+    /// Постоянный код ошибки для журналов, интерфейса и справочника.
+    ///
+    /// Коды `ERR-GL-1xx` не пересекаются с кодами низкоуровневых кадров и CLI
+    /// (`ERR-GL-0xx`). Значение закреплено за видом ошибки навсегда: меняется
+    /// только текст, но не код ([`docs/error-catalog.md`]).
+    ///
+    /// [`docs/error-catalog.md`]: ../../../docs/error-catalog.md
+    pub const fn error_code(self) -> Option<&'static str> {
+        match self {
+            Self::Ok => None,
+            Self::UnknownSession => Some("ERR-GL-101"),
+            Self::NotReady => Some("ERR-GL-102"),
+            Self::InvalidRequest => Some("ERR-GL-103"),
+            Self::Rejected => Some("ERR-GL-104"),
+            Self::Transport => Some("ERR-GL-105"),
+            Self::LaunchFailed => Some("ERR-GL-106"),
+            Self::Busy => Some("ERR-GL-107"),
+        }
+    }
+
+    /// Понятный текст с постоянным кодом: `ERR-GL-103 — причина`.
+    pub fn describe(self, message: &str) -> String {
+        match self.error_code() {
+            Some(code) if !message.starts_with("ERR-GL-") => {
+                if message.is_empty() {
+                    code.to_owned()
+                } else {
+                    format!("{code} — {message}")
+                }
+            }
+            _ => message.to_owned(),
         }
     }
 }
@@ -84,6 +139,9 @@ pub enum ControlKind {
     ListSessionsAck = 0x0051,
     QueryWorld = 0x0052,
     WorldSnapshot = 0x0053,
+    /// Актуальный список персонажей сессии и результат последнего создания.
+    QueryCharacters = 0x0054,
+    CharactersAck = 0x0055,
 }
 
 impl ControlKind {
@@ -107,6 +165,8 @@ impl ControlKind {
             0x0051 => Ok(Self::ListSessionsAck),
             0x0052 => Ok(Self::QueryWorld),
             0x0053 => Ok(Self::WorldSnapshot),
+            0x0054 => Ok(Self::QueryCharacters),
+            0x0055 => Ok(Self::CharactersAck),
             other => Err(ControlError::UnsupportedKind(other)),
         }
     }
@@ -352,6 +412,25 @@ pub enum Command {
         stream: u8,
         frame: Vec<u8>,
     },
+    /// Создать персонажа на стадии выбора, если его нет.
+    CreateCharacter {
+        name: String,
+        race: u32,
+        sex: u32,
+        class_id: u32,
+        hair_style: u32,
+        hair_color: u32,
+        face: u32,
+    },
+    /// Выбрать персонажа по слоту на стадии выбора и войти им.
+    ///
+    /// Нужна при входе без автоматического выбора (`auto_enter_world = false`):
+    /// приложение само решает, когда выбрать персонажа, а затем входит в мир
+    /// командой `EnterWorld`. Агент отправляет клиентский `CharacterSelected`
+    /// (`0x0D`).
+    SelectCharacter {
+        slot: u32,
+    },
 }
 
 /// Событие сессии или мира.
@@ -362,11 +441,127 @@ pub enum SessionEvent {
         reason: u32,
     },
     World(WorldEvent),
+    /// Список персонажей на стадии выбора (`0x13`), обновляется после входа,
+    /// выхода и создания. Пустой список означает, что персонажа нет.
+    CharacterList {
+        characters: Vec<CharacterEntry>,
+    },
+    /// Персонаж успешно создан (`0x19`).
+    CharacterCreated {
+        /// `true` — создание подтверждено; сервер повторно пришлёт список.
+        ok: bool,
+        /// Код причины при отказе (`0x1A`), `0` при успехе.
+        reason: u32,
+    },
+    /// Базовые характеристики классов (`0x17`, `CharTemplates`).
+    ///
+    /// Сервер присылает таблицу после запроса `NewCharacter` (`0x0E`). По ней
+    /// приложение может выбрать расу и класс, допустимые для них
+    /// характеристики и заполнить `CreateCharacter`.
+    CharacterTemplates {
+        templates: Vec<CharacterTemplate>,
+    },
+    /// Список игровых миров, который сервер прислал при входе (`0x04`).
+    ///
+    /// `selected_id` — мир, который агент выбирает по `LoginRequest.server_id`.
+    /// Если включён `engine_server_login` (по умолчанию), агент отправляет
+    /// выбор именно этого мира, а при его отсутствии в списке завершает вход
+    /// ошибкой `REJECTED` и не входит в другой мир.
+    Servers {
+        servers: Vec<ServerEntry>,
+        selected_id: u32,
+    },
     /// Ошибка взаимодействия, привязанная к сессии.
     Error {
         code: u32,
         message: String,
     },
+}
+
+/// Персонаж в списке выбора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterEntry {
+    pub slot: u32,
+    pub name: String,
+    pub object_id: u32,
+}
+
+/// Базовые характеристики одного класса из таблицы `CharTemplates` (`0x17`).
+///
+/// Повторяет [`ghostline_l2::CharTemplate`], но живёт в управляющем протоколе:
+/// внешнее приложение не зависит от крейта кодека L2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharacterTemplate {
+    pub race: u32,
+    pub class_id: u32,
+    pub str: u32,
+    pub dex: u32,
+    pub con: u32,
+    pub int: u32,
+    pub wit: u32,
+    pub men: u32,
+}
+
+impl From<CharTemplate> for CharacterTemplate {
+    fn from(template: CharTemplate) -> Self {
+        Self {
+            race: template.race,
+            class_id: template.class_id,
+            str: template.str,
+            dex: template.dex,
+            con: template.con,
+            int: template.int,
+            wit: template.wit,
+            men: template.men,
+        }
+    }
+}
+
+/// Один игровой мир из серверного списка (`0x04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerEntry {
+    pub id: u32,
+    /// Адрес мира в том виде, в каком его прислал сервер.
+    pub ip: u32,
+    pub port: u32,
+    /// Загрузка в процентах; `0`, если сервер её не сообщил.
+    pub load: u16,
+}
+
+impl From<ServerInfo> for ServerEntry {
+    fn from(server: ServerInfo) -> Self {
+        Self {
+            id: server.id,
+            ip: server.ip,
+            port: server.port,
+            load: server.load,
+        }
+    }
+}
+
+/// Результат последнего создания персонажа в сессии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharacterCreationResult {
+    /// `true` — сервер подтвердил создание (`0x19`).
+    pub ok: bool,
+    /// Код причины при отказе (`0x1A`), `0` при успехе.
+    pub reason: u32,
+}
+
+/// Восстановимое состояние списка персонажей сессии.
+///
+/// Отвечает на вопрос «появился ли персонаж», если приложение пропустило
+/// события создания из-за обрыва управляющего канала.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CharacterState {
+    /// Последний полученный список (`0x13`), даже если он уже устарел.
+    pub characters: Vec<CharacterEntry>,
+    /// Список приходил в этой сессии хотя бы раз.
+    pub list_ready: bool,
+    /// Результат последнего создания в этой сессии.
+    pub creation: Option<CharacterCreationResult>,
+    /// Кадр создания отправлен, но результат (`0x19`/`0x1A`) ещё не получен.
+    pub creation_pending: bool,
 }
 
 /// Краткое состояние одной сессии в списке.
@@ -375,6 +570,8 @@ pub struct SessionSummary {
     pub session_id: u32,
     pub pid: u32,
     pub phase: u8,
+    /// Игровой мир: запрошенный при входе и подтверждённый выбором сервера.
+    pub server_id: u32,
     pub character_name: String,
     pub account: String,
 }
@@ -385,6 +582,8 @@ pub struct WorldSnapshot {
     pub tick_ms: u64,
     pub phase: u8,
     pub generation: u32,
+    /// Ревизия модели мира: строго возрастает при каждом изменении.
+    pub revision: u32,
     pub own: Option<Actor>,
     pub target_id: u32,
     pub actors: Vec<Actor>,
@@ -459,6 +658,12 @@ pub enum ControlMessage {
     },
     SessionEvent {
         session_id: u32,
+        /// Ревизия модели мира на момент публикации.
+        ///
+        /// Возрастает при каждом изменении модели сессии. Событие с ревизией
+        /// не больше `WorldSnapshot.revision` уже учтено в снимке и может быть
+        /// отброшено приложением.
+        revision: u32,
         event: SessionEvent,
     },
     ListSessions,
@@ -471,6 +676,16 @@ pub enum ControlMessage {
     WorldSnapshot {
         session_id: u32,
         snapshot: WorldSnapshot,
+    },
+    /// Запрос восстановимого состояния списка персонажей.
+    QueryCharacters {
+        session_id: u32,
+    },
+    CharactersAck {
+        session_id: u32,
+        status: u32,
+        state: CharacterState,
+        message: String,
     },
 }
 
@@ -495,6 +710,183 @@ impl ControlMessage {
             Self::ListSessionsAck { .. } => ControlKind::ListSessionsAck,
             Self::QueryWorld { .. } => ControlKind::QueryWorld,
             Self::WorldSnapshot { .. } => ControlKind::WorldSnapshot,
+            Self::QueryCharacters { .. } => ControlKind::QueryCharacters,
+            Self::CharactersAck { .. } => ControlKind::CharactersAck,
+        }
+    }
+
+    /// Сессия, к которой относится кадр; `0` — если кадр уровня агента.
+    ///
+    /// Нужна журналу: ошибка сессии должна попасть в запись с её номером.
+    pub fn session_id(&self) -> u32 {
+        match self {
+            Self::LaunchAck { session_id, .. }
+            | Self::CloseAck { session_id, .. }
+            | Self::LoginAck { session_id, .. }
+            | Self::ReloginAck { session_id, .. }
+            | Self::CommandAck { session_id, .. }
+            | Self::SessionEvent { session_id, .. }
+            | Self::WorldSnapshot { session_id, .. }
+            | Self::CharactersAck { session_id, .. } => *session_id,
+            Self::LaunchClient { .. } => 0,
+            Self::CloseClient { session_id }
+            | Self::Login { session_id, .. }
+            | Self::Relogin { session_id, .. }
+            | Self::Command { session_id, .. }
+            | Self::QueryWorld { session_id }
+            | Self::QueryCharacters { session_id } => *session_id,
+            Self::Hello { .. }
+            | Self::HelloAck { .. }
+            | Self::Error { .. }
+            | Self::ListSessions
+            | Self::ListSessionsAck { .. } => 0,
+        }
+    }
+
+    /// Постоянный код и текст ошибки кадра; `None` у успешных кадров.
+    ///
+    /// Используется журналом и проверками: код берётся из того же числового
+    /// поля, что уходит приложению, поэтому запись в журнале и сообщение в
+    /// кадре не могут разойтись.
+    pub fn error_details(&self) -> Option<(Status, &str)> {
+        let (code, message) = match self {
+            Self::Error {
+                code, message, ..
+            } => (*code, message.as_str()),
+            Self::LaunchAck {
+                status, message, ..
+            }
+            | Self::CloseAck {
+                status, message, ..
+            }
+            | Self::LoginAck {
+                status, message, ..
+            }
+            | Self::ReloginAck {
+                status, message, ..
+            }
+            | Self::CommandAck {
+                status, message, ..
+            }
+            | Self::CharactersAck {
+                status, message, ..
+            } => (*status, message.as_str()),
+            Self::SessionEvent {
+                event: SessionEvent::Error { code, message },
+                ..
+            } => (*code, message.as_str()),
+            _ => return None,
+        };
+        let status = Status::from_u32(code)?;
+        if status == Status::Ok {
+            return None;
+        }
+        Some((status, message))
+    }
+
+    /// Подставляет постоянный код ошибки в понятный текст кадра.
+    ///
+    /// Код берётся из числового поля (`status` или `code`), поэтому он один и
+    /// тот же в кадре, журнале и справочнике. Успешный ответ не меняется, а
+    /// повторный вызов не добавляет второй код.
+    pub fn with_error_code(self) -> Self {
+        fn describe(code: u32, message: &str) -> String {
+            Status::from_u32(code)
+                .map(|status| status.describe(message))
+                .unwrap_or_else(|| message.to_owned())
+        }
+
+        match self {
+            Self::Error {
+                code,
+                related_seq,
+                message,
+            } => Self::Error {
+                code,
+                related_seq,
+                message: describe(code, &message),
+            },
+            Self::LaunchAck {
+                session_id,
+                status,
+                pid,
+                message,
+            } => Self::LaunchAck {
+                session_id,
+                status,
+                pid,
+                message: describe(status, &message),
+            },
+            Self::CloseAck {
+                session_id,
+                status,
+                message,
+            } => Self::CloseAck {
+                session_id,
+                status,
+                message: describe(status, &message),
+            },
+            Self::LoginAck {
+                session_id,
+                status,
+                message,
+            } => Self::LoginAck {
+                session_id,
+                status,
+                message: describe(status, &message),
+            },
+            Self::ReloginAck {
+                session_id,
+                status,
+                pid,
+                message,
+            } => Self::ReloginAck {
+                session_id,
+                status,
+                pid,
+                message: describe(status, &message),
+            },
+            Self::CommandAck {
+                session_id,
+                command_id,
+                status,
+                message,
+            } => Self::CommandAck {
+                session_id,
+                command_id,
+                status,
+                message: describe(status, &message),
+            },
+            Self::CharactersAck {
+                session_id,
+                status,
+                state,
+                message,
+            } => Self::CharactersAck {
+                session_id,
+                status,
+                state,
+                message: describe(status, &message),
+            },
+            Self::SessionEvent {
+                session_id,
+                revision,
+                event,
+            } => {
+                let event = match event {
+                    SessionEvent::Error { code, message } => SessionEvent::Error {
+                        code,
+                        message: describe(code, &message),
+                    },
+                    other => other,
+                };
+                Self::SessionEvent {
+                    session_id,
+                    revision,
+                    event,
+                }
+            }
+            other => other,
         }
     }
 
@@ -618,8 +1010,13 @@ impl ControlMessage {
                 writer.u32(*status);
                 writer.string(message)?;
             }
-            Self::SessionEvent { session_id, event } => {
+            Self::SessionEvent {
+                session_id,
+                revision,
+                event,
+            } => {
                 writer.u32(*session_id);
+                writer.u32(*revision);
                 writer.event(event)?;
             }
             Self::ListSessions => {}
@@ -631,6 +1028,7 @@ impl ControlMessage {
                     writer.u32(session.session_id);
                     writer.u32(session.pid);
                     writer.u8(session.phase);
+                    writer.u32(session.server_id);
                     writer.string(&session.character_name)?;
                     writer.string(&session.account)?;
                 }
@@ -642,6 +1040,18 @@ impl ControlMessage {
             } => {
                 writer.u32(*session_id);
                 writer.snapshot(snapshot)?;
+            }
+            Self::QueryCharacters { session_id } => writer.u32(*session_id),
+            Self::CharactersAck {
+                session_id,
+                status,
+                state,
+                message,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*status);
+                writer.character_state(state)?;
+                writer.string(message)?;
             }
         }
         Ok(writer.bytes)
@@ -729,6 +1139,7 @@ impl ControlMessage {
             },
             ControlKind::SessionEvent => Self::SessionEvent {
                 session_id: reader.u32()?,
+                revision: reader.u32()?,
                 event: reader.event()?,
             },
             ControlKind::ListSessions => Self::ListSessions,
@@ -740,6 +1151,7 @@ impl ControlMessage {
                         session_id: reader.u32()?,
                         pid: reader.u32()?,
                         phase: reader.u8()?,
+                        server_id: reader.u32()?,
                         character_name: reader.string()?,
                         account: reader.string()?,
                     });
@@ -752,6 +1164,15 @@ impl ControlMessage {
             ControlKind::WorldSnapshot => Self::WorldSnapshot {
                 session_id: reader.u32()?,
                 snapshot: reader.snapshot()?,
+            },
+            ControlKind::QueryCharacters => Self::QueryCharacters {
+                session_id: reader.u32()?,
+            },
+            ControlKind::CharactersAck => Self::CharactersAck {
+                session_id: reader.u32()?,
+                status: reader.u32()?,
+                state: reader.character_state()?,
+                message: reader.string()?,
             },
         };
         if !reader.is_empty() {
@@ -923,6 +1344,28 @@ impl Writer {
                 self.u8(*stream);
                 self.raw(frame)?;
             }
+            Command::CreateCharacter {
+                name,
+                race,
+                sex,
+                class_id,
+                hair_style,
+                hair_color,
+                face,
+            } => {
+                self.u16(16);
+                self.string(name)?;
+                self.u32(*race);
+                self.u32(*sex);
+                self.u32(*class_id);
+                self.u32(*hair_style);
+                self.u32(*hair_color);
+                self.u32(*face);
+            }
+            Command::SelectCharacter { slot } => {
+                self.u16(17);
+                self.u32(*slot);
+            }
         }
         Ok(())
     }
@@ -958,6 +1401,25 @@ impl Writer {
         self.u32(item.body_part);
     }
 
+    fn character_state(&mut self, state: &CharacterState) -> Result<(), ControlError> {
+        self.u16(u16::try_from(state.characters.len()).map_err(|_| {
+            ControlError::InvalidPayload("слишком много персонажей".to_owned())
+        })?);
+        for character in &state.characters {
+            self.u32(character.slot);
+            self.string(&character.name)?;
+            self.u32(character.object_id);
+        }
+        self.bool(state.list_ready);
+        self.bool(state.creation.is_some());
+        if let Some(creation) = state.creation {
+            self.bool(creation.ok);
+            self.u32(creation.reason);
+        }
+        self.bool(state.creation_pending);
+        Ok(())
+    }
+
     fn event(&mut self, event: &SessionEvent) -> Result<(), ControlError> {
         match event {
             SessionEvent::PhaseChanged { phase, reason } => {
@@ -968,6 +1430,54 @@ impl Writer {
             SessionEvent::World(event) => {
                 self.u16(0x0002);
                 self.world_event(event)?;
+            }
+            SessionEvent::CharacterList { characters } => {
+                self.u16(0x0004);
+                self.u16(u16::try_from(characters.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много персонажей".to_owned())
+                })?);
+                for character in characters {
+                    self.u32(character.slot);
+                    self.string(&character.name)?;
+                    self.u32(character.object_id);
+                }
+            }
+            SessionEvent::CharacterCreated { ok, reason } => {
+                self.u16(0x0005);
+                self.bool(*ok);
+                self.u32(*reason);
+            }
+            SessionEvent::CharacterTemplates { templates } => {
+                self.u16(0x0006);
+                self.u16(u16::try_from(templates.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много шаблонов классов".to_owned())
+                })?);
+                for template in templates {
+                    self.u32(template.race);
+                    self.u32(template.class_id);
+                    self.u32(template.str);
+                    self.u32(template.dex);
+                    self.u32(template.con);
+                    self.u32(template.int);
+                    self.u32(template.wit);
+                    self.u32(template.men);
+                }
+            }
+            SessionEvent::Servers {
+                servers,
+                selected_id,
+            } => {
+                self.u16(0x0007);
+                self.u32(*selected_id);
+                self.u16(u16::try_from(servers.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много игровых миров".to_owned())
+                })?);
+                for server in servers {
+                    self.u32(server.id);
+                    self.u32(server.ip);
+                    self.u32(server.port);
+                    self.u16(server.load);
+                }
             }
             SessionEvent::Error { code, message } => {
                 self.u16(0x0003);
@@ -1195,6 +1705,7 @@ impl Writer {
         self.u64(snapshot.tick_ms);
         self.u8(snapshot.phase);
         self.u32(snapshot.generation);
+        self.u32(snapshot.revision);
         match &snapshot.own {
             Some(actor) => {
                 self.u8(1);
@@ -1386,6 +1897,16 @@ impl<'a> Reader<'a> {
                 stream: self.u8()?,
                 frame: self.raw()?,
             },
+            16 => Command::CreateCharacter {
+                name: self.string()?,
+                race: self.u32()?,
+                sex: self.u32()?,
+                class_id: self.u32()?,
+                hair_style: self.u32()?,
+                hair_color: self.u32()?,
+                face: self.u32()?,
+            },
+            17 => Command::SelectCharacter { slot: self.u32()? },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестная команда {other}"
@@ -1445,6 +1966,34 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn character_state(&mut self) -> Result<CharacterState, ControlError> {
+        let count = usize::from(self.u16()?);
+        let mut characters = Vec::with_capacity(count);
+        for _ in 0..count {
+            characters.push(CharacterEntry {
+                slot: self.u32()?,
+                name: self.string()?,
+                object_id: self.u32()?,
+            });
+        }
+        let list_ready = self.bool()?;
+        let creation = if self.bool()? {
+            Some(CharacterCreationResult {
+                ok: self.bool()?,
+                reason: self.u32()?,
+            })
+        } else {
+            None
+        };
+        let creation_pending = self.bool()?;
+        Ok(CharacterState {
+            characters,
+            list_ready,
+            creation,
+            creation_pending,
+        })
+    }
+
     fn event(&mut self) -> Result<SessionEvent, ControlError> {
         Ok(match self.u16()? {
             1 => SessionEvent::PhaseChanged {
@@ -1456,6 +2005,56 @@ impl<'a> Reader<'a> {
                 code: self.u32()?,
                 message: self.string()?,
             },
+            4 => {
+                let count = usize::from(self.u16()?);
+                let mut characters = Vec::with_capacity(count);
+                for _ in 0..count {
+                    characters.push(CharacterEntry {
+                        slot: self.u32()?,
+                        name: self.string()?,
+                        object_id: self.u32()?,
+                    });
+                }
+                SessionEvent::CharacterList { characters }
+            }
+            5 => SessionEvent::CharacterCreated {
+                ok: self.bool()?,
+                reason: self.u32()?,
+            },
+            6 => {
+                let count = usize::from(self.u16()?);
+                let mut templates = Vec::with_capacity(count);
+                for _ in 0..count {
+                    templates.push(CharacterTemplate {
+                        race: self.u32()?,
+                        class_id: self.u32()?,
+                        str: self.u32()?,
+                        dex: self.u32()?,
+                        con: self.u32()?,
+                        int: self.u32()?,
+                        wit: self.u32()?,
+                        men: self.u32()?,
+                    });
+                }
+                SessionEvent::CharacterTemplates { templates }
+            }
+            7 => {
+                let selected_id = self.u32()?;
+                let count = usize::from(self.u16()?);
+                let mut servers = Vec::with_capacity(count);
+                for _ in 0..count {
+                    servers.push(ServerEntry {
+                        id: self.u32()?,
+                        ip: self.u32()?,
+                        port: self.u32()?,
+                        load: self.u16()?,
+                    });
+                }
+                SessionEvent::Servers {
+                    servers,
+                    selected_id,
+                }
+            }
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие сессии {other}"
@@ -1626,6 +2225,7 @@ impl<'a> Reader<'a> {
         let tick_ms = self.u64()?;
         let phase = self.u8()?;
         let generation = self.u32()?;
+        let revision = self.u32()?;
         let own = match self.u8()? {
             0 => None,
             1 => Some(self.actor()?),
@@ -1650,6 +2250,7 @@ impl<'a> Reader<'a> {
             tick_ms,
             phase,
             generation,
+            revision,
             own,
             target_id,
             actors,
@@ -1786,6 +2387,7 @@ mod tests {
                 session_id: 3,
                 pid: 4242,
                 phase: 3,
+                server_id: 1,
                 character_name: "Pawn".to_owned(),
                 account: "account".to_owned(),
             }],
@@ -1829,6 +2431,16 @@ mod tests {
                 stream: 2,
                 frame: vec![3, 0, 0x09],
             },
+            Command::CreateCharacter {
+                name: "Pawn".to_owned(),
+                race: 0,
+                sex: 0,
+                class_id: 0,
+                hair_style: 1,
+                hair_color: 2,
+                face: 0,
+            },
+            Command::SelectCharacter { slot: 3 },
         ] {
             roundtrip(ControlMessage::Command {
                 session_id: 1,
@@ -1842,6 +2454,7 @@ mod tests {
     fn session_events_roundtrip() {
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::PhaseChanged {
                 phase: 3,
                 reason: 0,
@@ -1849,12 +2462,62 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
+            event: SessionEvent::CharacterList {
+                characters: vec![CharacterEntry {
+                    slot: 0,
+                    name: "Pawn".to_owned(),
+                    object_id: 0x105f_e2c5,
+                }],
+            },
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 42,
+            event: SessionEvent::CharacterCreated {
+                ok: true,
+                reason: 0,
+            },
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 42,
+            event: SessionEvent::CharacterTemplates {
+                templates: vec![CharacterTemplate {
+                    race: 4,
+                    class_id: 53,
+                    str: 39,
+                    dex: 29,
+                    con: 45,
+                    int: 20,
+                    wit: 10,
+                    men: 27,
+                }],
+            },
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 42,
+            event: SessionEvent::Servers {
+                servers: vec![ServerEntry {
+                    id: 1,
+                    ip: 0x7f00_0001,
+                    port: 7777,
+                    load: 12,
+                }],
+                selected_id: 1,
+            },
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::UserInfo {
                 actor: sample_actor(),
             }),
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::Attack {
                 attacker_id: 1,
                 target_id: 2,
@@ -1870,6 +2533,7 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::Chat {
                 object_id: 0,
                 chat_type: 10,
@@ -1879,6 +2543,7 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::InventoryUpdate {
                 entries: vec![InventoryEntry {
                     change: InventoryChange::Modify,
@@ -1888,6 +2553,7 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::Error {
                 code: 13,
                 message: "персонаж не найден".to_owned(),
@@ -1895,6 +2561,7 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::Unknown {
                 opcode: 0xFE,
                 frame: vec![8, 0, 0xFE, 1, 2, 3, 4, 5],
@@ -1902,6 +2569,7 @@ mod tests {
         });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
+            revision: 42,
             event: SessionEvent::World(WorldEvent::CharacterSelected {
                 name: "Pawn".to_owned(),
                 object_id: 0x105f_e2c5,
@@ -1912,12 +2580,38 @@ mod tests {
     #[test]
     fn snapshot_roundtrip() {
         roundtrip(ControlMessage::QueryWorld { session_id: 1 });
+        roundtrip(ControlMessage::QueryCharacters { session_id: 1 });
+        roundtrip(ControlMessage::CharactersAck {
+            session_id: 1,
+            status: 0,
+            state: CharacterState {
+                characters: vec![CharacterEntry {
+                    slot: 2,
+                    name: "Pawn".to_owned(),
+                    object_id: 0x105f_e2c5,
+                }],
+                list_ready: true,
+                creation: Some(CharacterCreationResult {
+                    ok: true,
+                    reason: 0,
+                }),
+                creation_pending: false,
+            },
+            message: String::new(),
+        });
+        roundtrip(ControlMessage::CharactersAck {
+            session_id: 2,
+            status: 2,
+            state: CharacterState::default(),
+            message: "сессия 2 не найдена".to_owned(),
+        });
         roundtrip(ControlMessage::WorldSnapshot {
             session_id: 1,
             snapshot: WorldSnapshot {
                 tick_ms: 123_456,
                 phase: 3,
                 generation: 7,
+                revision: 42,
                 own: Some(sample_actor()),
                 target_id: 0x1000_28f7,
                 actors: vec![sample_actor()],
@@ -1970,7 +2664,200 @@ mod tests {
             | AGENT_CAP_COMMANDS
             | AGENT_CAP_WORLD_EVENTS
             | AGENT_CAP_SNAPSHOT
-            | AGENT_CAP_RELOGIN;
-        assert_eq!(all.count_ones(), 6);
+            | AGENT_CAP_RELOGIN
+            | AGENT_CAP_CREATE_CHARACTER
+            | AGENT_CAP_CHARACTER_STATE
+            | AGENT_CAP_SERVER_LIST;
+        assert_eq!(all.count_ones(), 9);
+    }
+
+    #[test]
+    fn error_details_match_the_code_in_the_frame() {
+        let frames = [
+            ControlMessage::LaunchAck {
+                session_id: 4,
+                status: Status::LaunchFailed as u32,
+                pid: 0,
+                message: "нет l2.exe".to_owned(),
+            },
+            ControlMessage::LoginAck {
+                session_id: 4,
+                status: Status::Rejected as u32,
+                message: "неверный пароль".to_owned(),
+            },
+            ControlMessage::ReloginAck {
+                session_id: 4,
+                status: Status::Transport as u32,
+                pid: 12,
+                message: "канал закрыт".to_owned(),
+            },
+            ControlMessage::CommandAck {
+                session_id: 4,
+                command_id: 9,
+                status: Status::NotReady as u32,
+                message: "сессия занята".to_owned(),
+            },
+            ControlMessage::CharactersAck {
+                session_id: 4,
+                status: Status::UnknownSession as u32,
+                state: CharacterState::default(),
+                message: "сессии нет".to_owned(),
+            },
+            ControlMessage::Error {
+                code: Status::InvalidRequest as u32,
+                related_seq: 2,
+                message: "битый кадр".to_owned(),
+            },
+            ControlMessage::SessionEvent {
+                session_id: 4,
+                revision: 7,
+                event: SessionEvent::Error {
+                    code: Status::Busy as u32,
+                    message: "очередь полна".to_owned(),
+                },
+            },
+        ];
+        for frame in frames {
+            let (status, text) = frame.error_details().expect("ошибка");
+            assert_ne!(status, Status::Ok);
+            assert!(text.starts_with(|c: char| c.is_ascii_alphabetic()) || !text.is_empty());
+            assert!(
+                status.error_code().expect("код").starts_with("ERR-GL-1"),
+                "код {status:?}"
+            );
+        }
+
+        let ok = ControlMessage::CommandAck {
+            session_id: 4,
+            command_id: 9,
+            status: Status::Ok as u32,
+            message: "готово".to_owned(),
+        };
+        assert_eq!(ok.error_details(), None, "успех не ошибка");
+        assert_eq!(ControlMessage::HelloAck {
+            protocol: 2,
+            abi: 1,
+            agent_version: "0.1.231".to_owned(),
+            capabilities: 0,
+            session_count: 0,
+        }
+        .error_details(), None);
+    }
+
+    #[test]
+    fn session_scope_is_taken_from_the_frame() {
+        assert_eq!(
+            ControlMessage::CommandAck {
+                session_id: 5,
+                command_id: 1,
+                status: Status::Ok as u32,
+                message: String::new(),
+            }
+            .session_id(),
+            5
+        );
+        assert_eq!(
+            ControlMessage::WorldSnapshot {
+                session_id: 6,
+                snapshot: WorldSnapshot::default(),
+            }
+            .session_id(),
+            6
+        );
+        assert_eq!(ControlMessage::ListSessions.session_id(), 0);
+        assert_eq!(
+            ControlMessage::Error {
+                code: 3,
+                related_seq: 1,
+                message: String::new(),
+            }
+            .session_id(),
+            0
+        );
+    }
+
+    #[test]
+    fn status_codes_are_permanent_and_distinct() {
+        let expected = [
+            (Status::Ok, None),
+            (Status::UnknownSession, Some("ERR-GL-101")),
+            (Status::NotReady, Some("ERR-GL-102")),
+            (Status::InvalidRequest, Some("ERR-GL-103")),
+            (Status::Rejected, Some("ERR-GL-104")),
+            (Status::Transport, Some("ERR-GL-105")),
+            (Status::LaunchFailed, Some("ERR-GL-106")),
+            (Status::Busy, Some("ERR-GL-107")),
+        ];
+        let mut codes = Vec::new();
+        for (status, code) in expected {
+            assert_eq!(status.error_code(), code, "код для {status:?}");
+            assert_eq!(Status::from_u32(status as u32), Some(status));
+            if let Some(code) = code {
+                codes.push(code);
+            }
+        }
+        let total = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), total, "коды ошибок повторяются");
+        assert_eq!(Status::from_u32(99), None);
+    }
+
+    #[test]
+    fn error_text_carries_code_exactly_once() {
+        let ack = ControlMessage::CommandAck {
+            session_id: 1,
+            command_id: 2,
+            status: Status::NotReady as u32,
+            message: "сессия занята".to_owned(),
+        }
+        .with_error_code();
+        match &ack {
+            ControlMessage::CommandAck { message, .. } => {
+                assert_eq!(message, "ERR-GL-102 — сессия занята");
+            }
+            other => panic!("ожидался CommandAck, получено {other:?}"),
+        }
+        assert_eq!(ack.clone().with_error_code(), ack, "код добавлен дважды");
+
+        let ok = ControlMessage::CommandAck {
+            session_id: 1,
+            command_id: 2,
+            status: Status::Ok as u32,
+            message: "готово".to_owned(),
+        }
+        .with_error_code();
+        match ok {
+            ControlMessage::CommandAck { message, .. } => assert_eq!(message, "готово"),
+            other => panic!("ожидался CommandAck, получено {other:?}"),
+        }
+
+        let event = ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 3,
+            event: SessionEvent::Error {
+                code: Status::Rejected as u32,
+                message: "класс не найден".to_owned(),
+            },
+        }
+        .with_error_code();
+        match event {
+            ControlMessage::SessionEvent {
+                event: SessionEvent::Error { message, .. },
+                ..
+            } => assert_eq!(message, "ERR-GL-104 — класс не найден"),
+            other => panic!("ожидалось событие ошибки, получено {other:?}"),
+        }
+
+        let bare = ControlMessage::Error {
+            code: Status::Busy as u32,
+            related_seq: 4,
+            message: String::new(),
+        }
+        .with_error_code();
+        match bare {
+            ControlMessage::Error { message, .. } => assert_eq!(message, "ERR-GL-107"),
+            other => panic!("ожидался Error, получено {other:?}"),
+        }
     }
 }

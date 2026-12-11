@@ -5,6 +5,7 @@
 //! задерживает остальные. Управляющие соединения общаются с ней через канал,
 //! а события мира уходят в общую [`EventBus`].
 
+use crate::diag;
 use crate::event::EventBus;
 use crate::launch;
 use crate::session::{LoginAction, LoginMachine};
@@ -12,11 +13,12 @@ use crate::tools::Tools;
 use crate::world::World;
 use ghostline_l2::client;
 use ghostline_l2::server::{decode_game, decode_login};
-use ghostline_l2::{LoginEvent, Position, ServerEvent};
+use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent};
 use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
-    Command, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status, WorldSnapshot,
+    CharacterCreationResult, CharacterEntry, CharacterState, CharacterTemplate, Command,
+    ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status,
 };
 use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
@@ -29,12 +31,46 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Пауза перед повторным запросом таблицы классов `NewCharacter` (`0x0E`).
+const CREATION_TEMPLATE_RETRY: Duration = Duration::from_millis(1_000);
+/// Сколько раз запрашивать таблицу классов, если сервер её не прислал.
+const CREATION_TEMPLATE_MAX_ATTEMPTS: u8 = 4;
+/// Сколько ждать ответ сервера на `CharCreate` (`0x19`/`0x1A`).
+const CREATION_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Способ отправки кадра создания персонажа.
+///
+/// Живой клиент перед `CharCreate` (`0x0B`) запрашивает таблицу классов
+/// `NewCharacter` (`0x0E`) и подставляет базовые характеристики класса из ответа
+/// `CharTemplates` (`0x17`). Автономный путь шлёт `0x0B` сразу с нулевыми
+/// характеристиками: сервер, по спецификации Interlude, значения из кадра не
+/// использует. Режим задаётся флагом агента `--create-mode`, значением по
+/// умолчанию выбран `client` — путь, которым пользуется живой клиент.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    /// Как живой клиент: `0x0E` → `0x17` → `0x0B` с характеристиками класса.
+    Client,
+    /// Напрямую: `0x0B` с нулевыми характеристиками, без запроса `0x0E`.
+    Direct,
+}
+
+impl CreateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 /// Всё, что нужно сессии для запуска и подключения.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub tools: Tools,
     pub log_dir: PathBuf,
     pub backend: u32,
+    /// Способ отправки кадра создания персонажа (см. [`CreateMode`]).
+    pub create_mode: CreateMode,
 }
 
 /// Состояние, которое читают управляющие соединения без обращения к потоку.
@@ -43,6 +79,8 @@ pub struct SessionShared {
     pub session_id: u32,
     pid: AtomicU32,
     phase: AtomicU8,
+    /// Запрошенный при входе мир; заменяется фактически выбранным сервером.
+    server_id: AtomicU32,
     account: Mutex<String>,
     character: Mutex<String>,
 }
@@ -53,6 +91,7 @@ impl SessionShared {
             session_id,
             pid: AtomicU32::new(0),
             phase: AtomicU8::new(SessionPhase::Disconnected as u8),
+            server_id: AtomicU32::new(0),
             account: Mutex::new(account.to_owned()),
             character: Mutex::new(String::new()),
         }
@@ -73,6 +112,14 @@ impl SessionShared {
 
     fn set_phase(&self, phase: SessionPhase) {
         self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    pub fn server_id(&self) -> u32 {
+        self.server_id.load(Ordering::Relaxed)
+    }
+
+    fn set_server_id(&self, server_id: u32) {
+        self.server_id.store(server_id, Ordering::Relaxed);
     }
 
     pub fn account(&self) -> String {
@@ -131,7 +178,13 @@ pub enum SessionRequest {
         reply: Sender<Outcome>,
     },
     QueryWorld {
-        reply: Sender<WorldSnapshot>,
+        /// Подписчик, которому сессия отправит снимок через шину.
+        subscriber: u64,
+        /// `seq` запроса: ответ должен нести его же.
+        seq: u32,
+    },
+    QueryCharacters {
+        reply: Sender<CharacterState>,
     },
     Close {
         reply: Sender<Outcome>,
@@ -170,8 +223,11 @@ fn run_session(
         Err(message) => {
             shared.set_phase(SessionPhase::Disconnected);
             let _ = ready.send(Err(message.clone()));
+            // Код и текст ошибки попадут в журнал при отправке `LaunchAck`:
+            // запись на месте ответа исключает дубль одной и той же ошибки.
             bus.publish(&ControlMessage::SessionEvent {
                 session_id,
+                revision: 0,
                 event: SessionEvent::Error {
                     code: Status::LaunchFailed as u32,
                     message,
@@ -185,11 +241,14 @@ fn run_session(
     if !already_attached {
         let flag = session_log_dir(&config, session_id).join("scan_complete.flag");
         if !launch::wait_scan_complete(&flag, Duration::from_secs(60)) {
+            let message = "адаптер не сообщил о завершении сканирования за 60 с";
+            diag::log_error(&config.log_dir, session_id, Status::NotReady, message);
             bus.publish(&ControlMessage::SessionEvent {
                 session_id,
+                revision: 0,
                 event: SessionEvent::Error {
                     code: Status::NotReady as u32,
-                    message: "адаптер не сообщил о завершении сканирования за 60 с".to_owned(),
+                    message: message.to_owned(),
                 },
             });
         }
@@ -200,8 +259,17 @@ fn run_session(
         transport,
         bus,
         shared,
+        log_dir: config.log_dir.clone(),
         world: World::default(),
         machine: None,
+        templates: Vec::new(),
+        characters: Vec::new(),
+        characters_ready: false,
+        creation: None,
+        creation_pending: false,
+        creation_deadline: None,
+        create_mode: config.create_mode,
+        pending_creation: None,
         seq: 1,
         buffer: Vec::with_capacity(ghostline_proto::MAX_FRAME_LEN),
         closing: false,
@@ -304,11 +372,48 @@ struct Runtime {
     transport: PipeTransport,
     bus: Arc<EventBus>,
     shared: Arc<SessionShared>,
+    /// Базовый каталог журналов: ошибки сессии пишутся с тем же кодом, что
+    /// уходит приложению.
+    log_dir: PathBuf,
     world: World,
     machine: Option<LoginMachine>,
+    /// Последняя таблица классов `CharTemplates` (`0x17`) текущей сессии.
+    templates: Vec<CharTemplate>,
+    /// Последний список персонажей (`0x13`) текущей сессии.
+    characters: Vec<CharacterEntry>,
+    /// Список персонажей уже приходил в этой сессии.
+    characters_ready: bool,
+    /// Результат последнего создания персонажа.
+    creation: Option<CharacterCreationResult>,
+    /// Кадр создания отправлен, а результат ещё не получен.
+    creation_pending: bool,
+    /// Когда перестать ждать результат создания.
+    creation_deadline: Option<Instant>,
+    /// Способ отправки кадра создания персонажа.
+    create_mode: CreateMode,
+    /// Создание, ожидающее таблицу классов (`0x17`) в режиме
+    /// [`CreateMode::Client`]. Пока таблицы нет, запрос `NewCharacter` (`0x0E`)
+    /// повторяется, а кадр `0x0B` не отправляется.
+    pending_creation: Option<PendingCreation>,
     seq: u32,
     buffer: Vec<u8>,
     closing: bool,
+}
+
+/// Параметры создания персонажа, ожидающего таблицу классов.
+#[derive(Debug, Clone)]
+struct PendingCreation {
+    name: String,
+    race: u32,
+    sex: u32,
+    class_id: u32,
+    hair_style: u32,
+    hair_color: u32,
+    face: u32,
+    /// Сколько раз уже отправлен запрос `NewCharacter` (`0x0E`).
+    attempts: u8,
+    /// Когда повторить запрос, если таблица всё ещё не пришла.
+    due: Instant,
 }
 
 impl Runtime {
@@ -361,6 +466,28 @@ impl Runtime {
             let actions = machine.tick(now);
             self.apply_actions(actions);
         }
+        self.retry_pending_creation(now);
+        self.expire_creation(now);
+    }
+
+    /// Создание без ответа сервера не должно оставлять приложение в вечном
+    /// ожидании: исход неизвестен, поэтому сообщаем об этом и снимаем флаг.
+    fn expire_creation(&mut self, now: Instant) {
+        let Some(deadline) = self.creation_deadline else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.cancel_creation_pending();
+        self.publish_error(
+            Status::NotReady,
+            format!(
+                "сервер не ответил на создание персонажа за {} с; \
+                 исход неизвестен, проверьте список персонажей",
+                CREATION_RESULT_TIMEOUT.as_secs(),
+            ),
+        );
     }
 
     fn handle_frame(&mut self, frame: &[u8]) {
@@ -464,6 +591,10 @@ impl Runtime {
                     self.world.set_own(*object_id, name);
                     self.shared.set_character(name);
                 }
+                self.publish_login_event(&event);
+                if matches!(event, LoginEvent::CharTemplates { .. }) {
+                    self.resolve_pending_creation();
+                }
                 let now = Instant::now();
                 let actions = self
                     .machine
@@ -475,8 +606,12 @@ impl Runtime {
             StreamKind::Game => {
                 let event = match decode_game(raw) {
                     Ok(ServerEvent::Login(event)) => {
-                        // Список персонажей сервер присылает по игровому
-                        // соединению: это шаг входа, а не событие мира.
+                        // Список персонажей и ответы создания сервер присылает
+                        // по игровому соединению: это шаги входа, не событие мира.
+                        self.publish_login_event(&event);
+                        if matches!(event, LoginEvent::CharTemplates { .. }) {
+                            self.resolve_pending_creation();
+                        }
                         let now = Instant::now();
                         let actions = self
                             .machine
@@ -519,6 +654,7 @@ impl Runtime {
                 if let Some(forward) = applied.forward {
                     self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
+                        revision: self.world.revision,
                         event: SessionEvent::World(forward),
                     });
                 }
@@ -550,6 +686,8 @@ impl Runtime {
                     ip,
                     port,
                 } => {
+                    // Фактически выбранный мир: его подтверждает сам сервер.
+                    self.shared.set_server_id(server_id);
                     let message = Message::ServerLogin {
                         server_id,
                         ip,
@@ -583,6 +721,7 @@ impl Runtime {
                     }
                     self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
+                        revision: self.world.revision,
                         event,
                     });
                 }
@@ -603,9 +742,74 @@ impl Runtime {
         }
     }
 
+    /// Публикует внешнему приложению событие шага входа: список персонажей,
+    /// таблицу классов и результат создания. Остальные шаги входа наружу не
+    /// выходят. Таблица классов запоминается: по ней агент в режиме
+    /// [`CreateMode::Client`] заполняет характеристики в кадре `0x0B`.
+    fn publish_login_event(&mut self, event: &LoginEvent) {
+        let session_event = match event {
+            LoginEvent::CharacterSelection { characters } => {
+                self.characters = characters
+                    .iter()
+                    .map(|character| CharacterEntry {
+                        slot: character.slot,
+                        name: character.name.clone(),
+                        object_id: character.object_id,
+                    })
+                    .collect();
+                self.characters_ready = true;
+                SessionEvent::CharacterList {
+                    characters: self.characters.clone(),
+                }
+            }
+            LoginEvent::CharTemplates { templates } => {
+                self.templates = templates.clone();
+                SessionEvent::CharacterTemplates {
+                    templates: templates
+                        .iter()
+                        .copied()
+                        .map(CharacterTemplate::from)
+                        .collect(),
+                }
+            }
+            LoginEvent::CharCreateOk => {
+                self.finish_creation(CharacterCreationResult { ok: true, reason: 0 });
+                SessionEvent::CharacterCreated {
+                    ok: true,
+                    reason: 0,
+                }
+            }
+            LoginEvent::CharCreateFail { reason } => {
+                self.finish_creation(CharacterCreationResult {
+                    ok: false,
+                    reason: *reason,
+                });
+                SessionEvent::CharacterCreated {
+                    ok: false,
+                    reason: *reason,
+                }
+            }
+            _ => return,
+        };
+        self.bus.publish(&ControlMessage::SessionEvent {
+            session_id: self.session_id,
+            revision: self.world.revision,
+            event: session_event,
+        });
+    }
+
+    /// Запоминает исход создания: он нужен приложению, если событие
+    /// `CharacterCreated` было потеряно вместе с управляющим каналом.
+    fn finish_creation(&mut self, result: CharacterCreationResult) {
+        self.creation = Some(result);
+        self.creation_pending = false;
+        self.creation_deadline = None;
+    }
+
     fn publish_phase(&self, phase: SessionPhase, reason: u32) {
         self.bus.publish(&ControlMessage::SessionEvent {
             session_id: self.session_id,
+            revision: self.world.revision,
             event: SessionEvent::PhaseChanged {
                 phase: phase as u8,
                 reason,
@@ -614,8 +818,10 @@ impl Runtime {
     }
 
     fn publish_error(&self, status: Status, message: String) {
+        diag::log_error(&self.log_dir, self.session_id, status, &message);
         self.bus.publish(&ControlMessage::SessionEvent {
             session_id: self.session_id,
+            revision: self.world.revision,
             event: SessionEvent::Error {
                 code: status as u32,
                 message,
@@ -674,6 +880,7 @@ impl Runtime {
                     return false;
                 }
                 self.shared.set_account(&request.user);
+                self.shared.set_server_id(u32::from(request.server_id));
                 let mut machine = LoginMachine::new(request, Instant::now());
                 let actions = machine.start(Instant::now());
                 self.machine = Some(machine);
@@ -681,9 +888,27 @@ impl Runtime {
                 let _ = reply.send(Outcome::ok());
                 false
             }
-            SessionRequest::QueryWorld { reply } => {
+            SessionRequest::QueryWorld { subscriber, seq } => {
+                // Снимок идёт через шину в том же порядке, что и события:
+                // приложение не увидит состояние новее последующих изменений.
                 let snapshot = self.world.snapshot(tick_ms());
-                let _ = reply.send(snapshot);
+                self.bus.publish_to(
+                    subscriber,
+                    seq,
+                    &ControlMessage::WorldSnapshot {
+                        session_id: self.session_id,
+                        snapshot,
+                    },
+                );
+                false
+            }
+            SessionRequest::QueryCharacters { reply } => {
+                let _ = reply.send(CharacterState {
+                    characters: self.characters.clone(),
+                    list_ready: self.characters_ready,
+                    creation: self.creation,
+                    creation_pending: self.creation_pending,
+                });
                 false
             }
             SessionRequest::Close { reply } => {
@@ -765,6 +990,20 @@ impl Runtime {
             ),
             Command::UseItem { object_id } => self.send_game(client::use_item(object_id)),
             Command::RequestItemList => self.send_game(client::request_item_list()),
+            Command::CreateCharacter {
+                name,
+                race,
+                sex,
+                class_id,
+                hair_style,
+                hair_color,
+                face,
+            } => self.create_character(name, race, sex, class_id, hair_style, hair_color, face),
+            Command::SelectCharacter { slot } => {
+                // Выбор персонажа принимает сервер кадром `CharacterSelected`
+                // (`0x15`); локальная модель не должна опережать его.
+                self.send_game(client::char_selected(slot))
+            }
             Command::Raw { stream, frame } => {
                 let stream = match stream {
                     1 => StreamKind::Login,
@@ -795,6 +1034,206 @@ impl Runtime {
         }
     }
 
+    /// Отправляет кадр создания персонажа (`0x0B`).
+    ///
+    /// В режиме [`CreateMode::Client`] сначала запрашивает таблицу классов
+    /// `NewCharacter` (`0x0E`); характеристики берутся из ответа `0x17` по паре
+    /// `(race, class_id)`. Если таблицы для этого класса нет, команда
+    /// отклоняется `INVALID_REQUEST`: приложение должно скорректировать
+    /// параметры. В режиме [`CreateMode::Direct`] кадр уходит сразу с нулевыми
+    /// характеристиками.
+    #[allow(clippy::too_many_arguments)]
+    fn create_character(
+        &mut self,
+        name: String,
+        race: u32,
+        sex: u32,
+        class_id: u32,
+        hair_style: u32,
+        hair_color: u32,
+        face: u32,
+    ) -> Outcome {
+        if self.create_mode == CreateMode::Direct {
+            return self.send_create_frame(
+                name,
+                race,
+                sex,
+                class_id,
+                hair_style,
+                hair_color,
+                face,
+                None,
+            );
+        }
+        if let Some(template) = self.find_template(race, class_id) {
+            return self.send_create_frame(
+                name,
+                race,
+                sex,
+                class_id,
+                hair_style,
+                hair_color,
+                face,
+                Some(template),
+            );
+        }
+        // Таблица уже известна, но нужного класса в ней нет: повторный запрос
+        // ничего не изменит, отвечаем сразу, чтобы приложение исправило
+        // параметры.
+        if !self.templates.is_empty() {
+            return Outcome::error(
+                Status::InvalidRequest,
+                format!(
+                    "класс {class_id} (раса {race}) отсутствует в таблице сервера; \
+                     уточните расу и класс",
+                ),
+            );
+        }
+        // Таблицы ещё нет: запрашиваем `0x0E` и ждём `0x17`.
+        let pending = PendingCreation {
+            name,
+            race,
+            sex,
+            class_id,
+            hair_style,
+            hair_color,
+            face,
+            attempts: 1,
+            due: Instant::now() + CREATION_TEMPLATE_RETRY,
+        };
+        self.pending_creation = Some(pending);
+        self.mark_creation_pending();
+        let outcome = self.send_game(client::request_new_character());
+        if !outcome.is_ok() {
+            self.cancel_creation_pending();
+        }
+        outcome
+    }
+
+    /// Создание принято: приложение увидит его «в процессе», даже если
+    /// управляющий канал оборвётся до ответа сервера.
+    fn mark_creation_pending(&mut self) {
+        self.creation_pending = true;
+        self.creation_deadline = Some(Instant::now() + CREATION_RESULT_TIMEOUT);
+    }
+
+    fn cancel_creation_pending(&mut self) {
+        self.creation_pending = false;
+        self.creation_deadline = None;
+    }
+
+    /// Ищет характеристики класса в последней таблице `0x17`.
+    fn find_template(&self, race: u32, class_id: u32) -> Option<CharTemplate> {
+        class_template_for(&self.templates, race, class_id)
+    }
+
+    /// Продолжает создание, ожидавшее таблицу классов.
+    ///
+    /// Вызывается на каждый кадр `0x17`: если в таблице есть нужный класс,
+    /// отправляет `0x0B` с его характеристиками. Если класса нет — завершает
+    /// ожидание с ошибкой `INVALID_REQUEST`, чтобы приложение исправило
+    /// параметры. По истечении паузы запрос `0x0E` повторяется.
+    fn resolve_pending_creation(&mut self) {
+        let Some(pending) = self.pending_creation.as_ref() else {
+            return;
+        };
+        let race = pending.race;
+        let class_id = pending.class_id;
+        if let Some(template) = self.find_template(race, class_id) {
+            let pending = self.pending_creation.take().expect("ожидание проверено");
+            self.send_create_frame(
+                pending.name,
+                pending.race,
+                pending.sex,
+                pending.class_id,
+                pending.hair_style,
+                pending.hair_color,
+                pending.face,
+                Some(template),
+            );
+        } else {
+            self.pending_creation = None;
+            self.cancel_creation_pending();
+            self.publish_error(
+                Status::InvalidRequest,
+                format!(
+                    "класс {class_id} (раса {race}) отсутствует в таблице сервера; \
+                     уточните расу и класс",
+                ),
+            );
+        }
+    }
+
+    /// Повторяет запрос `NewCharacter`, если таблица классов задерживается.
+    fn retry_pending_creation(&mut self, now: Instant) {
+        let Some(pending) = self.pending_creation.as_mut() else {
+            return;
+        };
+        if now < pending.due {
+            return;
+        }
+        if pending.attempts >= CREATION_TEMPLATE_MAX_ATTEMPTS {
+            let pending = self.pending_creation.take().expect("ожидание проверено");
+            self.cancel_creation_pending();
+            self.publish_error(
+                Status::NotReady,
+                format!(
+                    "сервер не прислал таблицу классов за {} попыток создания {:?}",
+                    CREATION_TEMPLATE_MAX_ATTEMPTS, pending.name,
+                ),
+            );
+            return;
+        }
+        pending.attempts += 1;
+        pending.due = now + CREATION_TEMPLATE_RETRY;
+        let _ = self.send_game(client::request_new_character());
+    }
+
+    /// Собирает и отправляет `0x0B`; характеристики берёт из шаблона, иначе нули.
+    #[allow(clippy::too_many_arguments)]
+    fn send_create_frame(
+        &mut self,
+        name: String,
+        race: u32,
+        sex: u32,
+        class_id: u32,
+        hair_style: u32,
+        hair_color: u32,
+        face: u32,
+        template: Option<CharTemplate>,
+    ) -> Outcome {
+        let stats = template.unwrap_or(CharTemplate {
+            race,
+            class_id,
+            str: 0,
+            dex: 0,
+            con: 0,
+            int: 0,
+            wit: 0,
+            men: 0,
+        });
+        let creation = ghostline_l2::client::CharacterCreation {
+            name: name.as_str(),
+            race,
+            sex,
+            class_id,
+            int: stats.int,
+            str: stats.str,
+            con: stats.con,
+            men: stats.men,
+            dex: stats.dex,
+            wit: stats.wit,
+            hair_style,
+            hair_color,
+            face,
+        };
+        let outcome = self.send_game(ghostline_l2::client::create_character(&creation));
+        if outcome.is_ok() {
+            self.mark_creation_pending();
+        }
+        outcome
+    }
+
     fn send_game(&mut self, frame: Result<Vec<u8>, ghostline_l2::DecodeError>) -> Outcome {
         match frame {
             Ok(frame) => match self.send_game_frame(frame) {
@@ -812,4 +1251,61 @@ pub fn tick_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+/// Находит характеристики класса по паре `(race, class_id)` в таблице `0x17`.
+///
+/// Проверяются оба поля: одну и ту же расу могут иметь разные классы, а один
+/// идентификатор класса — разные расы.
+fn class_template_for(
+    templates: &[CharTemplate],
+    race: u32,
+    class_id: u32,
+) -> Option<CharTemplate> {
+    templates
+        .iter()
+        .copied()
+        .find(|template| template.race == race && template.class_id == class_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(race: u32, class_id: u32, stats: [u32; 6]) -> CharTemplate {
+        let [str, dex, con, int, wit, men] = stats;
+        CharTemplate {
+            race,
+            class_id,
+            str,
+            dex,
+            con,
+            int,
+            wit,
+            men,
+        }
+    }
+
+    #[test]
+    fn class_template_matches_race_and_class_together() {
+        let templates = vec![
+            template(4, 53, [39, 29, 45, 20, 10, 27]),
+            template(0, 53, [1, 2, 3, 4, 5, 6]),
+            template(4, 54, [7, 8, 9, 10, 11, 12]),
+        ];
+        let found = class_template_for(&templates, 4, 53).expect("шаблон найден");
+        assert_eq!(found.str, 39);
+        assert_eq!(found.wit, 10);
+        // Класс 53 есть только у расы 4: другая раса не подходит.
+        assert!(class_template_for(&templates, 2, 53).is_none());
+        // Раса 4 есть, но класса 99 в таблице нет.
+        assert!(class_template_for(&templates, 4, 99).is_none());
+        // Тот же класс у расы 0 даёт свои характеристики, а не раса 4.
+        assert_eq!(class_template_for(&templates, 0, 53).unwrap().str, 1);
+    }
+
+    #[test]
+    fn missing_template_is_none() {
+        assert!(class_template_for(&[], 4, 53).is_none());
+    }
 }

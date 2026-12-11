@@ -6,13 +6,17 @@
 //! приложений могут управлять одними и теми же сессиями и получать одни и те
 //! же события.
 
-use crate::client::{Outcome, SessionConfig, SessionRequest, SessionShared, start_session};
-use crate::event::EventBus;
+use crate::client::{
+    CreateMode, Outcome, SessionConfig, SessionRequest, SessionShared, start_session,
+};
+use crate::diag;
+use crate::event::{BusMessage, EventBus};
 use crate::tools::Tools;
 use ghostline_proto::control::{
-    AGENT_CAP_COMMANDS, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SNAPSHOT,
-    AGENT_CAP_WORLD_EVENTS, ControlHeader, ControlMessage, LaunchSettings, LoginRequest,
-    SessionEvent, SessionSummary, Status,
+    AGENT_CAP_CHARACTER_STATE, AGENT_CAP_COMMANDS, AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_LAUNCH,
+    AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
+    AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage, LaunchSettings,
+    LoginRequest, SessionEvent, SessionSummary, Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -31,6 +35,8 @@ pub struct AgentConfig {
     pub log_dir: PathBuf,
     pub backend: u32,
     pub pipe_name: String,
+    /// Способ отправки кадра создания персонажа по умолчанию.
+    pub create_mode: CreateMode,
 }
 
 impl AgentConfig {
@@ -41,6 +47,9 @@ impl AgentConfig {
             | AGENT_CAP_WORLD_EVENTS
             | AGENT_CAP_SNAPSHOT
             | AGENT_CAP_RELOGIN
+            | AGENT_CAP_CREATE_CHARACTER
+            | AGENT_CAP_CHARACTER_STATE
+            | AGENT_CAP_SERVER_LIST
     }
 }
 
@@ -112,6 +121,7 @@ impl Agent {
             tools: self.config.tools.clone(),
             log_dir,
             backend,
+            create_mode: self.config.create_mode,
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let tx = start_session(
@@ -271,38 +281,79 @@ impl Agent {
         }
     }
 
-    pub fn query_world(&self, session_id: u32) -> ControlMessage {
+    /// Ставит запрос мира в очередь сессии.
+    ///
+    /// Снимок не возвращается напрямую: сессия публикует его через шину в
+    /// упорядоченный поток событий этого соединения (барьер доставки).
+    /// `None` означает, что ответ придёт шиной; `Some` — немедленная ошибка.
+    pub fn query_world(
+        &self,
+        session_id: u32,
+        subscriber: u64,
+        seq: u32,
+    ) -> Option<ControlMessage> {
         let entry = {
             let sessions = self.sessions.lock().expect("сессии");
             sessions.get(&session_id).map(|entry| entry.tx.clone())
         };
         let Some(tx) = entry else {
-            return ControlMessage::Error {
+            return Some(ControlMessage::Error {
                 code: Status::UnknownSession as u32,
-                related_seq: 0,
+                related_seq: seq,
+                message: format!("сессия {session_id} не найдена"),
+            });
+        };
+        if tx
+            .send(SessionRequest::QueryWorld { subscriber, seq })
+            .is_err()
+        {
+            return Some(ControlMessage::Error {
+                code: Status::NotReady as u32,
+                related_seq: seq,
+                message: "поток сессии завершился".to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Возвращает восстановимое состояние списка персонажей сессии.
+    pub fn query_characters(&self, session_id: u32) -> ControlMessage {
+        let entry = {
+            let sessions = self.sessions.lock().expect("сессии");
+            sessions.get(&session_id).map(|entry| entry.tx.clone())
+        };
+        let Some(tx) = entry else {
+            return ControlMessage::CharactersAck {
+                session_id,
+                status: Status::UnknownSession as u32,
+                state: CharacterState::default(),
                 message: format!("сессия {session_id} не найдена"),
             };
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx
-            .send(SessionRequest::QueryWorld { reply: reply_tx })
+            .send(SessionRequest::QueryCharacters { reply: reply_tx })
             .is_err()
         {
-            return ControlMessage::Error {
-                code: Status::NotReady as u32,
-                related_seq: 0,
+            return ControlMessage::CharactersAck {
+                session_id,
+                status: Status::NotReady as u32,
+                state: CharacterState::default(),
                 message: "поток сессии завершился".to_owned(),
             };
         }
         match reply_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(snapshot) => ControlMessage::WorldSnapshot {
+            Ok(state) => ControlMessage::CharactersAck {
                 session_id,
-                snapshot,
+                status: Status::Ok as u32,
+                state,
+                message: String::new(),
             },
-            Err(_) => ControlMessage::Error {
-                code: Status::Busy as u32,
-                related_seq: 0,
-                message: "сессия не ответила на запрос мира".to_owned(),
+            Err(_) => ControlMessage::CharactersAck {
+                session_id,
+                status: Status::Busy as u32,
+                state: CharacterState::default(),
+                message: "сессия не ответила на запрос персонажей".to_owned(),
             },
         }
     }
@@ -315,6 +366,7 @@ impl Agent {
                 session_id: *id,
                 pid: entry.shared.pid(),
                 phase: entry.shared.phase() as u8,
+                server_id: entry.shared.server_id(),
                 character_name: entry.shared.character(),
                 account: entry.shared.account(),
             })
@@ -367,13 +419,82 @@ impl Agent {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    pub fn subscribe(&self) -> std::sync::mpsc::Receiver<ControlMessage> {
+    pub fn subscribe(&self) -> (u64, std::sync::mpsc::Receiver<BusMessage>) {
         self.bus.subscribe()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn publish(&self, message: &ControlMessage) {
         self.bus.publish(message);
+    }
+}
+
+/// Пауза между проверками доступных байтов канала.
+///
+/// Синхронные чтение и запись одного файлового объекта в Windows
+/// сериализуются: `ReadFile`, ожидающий следующий запрос, блокирует
+/// `WriteFile` с ответом. Поэтому читатель не держит ожидающее чтение, а
+/// спрашивает, сколько байтов уже пришло. Задержка ограничивает отзывчивость
+/// ответа и не влияет на корректность.
+#[cfg(windows)]
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Читающее представление управляющего канала без ожидающего чтения.
+///
+/// На Windows [`Read`] сначала проверяет `PeekNamedPipe` и читает только
+/// доступные байты. На остальных платформах управляющий канал недоступен, и
+/// поведение остаётся обычным.
+struct ControlPipeReader {
+    pipe: std::fs::File,
+}
+
+impl Read for ControlPipeReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(not(windows))]
+        {
+            return self.pipe.read(buffer);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use winapi::um::namedpipeapi::PeekNamedPipe;
+            use winapi::um::winnt::HANDLE;
+
+            /// Канал закрыт или ещё не подключён: для читателя это конец.
+            const ERROR_BROKEN_PIPE: i32 = 109;
+            const ERROR_NO_DATA: i32 = 232;
+            const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+            loop {
+                let mut available = 0_u32;
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.pipe.as_raw_handle() as HANDLE,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let error = io::Error::last_os_error();
+                    let closed = matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+                    );
+                    return if closed { Ok(0) } else { Err(error) };
+                }
+                if available > 0 {
+                    let want = buffer.len().min(available as usize);
+                    return self.pipe.read(&mut buffer[..want]);
+                }
+                std::thread::sleep(PIPE_POLL_INTERVAL);
+            }
+        }
     }
 }
 
@@ -404,7 +525,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     let (out_tx, out_rx) = mpsc::sync_channel::<(u32, ControlMessage)>(OUT_QUEUE);
     let alive = Arc::new(AtomicBool::new(true));
     let mut reader = match pipe.try_clone() {
-        Ok(file) => file,
+        Ok(pipe) => ControlPipeReader { pipe },
         Err(_) => return,
     };
 
@@ -412,7 +533,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     let mut writer_pipe = pipe;
     std::thread::spawn(move || {
         while let Ok((seq, message)) = out_rx.recv() {
-            let Ok(frame) = message.encode_frame(0, seq) else {
+            let Ok(frame) = message.with_error_code().encode_frame(0, seq) else {
                 continue;
             };
             if writer_pipe.write_all(&frame).is_err() {
@@ -423,31 +544,47 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
         writer_alive.store(false, Ordering::Relaxed);
     });
 
-    let events = agent.subscribe();
+    let (subscriber, events) = agent.subscribe();
     let forward_tx = out_tx.clone();
     let forward_alive = alive.clone();
+    let forward_log = agent.config().log_dir.clone();
     std::thread::spawn(move || {
         // Потерянные при переполнении события нельзя скрывать: приложение
         // должно узнать, что модель мира устарела, и обновить её запросом.
-        let mut dropped: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut dropped: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
         while forward_alive.load(Ordering::Relaxed) {
             match events.recv_timeout(Duration::from_millis(100)) {
-                Ok(message) => {
+                Ok((seq, message)) => {
                     // События самостоятельны: `seq = 0`, различать их нужно по
-                    // `SessionEvent` и `session_id`.
-                    match forward_tx.try_send((0, message)) {
+                    // `SessionEvent` и `session_id`. Снимок мира несёт `seq`
+                    // запроса, поэтому приходит в общем потоке и не теряется.
+                    match forward_tx.try_send((seq, message)) {
                         Ok(()) => {}
-                        Err(mpsc::TrySendError::Full(message)) => {
-                            if let ControlMessage::SessionEvent { session_id, .. } = &message.1 {
-                                *dropped.entry(*session_id).or_insert(0) += 1;
+                        Err(mpsc::TrySendError::Full((seq, message))) => {
+                            if matches!(message, ControlMessage::WorldSnapshot { .. }) {
+                                if forward_tx.send((seq, message)).is_err() {
+                                    break;
+                                }
+                            } else {
+                                if let ControlMessage::SessionEvent {
+                                    session_id,
+                                    revision,
+                                    ..
+                                } = &message
+                                {
+                                    let entry = dropped.entry(*session_id).or_insert((0, 0));
+                                    entry.0 += 1;
+                                    entry.1 = entry.1.max(*revision);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
-                    for (session_id, count) in std::mem::take(&mut dropped) {
+                    for (session_id, (count, revision)) in std::mem::take(&mut dropped) {
                         let warning = ControlMessage::SessionEvent {
                             session_id,
+                            revision,
                             event: SessionEvent::Error {
                                 code: Status::Busy as u32,
                                 message: format!(
@@ -456,6 +593,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                                 ),
                             },
                         };
+                        diag::log_message(&forward_log, session_id, &warning);
                         let _ = forward_tx.try_send((0, warning));
                     }
                 }
@@ -470,34 +608,40 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             Ok(frame) => frame,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => {
-                let _ = out_tx.send((
-                    0,
-                    ControlMessage::Error {
-                        code: Status::InvalidRequest as u32,
-                        related_seq: 0,
-                        message: format!("кадр управления не прочитан: {error}"),
-                    },
-                ));
+                let reply = ControlMessage::Error {
+                    code: Status::InvalidRequest as u32,
+                    related_seq: 0,
+                    message: format!("кадр управления не прочитан: {error}"),
+                };
+                diag::log_message(&agent.config().log_dir, reply.session_id(), &reply);
+                let _ = out_tx.send((0, reply));
                 break;
             }
         };
         let (header, message) = match ControlMessage::decode_frame(&frame) {
             Ok(decoded) => decoded,
             Err(error) => {
-                let _ = out_tx.send((
-                    0,
-                    ControlMessage::Error {
-                        code: Status::InvalidRequest as u32,
-                        related_seq: 0,
-                        message: error.to_string(),
-                    },
-                ));
+                let reply = ControlMessage::Error {
+                    code: Status::InvalidRequest as u32,
+                    related_seq: 0,
+                    message: error.to_string(),
+                };
+                diag::log_message(&agent.config().log_dir, reply.session_id(), &reply);
+                let _ = out_tx.send((0, reply));
                 continue;
             }
         };
-        let reply = dispatch(&agent, message);
-        if out_tx.send((header.seq, reply)).is_err() {
-            break;
+        let request_session = message.session_id();
+        let reply = dispatch(&agent, subscriber, header.seq, message);
+        if let Some(reply) = reply {
+            let scope = match reply.session_id() {
+                0 => request_session,
+                session_id => session_id,
+            };
+            diag::log_message(&agent.config().log_dir, scope, &reply);
+            if out_tx.send((header.seq, reply)).is_err() {
+                break;
+            }
         }
     }
 
@@ -505,21 +649,26 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn dispatch(agent: &Arc<Agent>, message: ControlMessage) -> ControlMessage {
-    match message {
+fn dispatch(
+    agent: &Arc<Agent>,
+    subscriber: u64,
+    seq: u32,
+    message: ControlMessage,
+) -> Option<ControlMessage> {
+    Some(match message {
         ControlMessage::Hello {
             client_protocol, ..
         } => {
             let capabilities = AgentConfig::capabilities();
             if client_protocol != CONTROL_VERSION {
-                return ControlMessage::Error {
+                return Some(ControlMessage::Error {
                     code: Status::InvalidRequest as u32,
                     related_seq: 0,
                     message: format!(
                         "версия управляющего протокола {client_protocol} не поддерживается \
                          (нужна {CONTROL_VERSION})"
                     ),
-                };
+                });
             }
             ControlMessage::HelloAck {
                 protocol: CONTROL_VERSION,
@@ -550,7 +699,10 @@ fn dispatch(agent: &Arc<Agent>, message: ControlMessage) -> ControlMessage {
             command,
         } => agent.command(session_id, command_id, command),
         ControlMessage::ListSessions => agent.list(),
-        ControlMessage::QueryWorld { session_id } => agent.query_world(session_id),
+        ControlMessage::QueryWorld { session_id } => {
+            return agent.query_world(session_id, subscriber, seq);
+        }
+        ControlMessage::QueryCharacters { session_id } => agent.query_characters(session_id),
         other => {
             let error = ControlMessage::Error {
                 code: Status::InvalidRequest as u32,
@@ -560,7 +712,7 @@ fn dispatch(agent: &Arc<Agent>, message: ControlMessage) -> ControlMessage {
             agent.publish(&error);
             error
         }
-    }
+    })
 }
 
 /// Запускает управляющий сервер и не возвращает управление.
@@ -675,17 +827,20 @@ mod tests {
             log_dir: std::env::temp_dir(),
             backend: 0,
             pipe_name: r"\\.\pipe\ghostline-test".to_owned(),
+            create_mode: CreateMode::Client,
         };
         let agent = Agent::new(config);
         let reply = dispatch(
             &agent,
+            1,
+            0,
             ControlMessage::Hello {
                 client_protocol: 99,
                 client_abi: 1,
                 client_flags: 0,
             },
         );
-        assert!(matches!(reply, ControlMessage::Error { .. }));
+        assert!(matches!(reply, Some(ControlMessage::Error { .. })));
     }
 
     #[test]
@@ -696,10 +851,13 @@ mod tests {
             log_dir: std::env::temp_dir(),
             backend: 1,
             pipe_name: r"\\.\pipe\ghostline-test".to_owned(),
+            create_mode: CreateMode::Client,
         };
         let agent = Agent::new(config);
         let reply = dispatch(
             &agent,
+            1,
+            0,
             ControlMessage::LaunchClient {
                 settings: LaunchSettings {
                     game_path: std::env::temp_dir().display().to_string(),
@@ -709,9 +867,9 @@ mod tests {
             },
         );
         match reply {
-            ControlMessage::LaunchAck {
+            Some(ControlMessage::LaunchAck {
                 session_id, status, ..
-            } => {
+            }) => {
                 assert_eq!(session_id, 0);
                 assert_eq!(status, Status::InvalidRequest as u32);
             }
@@ -721,5 +879,48 @@ mod tests {
             ControlMessage::ListSessionsAck { sessions } => assert!(sessions.is_empty()),
             other => panic!("ожидался список сессий, получено {other:?}"),
         }
+    }
+
+    /// `REQUIREMENT-DIAG-01`: код в кадре и код в журнале — один и тот же, а
+    /// текст кадра начинается с постоянного кода.
+    #[test]
+    fn error_frame_and_log_share_the_code() {
+        let log_dir = std::env::temp_dir().join(format!(
+            "ghostline-diag-frame-{}-{}",
+            std::process::id(),
+            crate::client::tick_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&log_dir);
+        std::fs::create_dir_all(&log_dir).expect("каталог журнала");
+
+        let reply = ControlMessage::CommandAck {
+            session_id: 5,
+            command_id: 7,
+            status: Status::NotReady as u32,
+            message: "сессия занята".to_owned(),
+        };
+        diag::log_message(&log_dir, reply.session_id(), &reply);
+
+        let frame = reply
+            .with_error_code()
+            .encode_frame(0, 3)
+            .expect("кадр ответа");
+        let (_, decoded) = ControlMessage::decode_frame(&frame).expect("кадр разобран");
+        let ControlMessage::CommandAck {
+            status, message, ..
+        } = decoded
+        else {
+            panic!("ожидался CommandAck");
+        };
+        let code = Status::from_u32(status)
+            .and_then(Status::error_code)
+            .expect("постоянный код");
+        assert_eq!(code, "ERR-GL-102");
+        assert_eq!(message, "ERR-GL-102 — сессия занята");
+
+        let log = std::fs::read_to_string(log_dir.join("ghostline-agent.log")).expect("журнал");
+        assert!(log.contains(code), "в журнале нет {code}: {log}");
+        assert!(log.contains("session=5"), "в журнале нет сессии: {log}");
+        let _ = std::fs::remove_dir_all(&log_dir);
     }
 }

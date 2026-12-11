@@ -13,3 +13,15 @@
 | ID | Инвариант |
 |---|---|
 | [INV-GL-41](#inv-gl-41) | Спецификация [`docs/ghostline/04-ipc-v1.md`](../../../docs/ghostline/04-ipc-v1.md) и кодек не расходятся: `cargo test -p ghostline-proto` проверяет в документе magic, версии, имя канала, все типы сообщений, флаги пакета, маску способностей, стадии сессии и коды ошибок. Изменение контракта без правки документа или документа без кодека роняет тест. |
+
+## INV-GL-60
+
+| ID | Инвариант |
+|---|---|
+| [INV-GL-60](#inv-gl-60) | Управляющий протокол `docs/external/03-control-protocol.md` согласован с кодеком вручную: команды `CreateCharacter` (создание персонажа `0x0B`) и `SelectCharacter` (выбор персонажа `0x0D`), события `CharacterList`/`CharacterCreated`/`CharacterTemplates`/`Servers`, запрос состояния `QueryCharacters`/`CharactersAck`, типы `CharacterEntry`/`CharacterTemplate`/`CharacterState`/`CharacterCreationResult`/`ServerEntry`, поле `revision` у `SessionEvent` и `WorldSnapshot`, поле `server_id` у `SessionSummary` и способности `AGENT_CAP_CREATE_CHARACTER` (`0x0040`), `AGENT_CAP_CHARACTER_STATE` (`0x0080`), `AGENT_CAP_SERVER_LIST` (`0x0100`) описаны в документе и кодируются `control.rs`. Круговая проверка сериализации покрывает новый вид команды, события и способность; автоматической сверки документа с кодеком для внешнего протокола нет. |
+
+## INV-GL-65
+
+| ID | Инвариант |
+|---|---|
+| [INV-GL-65](#inv-gl-65) | Коды результата управляющего протокола постоянны: каждому варианту `Status`, кроме `Ok`, сопоставлен уникальный код `ERR-GL-101`–`ERR-GL-107`, а `Status::from_u32(status as u32)` возвращает тот же вариант. При отправке `ControlMessage::with_error_code` подставляет в текст код из числового поля ровно один раз, поэтому кадр и журнал называют ошибку одинаково, а повторный вызов текст не меняет. Все коды описаны в `docs/ghostline/04-ipc-v1.md` §5.1, и `contract_doc_covers_codec_constants` проверяет их наличие в документе. |
