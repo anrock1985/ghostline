@@ -19,7 +19,7 @@
 Из повышенного процесса:
 
 ```text
-ghostline-agent.exe --pipe \\.\pipe\eidolon-agent --log-dir C:\eidolon\logs
+ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\myapp\logs
 ```
 
 | Аргумент | По умолчанию | Зачем |

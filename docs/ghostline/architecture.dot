@@ -6,7 +6,7 @@ digraph architecture {
   subgraph cluster_app {
     label="Внешнее приложение";
     fontsize=12; fontcolor="#33475b"; style="rounded,dashed"; color="#8ea3b8";
-    app [label="eidolon и аналоги\nпринимает решения", fillcolor="#e8f0fb"];
+    app [label="внешнее приложение\nпринимает решения", fillcolor="#e8f0fb"];
   }
 
   subgraph cluster_agent {

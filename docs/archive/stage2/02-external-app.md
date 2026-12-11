@@ -2,7 +2,7 @@
 
 <a id="интеграция-внешнего-приложения" name="интеграция-внешнего-приложения"></a>
 
-Руководство для разработчика внешнего приложения (например, бота `eidolon`):
+Руководство для разработчика внешнего приложения (например, бота):
 как запустить агент, подключиться к нему и выполнить типовой сценарий.
 Точный формат кадров — в [управляющем протоколе v1](../control-protocol-v1.md),
 устройство агента — в [техническом описании](01-agent.md).
@@ -24,7 +24,7 @@
 `ShellExecute` с `runas`.
 
 ```text
-ghostline-agent.exe --pipe \\.\pipe\eidolon-agent-<pid> --log-dir C:\eidolon\logs
+ghostline-agent.exe --pipe \\.\pipe\myapp-agent-<pid> --log-dir C:\myapp\logs
 ```
 
 | Аргумент | Значение по умолчанию | Зачем |
@@ -277,7 +277,7 @@ fn take_string(payload: &mut &[u8]) -> String {
 
 ```rust
 fn run() -> io::Result<()> {
-    let conn = Connection::connect(r"\\.\pipe\eidolon-agent-4242")?;
+    let conn = Connection::connect(r"\\.\pipe\myapp-agent-4242")?;
 
     let hello = conn.request(0x0001, &hello_payload())?;
     assert_eq!(hello.kind, 0x0002, "ожидался HelloAck");

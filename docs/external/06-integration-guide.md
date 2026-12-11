@@ -266,7 +266,7 @@ status = 0, session_id != 0, pid != 0
 
 ```rust
 fn run() -> io::Result<()> {
-    let connection = Connection::connect(r"\\.\pipe\eidolon-agent")?;
+    let connection = Connection::connect(r"\\.\pipe\myapp-agent")?;
 
     // 1. Рукопожатие.
     let ack = connection.request(0x0001, &hello_payload())?;

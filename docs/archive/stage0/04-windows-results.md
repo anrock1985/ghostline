@@ -29,7 +29,7 @@
 
 ### Клиент Interlude LS [x10], x86
 
-Оба журнала идентифицируют `E:\L2CAT\system\l2.exe` по SHA-256 `790D9068796714389D82A400D14D26DCB9E6ECDFC6C2B5EBA92EBD1A441B10EE`. Хеш совпал с [паспортом клиента](https://github.com/anrock1985/eidolon/blob/1d855bcccb7c1e86b0b0c62eb44a34bded2447d4/plans/ig-interlude/README.md#stand). Для каждой связки сохранены `debug.log`, снимок окна и текст с PID, HWND и меткой. Диапазоны RTT ниже относятся к сериям `repeat-1` и `repeat-2` по 100 снимков каждая.
+Оба журнала идентифицируют `E:\L2CAT\system\l2.exe` по SHA-256 `790D9068796714389D82A400D14D26DCB9E6ECDFC6C2B5EBA92EBD1A441B10EE`. Хеш совпал с паспортом клиента. Для каждой связки сохранены `debug.log`, снимок окна и текст с PID, HWND и меткой. Диапазоны RTT ниже относятся к сериям `repeat-1` и `repeat-2` по 100 снимков каждая.
 
 | Показатель | Go | Rust |
 |---|---:|---:|

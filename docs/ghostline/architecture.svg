@@ -11,8 +11,8 @@
 <polygon fill="white" stroke="none" points="-18,18 -18,-724.75 340.75,-724.75 340.75,18 -18,18"/>
 <g id="clust1" class="cluster">
 <title>cluster_app</title>
-<path fill="white" stroke="#8ea3b8" stroke-dasharray="5,2" d="M32.75,-626C32.75,-626 148.75,-626 148.75,-626 154.75,-626 160.75,-632 160.75,-638 160.75,-638 160.75,-686.75 160.75,-686.75 160.75,-692.75 154.75,-698.75 148.75,-698.75 148.75,-698.75 32.75,-698.75 32.75,-698.75 26.75,-698.75 20.75,-692.75 20.75,-686.75 20.75,-686.75 20.75,-638 20.75,-638 20.75,-632 26.75,-626 32.75,-626"/>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-683.35" font-family="Helvetica,sans-Serif" font-size="12.00" fill="#33475b">Внешнее приложение</text>
+<path fill="white" stroke="#8ea3b8" stroke-dasharray="5,2" d="M93.75,-626C93.75,-626 213.75,-626 213.75,-626 219.75,-626 225.75,-632 225.75,-638 225.75,-638 225.75,-686.75 225.75,-686.75 225.75,-692.75 219.75,-698.75 213.75,-698.75 213.75,-698.75 93.75,-698.75 93.75,-698.75 87.75,-698.75 81.75,-692.75 81.75,-686.75 81.75,-686.75 81.75,-638 81.75,-638 81.75,-632 87.75,-626 93.75,-626"/>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-683.35" font-family="Helvetica,sans-Serif" font-size="12.00" fill="#33475b">Внешнее приложение</text>
 </g>
 <g id="clust2" class="cluster">
 <title>cluster_agent</title>
@@ -27,38 +27,38 @@
 <!-- app -->
 <g id="node1" class="node">
 <title>app</title>
-<path fill="#e8f0fb" stroke="#4a5a6a" stroke-width="1.2" d="M138.88,-670C138.88,-670 42.62,-670 42.62,-670 36.62,-670 30.62,-664 30.62,-658 30.62,-658 30.62,-646 30.62,-646 30.62,-640 36.62,-634 42.62,-634 42.62,-634 138.88,-634 138.88,-634 144.88,-634 150.88,-640 150.88,-646 150.88,-646 150.88,-658 150.88,-658 150.88,-664 144.88,-670 138.88,-670"/>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-653.55" font-family="Helvetica,sans-Serif" font-size="11.00">eidolon и аналоги</text>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-641.55" font-family="Helvetica,sans-Serif" font-size="11.00">принимает решения</text>
+<path fill="#e8f0fb" stroke="#4a5a6a" stroke-width="1.2" d="M205.25,-670C205.25,-670 102.25,-670 102.25,-670 96.25,-670 90.25,-664 90.25,-658 90.25,-658 90.25,-646 90.25,-646 90.25,-640 96.25,-634 102.25,-634 102.25,-634 205.25,-634 205.25,-634 211.25,-634 217.25,-640 217.25,-646 217.25,-646 217.25,-658 217.25,-658 217.25,-664 211.25,-670 205.25,-670"/>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-653.55" font-family="Helvetica,sans-Serif" font-size="11.00">внешнее приложение</text>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-641.55" font-family="Helvetica,sans-Serif" font-size="11.00">принимает решения</text>
 </g>
 <!-- pipe_srv -->
 <g id="node2" class="node">
 <title>pipe_srv</title>
-<path fill="#f2f5f9" stroke="#4a5a6a" stroke-width="1.2" d="M141.12,-566C141.12,-566 40.38,-566 40.38,-566 34.38,-566 28.38,-560 28.38,-554 28.38,-554 28.38,-542 28.38,-542 28.38,-536 34.38,-530 40.38,-530 40.38,-530 141.12,-530 141.12,-530 147.12,-530 153.12,-536 153.12,-542 153.12,-542 153.12,-554 153.12,-554 153.12,-560 147.12,-566 141.12,-566"/>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-549.55" font-family="Helvetica,sans-Serif" font-size="11.00">управляющий канал</text>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-537.55" font-family="Helvetica,sans-Serif" font-size="11.00">\\.\pipe\ghostline&#45;agent</text>
+<path fill="#f2f5f9" stroke="#4a5a6a" stroke-width="1.2" d="M204.12,-566C204.12,-566 103.38,-566 103.38,-566 97.38,-566 91.38,-560 91.38,-554 91.38,-554 91.38,-542 91.38,-542 91.38,-536 97.38,-530 103.38,-530 103.38,-530 204.12,-530 204.12,-530 210.12,-530 216.12,-536 216.12,-542 216.12,-542 216.12,-554 216.12,-554 216.12,-560 210.12,-566 204.12,-566"/>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-549.55" font-family="Helvetica,sans-Serif" font-size="11.00">управляющий канал</text>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-537.55" font-family="Helvetica,sans-Serif" font-size="11.00">\\.\pipe\ghostline&#45;agent</text>
 </g>
 <!-- app&#45;&gt;pipe_srv -->
 <g id="edge1" class="edge">
 <title>app&#45;&gt;pipe_srv</title>
-<path fill="none" stroke="#4a5a6a" d="M90.75,-633.41C90.75,-633.41 90.75,-575.95 90.75,-575.95"/>
-<polygon fill="#4a5a6a" stroke="#4a5a6a" points="93.55,-575.95 90.75,-567.95 87.95,-575.95 93.55,-575.95"/>
-<text xml:space="preserve" text-anchor="middle" x="122.62" y="-604.5" font-family="Helvetica,sans-Serif" font-size="10.00">control 0x2502</text>
+<path fill="none" stroke="#4a5a6a" d="M153.75,-633.41C153.75,-633.41 153.75,-575.95 153.75,-575.95"/>
+<polygon fill="#4a5a6a" stroke="#4a5a6a" points="156.55,-575.95 153.75,-567.95 150.95,-575.95 156.55,-575.95"/>
+<text xml:space="preserve" text-anchor="middle" x="185.62" y="-604.5" font-family="Helvetica,sans-Serif" font-size="10.00">control 0x2502</text>
 </g>
 <!-- bus -->
 <g id="node3" class="node">
 <title>bus</title>
-<path fill="#f2f5f9" stroke="#4a5a6a" stroke-width="1.2" d="M123.88,-478.75C123.88,-478.75 57.63,-478.75 57.63,-478.75 51.62,-478.75 45.62,-472.75 45.62,-466.75 45.62,-466.75 45.62,-454.75 45.62,-454.75 45.62,-448.75 51.62,-442.75 57.62,-442.75 57.62,-442.75 123.88,-442.75 123.88,-442.75 129.88,-442.75 135.88,-448.75 135.88,-454.75 135.88,-454.75 135.88,-466.75 135.88,-466.75 135.88,-472.75 129.88,-478.75 123.88,-478.75"/>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-462.3" font-family="Helvetica,sans-Serif" font-size="11.00">шина событий</text>
-<text xml:space="preserve" text-anchor="middle" x="90.75" y="-450.3" font-family="Helvetica,sans-Serif" font-size="11.00">SessionEvent</text>
+<path fill="#f2f5f9" stroke="#4a5a6a" stroke-width="1.2" d="M186.88,-478.75C186.88,-478.75 120.62,-478.75 120.62,-478.75 114.62,-478.75 108.62,-472.75 108.62,-466.75 108.62,-466.75 108.62,-454.75 108.62,-454.75 108.62,-448.75 114.62,-442.75 120.62,-442.75 120.62,-442.75 186.88,-442.75 186.88,-442.75 192.88,-442.75 198.88,-448.75 198.88,-454.75 198.88,-454.75 198.88,-466.75 198.88,-466.75 198.88,-472.75 192.88,-478.75 186.88,-478.75"/>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-462.3" font-family="Helvetica,sans-Serif" font-size="11.00">шина событий</text>
+<text xml:space="preserve" text-anchor="middle" x="153.75" y="-450.3" font-family="Helvetica,sans-Serif" font-size="11.00">SessionEvent</text>
 </g>
 <!-- pipe_srv&#45;&gt;bus -->
 <g id="edge2" class="edge">
 <title>pipe_srv&#45;&gt;bus</title>
-<path fill="none" stroke="#4a5a6a" d="M90.75,-519.98C90.75,-519.98 90.75,-488.74 90.75,-488.74"/>
-<polygon fill="#4a5a6a" stroke="#4a5a6a" points="87.95,-519.98 90.75,-527.98 93.55,-519.98 87.95,-519.98"/>
-<polygon fill="#4a5a6a" stroke="#4a5a6a" points="93.55,-488.74 90.75,-480.74 87.95,-488.74 93.55,-488.74"/>
-<text xml:space="preserve" text-anchor="middle" x="134.62" y="-500.5" font-family="Helvetica,sans-Serif" font-size="10.00">запросы / события</text>
+<path fill="none" stroke="#4a5a6a" d="M153.75,-519.98C153.75,-519.98 153.75,-488.74 153.75,-488.74"/>
+<polygon fill="#4a5a6a" stroke="#4a5a6a" points="150.95,-519.98 153.75,-527.98 156.55,-519.98 150.95,-519.98"/>
+<polygon fill="#4a5a6a" stroke="#4a5a6a" points="156.55,-488.74 153.75,-480.74 150.95,-488.74 156.55,-488.74"/>
+<text xml:space="preserve" text-anchor="middle" x="197.62" y="-500.5" font-family="Helvetica,sans-Serif" font-size="10.00">запросы / события</text>
 </g>
 <!-- sess1 -->
 <g id="node4" class="node">
@@ -70,8 +70,8 @@
 <!-- bus&#45;&gt;sess1 -->
 <g id="edge3" class="edge">
 <title>bus&#45;&gt;sess1</title>
-<path fill="none" stroke="#4a5a6a" d="M90.75,-442.5C90.75,-442.5 90.75,-411.65 90.75,-411.65"/>
-<polygon fill="#4a5a6a" stroke="#4a5a6a" points="93.55,-411.65 90.75,-403.65 87.95,-411.65 93.55,-411.65"/>
+<path fill="none" stroke="#4a5a6a" d="M129.38,-442.5C129.38,-442.5 129.38,-411.65 129.38,-411.65"/>
+<polygon fill="#4a5a6a" stroke="#4a5a6a" points="132.18,-411.65 129.38,-403.65 126.58,-411.65 132.18,-411.65"/>
 </g>
 <!-- sess2 -->
 <g id="node5" class="node">
@@ -83,8 +83,8 @@
 <!-- bus&#45;&gt;sess2 -->
 <g id="edge4" class="edge">
 <title>bus&#45;&gt;sess2</title>
-<path fill="none" stroke="#4a5a6a" d="M136.12,-461C181.55,-461 244.75,-461 244.75,-461 244.75,-461 244.75,-411.57 244.75,-411.57"/>
-<polygon fill="#4a5a6a" stroke="#4a5a6a" points="247.55,-411.57 244.75,-403.57 241.95,-411.57 247.55,-411.57"/>
+<path fill="none" stroke="#4a5a6a" d="M190.62,-442.5C190.62,-442.5 190.62,-411.65 190.62,-411.65"/>
+<polygon fill="#4a5a6a" stroke="#4a5a6a" points="193.43,-411.65 190.63,-403.65 187.83,-411.65 193.43,-411.65"/>
 </g>
 <!-- tools -->
 <g id="node6" class="node">

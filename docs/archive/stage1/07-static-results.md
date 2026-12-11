@@ -454,4 +454,4 @@ send при аппаратной точке: отказ сохраняется: 
 - [`08-x64-verification-runbook.md`](08-x64-verification-runbook.md) — пошаговая инструкция по этим проверкам в x32dbg.
 - [`04-xarkes-case-study-and-x32dbg-data.md`](04-xarkes-case-study-and-x32dbg-data.md) §6 — требования M1–M9/F1–F10.
 - [`docs/development/windows-environment.md`](../development/windows-environment.md) — стенды и ограничения отладки.
-- [`tools/collect/README.md`](../../tools/collect/README.md) — как запускать сборщик и что означают его файлы.
+- [`tools/collect/README.md`](../../../tools/collect/README.md) — как запускать сборщик и что означают его файлы.

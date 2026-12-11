@@ -50,7 +50,7 @@
 5. Запустить агент из elevated-терминала:
 
    ```text
-   ghostline-agent.exe --pipe \\.\pipe\eidolon-agent --log-dir C:\ghostline\logs
+   ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\ghostline\logs
    ```
 
 6. Дождаться строки с именем канала и каталогом журналов.
@@ -84,8 +84,8 @@
 экземпляры:
 
 ```text
-ghostline-agent.exe --pipe \\.\pipe\eidolon-a --log-dir C:\ghostline\a
-ghostline-agent.exe --pipe \\.\pipe\eidolon-b --log-dir C:\ghostline\b
+ghostline-agent.exe --pipe \\.\pipe\myapp-a --log-dir C:\ghostline\a
+ghostline-agent.exe --pipe \\.\pipe\myapp-b --log-dir C:\ghostline\b
 ```
 
 Правила:

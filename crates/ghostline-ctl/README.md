@@ -1,6 +1,6 @@
 # `ghostline-ctl`
 
-Утилита `ghostline-ctl` предоставляет `eidolon` четыре команды. Результат выводится в формате `key=value`. Добавьте `--json`, чтобы получить объект JSON.
+Утилита `ghostline-ctl` предоставляет четыре команды. Результат выводится в формате `key=value`. Добавьте `--json`, чтобы получить объект JSON.
 
 ```text
 ghostline-ctl version [--json]

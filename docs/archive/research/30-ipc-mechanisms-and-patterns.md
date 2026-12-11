@@ -86,7 +86,7 @@
 | :--- | :--- | :--- |
 | **Изоляция по процессу** | Имена объектов с суффиксом `<pid>` | Named Pipe `\\.\pipe\ghostline-<pid>` |
 | **Транспорт IPC** | Shared Memory + Win32 Events (нужен для видеопотока) | Named Pipe + бинарный фрейминг `0x2501` (оптимально для команд и пакетов) |
-| **Переподключение** | Keepalive-события и перезапуск захвата | Счётчик `generation` и сброс `event_seq` ([`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03)) |
+| **Переподключение** | Keepalive-события и перезапуск захвата | Счётчик `generation` и сброс `event_seq` ([`INV-GL-03`](../../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03)) |
 | **Защита главного потока** | Неблокирующий захват в `Present` | Вынос Pipe-цикла в фоновый поток + очередь команд в игровой поток (из плана этапа 1) |
 
 ## Вывод

@@ -32,7 +32,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 - перехват `Engine.dll` / `ws2_32.dll`;
 - знание опкодов Interlude;
 - профили и оффсеты конкретной сборки клиента (фиксируются отдельно в [`docs/stage1/ls-x10-hooks.md`](ls-x10-hooks.md));
-- модель мира и сценарии `eidolon`.
+- модель мира и сценарии внешнего приложения.
 
 Причина такого разделения: сейчас транспорт нельзя проверить, потому что единственный производитель событий — сам Pipe-поток (`WindowEvent`), а игровой поток вообще не участвует. Любая ошибка в хуках будет неотличима от ошибки транспорта.
 
@@ -57,7 +57,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | I9 | Нет остановки/выгрузки: Pipe-поток живёт до завершения процесса, `DllMain`-detach не обрабатывается | `lib.rs:116-248` | ✘ Нет `detach`, нет снятия хуков в будущем |
 | I10 | Режим бэкенда предполагается читать из `GHOSTLINE_BACKEND` внутри DLL | `00-plan.md:47,69-73` | ✘ Переменные окружения шелл-процесса не попадают в уже запущенный `l2.exe`; режим так не переключить |
 | I11 | `status` проверяет Pipe через `std::fs::metadata` | `crates/ghostline-ctl/src/main.rs:113-114` | ! Для `\\.\pipe\...` это ненадёжно; нужен `WaitNamedPipeW` |
-| I12 | `attach`/`status` не поддерживают `--process`, только `--pid` | `ctl/main.rs:104-113,135-143` | ! Противоречит [`REQUIREMENT-IG-10`](../requirements.md#requirement-ig-10) |
+| I12 | `attach`/`status` не поддерживают `--process`, только `--pid` | `ctl/main.rs:104-113,135-143` | ! Противоречит [`REQUIREMENT-IG-10`](../../requirements.md#requirement-ig-10) |
 | I13 | Нет мьютекса от одновременного инжекта двумя `ctl` | `loader_x86.c` целиком | ✘ Гонка двух инжекторов |
 
 ### 2.2. Pipe-транспорт
@@ -70,7 +70,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | P4 | Один поток и читает, и пишет; медленный `WriteFile` блокирует приём | `adapter/lib.rs:165-246` | ✘ |
 | P5 | Нет ограниченной очереди событий и backpressure | `adapter/lib.rs` целиком | ✘ |
 | P6 | `PacketIn`/`PacketOut` не публикуются, `SessionState` не публикуется | `adapter/lib.rs:250-302` | ✘ |
-| P7 | `event_seq` используется только для `WindowEvent`; для пакетных событий не реализован | `adapter/lib.rs:190-203`, `INVARIANTS.md:9` | ! [`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) не покрывает пакетный поток |
+| P7 | `event_seq` используется только для `WindowEvent`; для пакетных событий не реализован | `adapter/lib.rs:190-203`, `INVARIANTS.md:9` | ! [`INV-GL-03`](../../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) не покрывает пакетный поток |
 | P8 | Нет обработки `ERROR_MORE_DATA` для чтения больше буфера | `adapter/lib.rs:207-227` | ! |
 | P9 | Нет политики `FLAG_TRUNCATED` для пакета > `65520` | `adapter/lib.rs`, `proto/lib.rs:13-14` | ✘ |
 | P10 | Pipe создаётся без явного ACL, без `PIPE_REJECT_REMOTE_CLIENTS` и `FILE_FLAG_FIRST_PIPE_INSTANCE` | `adapter/lib.rs:131-142` | ! Регрессия относительно проверенного этапа 0 (архивный `stage0/rust/adapter.rs`, исключён; исходники — в истории Git) |
@@ -183,11 +183,11 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
    - берёт `event_seq = ++counter`;
    - кодирует `msg.encode_frame(0, event_seq)`;
    - кладёт в ограниченную очередь (например, 8192 кадра или 8 МиБ);
-   - при переполнении **инкрементирует `event_seq` и отбрасывает кадр**, увеличивая `dropped_events`; дыра в `event_seq` на стороне probe и есть детектор потерь ([`REQUIREMENT-IG-09`](../requirements.md#requirement-ig-09)).
+   - при переполнении **инкрементирует `event_seq` и отбрасывает кадр**, увеличивая `dropped_events`; дыра в `event_seq` на стороне probe и есть детектор потерь ([`REQUIREMENT-IG-09`](../../requirements.md#requirement-ig-09)).
 5. **Приоритеты.** `HelloAck`, `Pong`, `SnapshotAck`, `SetMarkerAck`, `SendPacketAck`, `Error` идут в priority-очередь и не стоят за тысячами `PacketIn`. Иначе RTT служебных запросов начнёт расти под нагрузкой.
 6. **Обработка границ кадра.** При `ERROR_MORE_DATA` — дочитать остаток и либо собрать кадр, либо вернуть `ERR-GL-002`. При событии длиннее `MAX_PAYLOAD_LEN` — отбросить с инкрементом счётчика и записать в лог `event_dropped reason=oversize`.
 7. **Корреляция ошибок.** При ошибке декодирования заполнять `related_seq` из уже прочитанного заголовка, если он валиден; иначе `0` и лог с первыми 16 байтами.
-8. **Счётчики и логи.** В лог писать `pid`, `generation`, `session_id`, `event_seq`, `dropped_events`, `write_retries`, `rtt` control-кадров. Сырые байты пакетов (`hex=`) пишутся по умолчанию, `--no-raw` отключает; секреты и логин-трафик не публикуются вне внутренних артефактов ([`REQUIREMENT-DIAG-02`](../requirements.md#requirement-diag-02)).
+8. **Счётчики и логи.** В лог писать `pid`, `generation`, `session_id`, `event_seq`, `dropped_events`, `write_retries`, `rtt` control-кадров. Сырые байты пакетов (`hex=`) пишутся по умолчанию, `--no-raw` отключает; секреты и логин-трафик не публикуются вне внутренних артефактов ([`REQUIREMENT-DIAG-02`](../../requirements.md#requirement-diag-02)).
 
 Критерии готовности (на тестовом хосте и на `l2.exe`):
 
@@ -244,7 +244,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
    `GameContext { hwnd, tid, profile: ClientProfile }`.
 2. `BackendMode`: `None`, `Loopback`, `EnginePacket`, `EngineCall`, `Winsock`. Разбор — из `u32`, приходящего через `GhostlineSetBackend`; неизвестное значение → `None` + лог.
 3. `none.rs`: `capabilities = CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER`; `SendPacket` → `Error(10)`. Полная обратная совместимость этапа 0.
-4. `loopback.rs`: `capabilities = CAP_PACKET_IN | CAP_PACKET_OUT | CAP_SEND_PACKET`; `execute` публикует `PacketOut`-эхо; по install публикует `SessionState(InGame)`. Единственное назначение — проверка транспорта, в поставку для `eidolon` по умолчанию не включается.
+4. `loopback.rs`: `capabilities = CAP_PACKET_IN | CAP_PACKET_OUT | CAP_SEND_PACKET`; `execute` публикует `PacketOut`-эхо; по install публикует `SessionState(InGame)`. Единственное назначение — проверка транспорта, в поставку для внешнего приложения по умолчанию не включается.
 5. **Safety guard профиля.** В адаптер встроить таблицу поддерживаемых профилей: `(sha256(l2.exe), sha256(Engine.dll)) -> profile_id`. Лоадер считает SHA-256 файлов (он уже вне клиента) и передаёт `profile_id` через `GhostlineSetProfile(u32)`. Адаптер при несовпадении принудительно включает `None` и сообщает `HelloAck.capabilities` без игровых флагов. Runtime-проверка внутри DLL может дополнительно сверять PE `TimeDateStamp`/`SizeOfImage` для дешёвой защиты от подмены между `attach` и стартом сессии.
 6. **`HelloAck.capabilities`** формировать из активного бэкенда, а не константой (`adapter/lib.rs:262`).
 
@@ -316,7 +316,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | `scripts/build-windows.sh` | изменить | probe, testhost, `BUILD-INFO.txt`, `SHA256SUMS` |
 | `Cargo.toml` | изменить | новые члены workspace |
 | [`docs/protocol-v1.md`](../protocol-v1.md) | изменить | `ERR-GL-006/007`, уточнение семантики `SendPacketAck`, `event_seq` для пакетных событий |
-| `INVARIANTS.md` | изменить | [`INV-GL-03`](../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) распространить на `PacketIn`/`PacketOut`/`SessionState`; добавить инвариант «единственный writer» и «команды исполняются только в игровом потоке» |
+| `INVARIANTS.md` | изменить | [`INV-GL-03`](../../../crates/ghostline-adapter/src/INVARIANTS.md#inv-gl-03) распространить на `PacketIn`/`PacketOut`/`SessionState`; добавить инвариант «единственный writer» и «команды исполняются только в игровом потоке» |
 
 ---
 
@@ -366,7 +366,7 @@ ghostline-adapter (x86 DLL) ── Named Pipe 0x2501 ── ghostline-probe
 | Посторонний процесс создал Pipe раньше | Перехват канала | `FILE_FLAG_FIRST_PIPE_INSTANCE`, ACL, проверка PID сервера |
 | Антивирус/EDR реагирует на `CreateRemoteThread` | Блокировка загрузки | Исключение для стенда, прозрачный неподписанный код, документация; на `l2cat.net` боты разрешены, но AV — отдельный риск |
 | Обновление клиента | Смена адресов/хешей | Safety guard, принудительный `none`, паспорт сборки |
-| Утечка секретов в логи пакетов | Компрометация аккаунта | Сырые байты пишутся по умолчанию для внутренней разработки; `--no-raw` отключает; логин-трафик и ключи не публикуются вне внутренних артефактов ([`REQUIREMENT-DIAG-02`](../requirements.md#requirement-diag-02)) |
+| Утечка секретов в логи пакетов | Компрометация аккаунта | Сырые байты пишутся по умолчанию для внутренней разработки; `--no-raw` отключает; логин-трафик и ключи не публикуются вне внутренних артефактов ([`REQUIREMENT-DIAG-02`](../../requirements.md#requirement-diag-02)) |
 | `FreeLibrary` во время работы потоков | Мгновенный краш | Не выгружать модуль; `shutdown` без `FreeLibrary` |
 
 ---

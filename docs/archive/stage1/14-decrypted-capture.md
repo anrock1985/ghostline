@@ -29,8 +29,8 @@
 (инъекция и точки хуков), [`07-static-results.md`](07-static-results.md)
 (статический разбор образа), [`ls-x10-hooks.md`](ls-x10-hooks.md) (паспорт RVA),
 [`../protocol-v1.md`](../protocol-v1.md) (контракт IPC v1),
-[`../requirements.md`](../requirements.md) (критерии приёмки),
-[`../../INVARIANTS.md`](../../INVARIANTS.md) (реестр инвариантов).
+[`../requirements.md`](../../requirements.md) (критерии приёмки),
+[`../../INVARIANTS.md`](../../../INVARIANTS.md) (реестр инвариантов).
 
 ---
 

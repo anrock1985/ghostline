@@ -1,6 +1,6 @@
 # L2 Game Client Injection Methods — Research Summary
 
-**Source:** eidolon project research docs (03-projects.md, 04-sources.md, 25-ig-bot-observations.md)  
+**Source:** project research docs (03-projects.md, 04-sources.md, 25-ig-bot-observations.md)  
 **Date:** 2026-12-05  
 **Purpose:** Extract practical injection/hooking approaches for ghostline (x86 DLL → l2.exe)
 

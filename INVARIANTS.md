@@ -10,7 +10,7 @@
 |---|---|
 | [INV-GL-04](#inv-gl-04) | Формат кодека и обе спецификации IPC должны оставаться согласованными. Несовместимое изменение бинарного формата требует новой версии протокола. |
 
-[Спецификация IPC v1](docs/ghostline/04-ipc-v1.md) · [Спецификация eidolon](https://github.com/anrock1985/eidolon/blob/master/docs/architecture/07-ghostline-contract.md) · [Кодек](crates/ghostline-proto/src/lib.rs)
+[Спецификация IPC v1](docs/ghostline/04-ipc-v1.md) · [Кодек](crates/ghostline-proto/src/lib.rs)
 
 ## Инварианты каталогов
 

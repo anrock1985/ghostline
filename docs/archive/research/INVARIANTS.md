@@ -1,6 +1,6 @@
 # Инварианты. Исходники исследовательских диаграмм
 
-[Реестр проекта](../../INVARIANTS.md) · [REQUIREMENT-DOC-02](../../docs/requirements.md#requirement-doc-02) · [Материалы исследований](README.md)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DOC-02](../../../docs/requirements.md#requirement-doc-02) · [Материалы исследований](README.md)
 
 ## INV-GL-21
 

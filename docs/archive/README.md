@@ -20,8 +20,8 @@
 |---|---|
 | [`stage0`](stage0/README.md) | Транспорт и первые проверки (приняты на `v0.4.9`) |
 | [`stage1`](stage1/README.md) | Разведка, инъекция, расшифрованный захват |
-| [`stage2`](stage2/README.md) | План интерфейса для `eidolon`, автовход |
-| [`research`](research/README.md) | Архитектурные исследования, перенесённые из `eidolon` |
+| [`stage2`](stage2/README.md) | План внешнего интерфейса, автовход |
+| [`research`](research/README.md) | Архитектурные исследования внешних интерфейсов |
 | [`scanner`](scanner/SCANNER_DESIGN.md) | Проект сканера сигнатур |
 | [`development`](development/windows-environment.md) | Среда разработки и цикл выпуска |
 | [`SIGNATURE_LEARNING.md`](SIGNATURE_LEARNING.md) | Заметки по обучению сигнатур |

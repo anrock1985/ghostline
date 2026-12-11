@@ -13,11 +13,11 @@
 | Собрать проект и запустить тесты Rust | В том же установщике выберите **Windows 11 SDK** для линковки через MSVC. Установите **Rust stable** через rustup. [Установка Rust на Windows](https://rust-lang.github.io/rustup/installation/windows.html) · [Скачать rustup](https://rustup.rs/) |
 | Собрать Windows-комплект с x86-адаптером и загрузчиком | **MSYS2** с окружением **MINGW32** и пакетом `mingw-w64-i686-gcc`. Пакет добавляет `i686-w64-mingw32-gcc`, который вызывает скрипт сборки. [Скачать MSYS2](https://www.msys2.org/) · [Пакет GCC](https://packages.msys2.org/packages/mingw-w64-i686-gcc) |
 
-Распакуйте исходники на локальный диск гостевой Windows, например в `C:\Bot\ghostline`. При переносе файлов сохраняйте CRLF в `.cmd` и UTF-8 с BOM в PowerShell-скриптах из `tools/collect`. В репозитории эти форматы уже применены. [Настройки Git для `.cmd`](../../.gitattributes) · [Кодировки Windows PowerShell](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding?view=powershell-5.1)
+Распакуйте исходники на локальный диск гостевой Windows, например в `C:\Bot\ghostline`. При переносе файлов сохраняйте CRLF в `.cmd` и UTF-8 с BOM в PowerShell-скриптах из `tools/collect`. В репозитории эти форматы уже применены. [Настройки Git для `.cmd`](../../../.gitattributes) · [Кодировки Windows PowerShell](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding?view=powershell-5.1)
 
 ## Сборка и тесты
 
-Windows-комплект включает x86-адаптер и загрузчик, x64-версии CLI `ghostline-ctl` и тестового клиента `ghostline-probe`. Скрипт явно задаёт цель `i686-pc-windows-gnu` для адаптера. На Windows CLI и probe собираются активным тулчейном (получается `.exe` без внешнего линкера); на macOS/Linux они кросс-собираются под `x86_64-pc-windows-gnu`, и тогда нужен `x86_64-w64-mingw32-gcc`. [Манифест Rust](../../Cargo.toml) · [Скрипт сборки](../../scripts/build-windows.sh)
+Windows-комплект включает x86-адаптер и загрузчик, x64-версии CLI `ghostline-ctl` и тестового клиента `ghostline-probe`. Скрипт явно задаёт цель `i686-pc-windows-gnu` для адаптера. На Windows CLI и probe собираются активным тулчейном (получается `.exe` без внешнего линкера); на macOS/Linux они кросс-собираются под `x86_64-pc-windows-gnu`, и тогда нужен `x86_64-w64-mingw32-gcc`. [Манифест Rust](../../../Cargo.toml) · [Скрипт сборки](../../../scripts/build-windows.sh)
 
 ### Вариант A. Собрать на Windows (в гостевой системе)
 
@@ -75,7 +75,7 @@ bash scripts/build-windows.sh
 * Лаунчер запускается **только из распакованного каталога комплекта**: `ghostline.ini` и `logs/` берутся относительно него. Запуск из архива или из чужого каталога оставит настройки и журналы не там.
 * Возвращённые журналы распаковываются в `runs/ghostline-<версия>/` — в каталог версии из `BUILD-INFO.txt`. `runs/` не участвует в сборке и не очищается вместе с `builds/`, поэтому журналы переживают следующий выпуск. Другое место допустимо, если человек назвал его явно.
 * Если запуск выполнял человек, агент читает журналы после его команды о готовности. Если запуск выполнял агент сам, он читает журналы сразу после завершения лаунчера.
-* Отчёт по прогону опирается на `logs/run-<дата-время>.log`, `logs/watch-<дата-время>.log` и `logs/ghostline-adapter-<PID-l2>.log`; состав и разбор — в [инструкции комплекта](../../packaging/INSTRUCTIONS.md#4-артефакты-для-разбора).
+* Отчёт по прогону опирается на `logs/run-<дата-время>.log`, `logs/watch-<дата-время>.log` и `logs/ghostline-adapter-<PID-l2>.log`; состав и разбор — в [инструкции комплекта](../../../packaging/INSTRUCTIONS.md#4-артефакты-для-разбора).
 * Шаг 7 не является пересборкой того же номера: шаг 0 очищает весь каталог `builds/`, поэтому пересборка без увеличения `C` не оставляет ни прежнего комплекта, ни его журналов.
 
 Версия комплекта:
@@ -86,7 +86,7 @@ bash scripts/build-windows.sh
 
 ## Проверка статического сборщика
 
-Запустите `tools\collect\collect-static.cmd` двойным кликом, подтвердите UAC и выберите нужный `l2.exe`. Для полного отчёта рядом с ним должен лежать `Engine.dll`. В `C:\ghostline-data\00-summary.txt` проверьте хеши и путь к `dumpbin`, а в `02-headers.txt`, `03-imports.txt` и `04-exports.txt` — вывод PE-операций. Для списка модулей в момент сбора должен быть запущен клиент. [Инструкция для сборщика](../../tools/collect/README.md#1-статика-collect-staticcmd)
+Запустите `tools\collect\collect-static.cmd` двойным кликом, подтвердите UAC и выберите нужный `l2.exe`. Для полного отчёта рядом с ним должен лежать `Engine.dll`. В `C:\ghostline-data\00-summary.txt` проверьте хеши и путь к `dumpbin`, а в `02-headers.txt`, `03-imports.txt` и `04-exports.txt` — вывод PE-операций. Для списка модулей в момент сбора должен быть запущен клиент. [Инструкция для сборщика](../../../tools/collect/README.md#1-статика-collect-staticcmd)
 
 На исходной Windows 11 ARM64 в VMware Fusion подтверждены запуск `.cmd`, запись хешей и получение списка модулей. Полный PE-отчёт и журнал сценария 1 получены 2 декабря 2026 года на Windows 11 x64: `dumpbin` найден в `Hostx64`, разбор — в [`docs/stage1/07-static-results.md`](../stage1/07-static-results.md), сырые файлы — в `tools/collect/results/static-2026-12-02-x64/`. Сборка Windows-комплекта на ARM64-ВМ ещё предстоит.
 
@@ -99,9 +99,9 @@ bash scripts/build-windows.sh
 | `collect-python.cmd` | **Python 3.13 x64**, `x32dbg.exe`, **Visual C++ Redistributable x86**, плагин **x64dbg-automate** и Python-пакет `x64dbg_automate`. Скрипт вызывает `python` по имени, поэтому проверьте `python --version` в новом окне `cmd.exe`. [Скачать Python](https://www.python.org/downloads/windows/) · [Скачать VC++ Runtime x86](https://aka.ms/vc14/vc_redist.x86.exe) · [Плагин](https://github.com/dariushoule/x64dbg-automate/releases) · [Пакет на PyPI](https://pypi.org/project/x64dbg_automate/0.9.2/) |
 | Сборка архивного стенда `archive/stage0` (удалён) | **Go 1.24+** для варианта на Go, плюс Rust и MinGW для вариантов стенда. Стенд исключён из репозитория; при необходимости сборки возьмите исходники из истории Git. [Скачать Go](https://go.dev/dl/) |
 
-Из корня репозитория выполните `python -m pip install -r tools\collect\automate\requirements.txt`. В файле закреплена опубликованная версия `x64dbg_automate==0.9.2`. На Windows ARM64 используйте Python x64: для него доступны готовые колёса всех зависимостей, включая `psutil`. [Требования коллектора](../../tools/collect/automate/requirements.txt) · [Файлы psutil 6.1.1](https://pypi.org/project/psutil/6.1.1/#files)
+Из корня репозитория выполните `python -m pip install -r tools\collect\automate\requirements.txt`. В файле закреплена опубликованная версия `x64dbg_automate==0.9.2`. На Windows ARM64 используйте Python x64: для него доступны готовые колёса всех зависимостей, включая `psutil`. [Требования коллектора](../../../tools/collect/automate/requirements.txt) · [Файлы psutil 6.1.1](https://pypi.org/project/psutil/6.1.1/#files)
 
-Для сценариев на базе x32dbg используйте Windows x64 на компьютере с процессором Intel или AMD. В Windows 11 ARM64 x32dbg может подключиться к клиенту, но остановка процесса и точки останова могут не сработать. Python-коллектор использует тот же отладчик через плагин. [FAQ x64dbg об ARM64](https://github.com/x64dbg/x64dbg/wiki/Frequently-Asked-Questions) · [Проверка остановки в x32dbg](../../tools/collect/README.md#если-после-pause-всё-ещё-running)
+Для сценариев на базе x32dbg используйте Windows x64 на компьютере с процессором Intel или AMD. В Windows 11 ARM64 x32dbg может подключиться к клиенту, но остановка процесса и точки останова могут не сработать. Python-коллектор использует тот же отладчик через плагин. [FAQ x64dbg об ARM64](https://github.com/x64dbg/x64dbg/wiki/Frequently-Asked-Questions) · [Проверка остановки в x32dbg](../../../tools/collect/README.md#если-после-pause-всё-ещё-running)
 
 ## Когда обновлять документ
 
