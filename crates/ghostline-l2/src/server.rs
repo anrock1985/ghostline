@@ -69,11 +69,30 @@ pub enum WorldEvent {
         item_id: u32,
         count: u32,
     },
+    NpcDialog {
+        dialog_id: u32,
+        html: String,
+        actions: Vec<String>,
+    },
+    QuestList {
+        quests: Vec<(u32, u32)>,
+    },
     Moved {
         object_id: u32,
         destination: Position,
     },
+    MovedToPawn {
+        object_id: u32,
+        target_id: u32,
+        distance: i32,
+        origin: Position,
+    },
     Stopped {
+        object_id: u32,
+        position: Position,
+        heading: i32,
+    },
+    PositionValidated {
         object_id: u32,
         position: Position,
         heading: i32,
@@ -108,6 +127,15 @@ pub enum WorldEvent {
         wait_type: u32,
         position: Position,
     },
+    MoveTypeChanged {
+        object_id: u32,
+        running: bool,
+    },
+    OwnTargetSelected {
+        target_id: u32,
+        color: i16,
+    },
+    ActionFailed,
     TargetSelected {
         object_id: u32,
         target_id: u32,
@@ -132,6 +160,15 @@ pub enum WorldEvent {
         skill_level: u32,
         failed: bool,
         target_id: u32,
+    },
+    SkillLaunchedTargets {
+        object_id: u32,
+        skill_id: u32,
+        skill_level: u32,
+        target_ids: Vec<u32>,
+    },
+    SkillCanceled {
+        object_id: u32,
     },
     Chat {
         object_id: u32,
@@ -388,10 +425,8 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
         }),
         0x01 => {
             let object_id = reader.u32()?;
-            // Interlude присылает исходную точку, затем назначение. Назначение
-            // — вторая позиция; первая описывает, откуда объект начал путь.
-            let _origin = read_position(&mut reader)?;
             let destination = read_position(&mut reader)?;
+            let _origin = read_position(&mut reader)?;
             Ok(WorldEvent::Moved {
                 object_id,
                 destination,
@@ -407,6 +442,17 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 heading,
             })
         }
+        0x60 => Ok(WorldEvent::MovedToPawn {
+            object_id: reader.u32()?,
+            target_id: reader.u32()?,
+            distance: reader.i32()?,
+            origin: read_position(&mut reader)?,
+        }),
+        0x61 => Ok(WorldEvent::PositionValidated {
+            object_id: reader.u32()?,
+            position: read_position(&mut reader)?,
+            heading: reader.i32()?,
+        }),
         0x28 => {
             let object_id = reader.u32()?;
             let position = read_position(&mut reader)?;
@@ -433,6 +479,17 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             Ok(WorldEvent::Status {
                 object_id,
                 attributes,
+            })
+        }
+        0x0F => {
+            let dialog_id = reader.u32()?;
+            let html = reader.utf16()?;
+            reader.skip(4)?;
+            let actions = npc_dialog_actions(&html);
+            Ok(WorldEvent::NpcDialog {
+                dialog_id,
+                html,
+                actions,
             })
         }
         0x05 => {
@@ -470,6 +527,13 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
         0x07 => Ok(WorldEvent::Revive {
             object_id: reader.u32()?,
         }),
+        0x25 => Ok(WorldEvent::ActionFailed),
+        0x2E => {
+            let object_id = reader.u32()?;
+            let running = reader.u32()? != 0;
+            reader.skip(4)?; // Сопутствующее поле режима, не используемое моделью.
+            Ok(WorldEvent::MoveTypeChanged { object_id, running })
+        }
         0x2F => {
             let object_id = reader.u32()?;
             let wait_type = reader.u32()?;
@@ -498,6 +562,10 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 position,
             })
         }
+        0xA6 => Ok(WorldEvent::OwnTargetSelected {
+            target_id: reader.u32()?,
+            color: reader.u16()? as i16,
+        }),
         0x48 => {
             let object_id = reader.u32()?;
             let target_id = reader.u32()?;
@@ -516,20 +584,10 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 position,
             })
         }
-        0x76 => {
-            let object_id = reader.u32()?;
-            let skill_id = reader.u32()?;
-            let skill_level = reader.u32()?;
-            let failed = reader.u32()? != 0;
-            let target_id = reader.u32()?;
-            Ok(WorldEvent::SkillLaunched {
-                object_id,
-                skill_id,
-                skill_level,
-                failed,
-                target_id,
-            })
-        }
+        0x49 => Ok(WorldEvent::SkillCanceled {
+            object_id: reader.u32()?,
+        }),
+        0x76 => read_skill_launch(&mut reader),
         0x4A => Ok(WorldEvent::Chat {
             object_id: reader.u32()?,
             chat_type: reader.i32()?,
@@ -552,10 +610,11 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
         }
         0x27 => {
             let count = usize::from(reader.u16()?);
-            let change = InventoryChange::from_u16(reader.u16()?)
-                .ok_or_else(|| DecodeError::new("InventoryUpdate: неизвестный тип изменения"))?;
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
+                let change = InventoryChange::from_u16(reader.u16()?).ok_or_else(|| {
+                    DecodeError::new("InventoryUpdate: неизвестный тип изменения")
+                })?;
                 entries.push(InventoryEntry {
                     change,
                     item: read_item(&mut reader, 0)?,
@@ -573,6 +632,13 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             Ok(WorldEvent::ItemList { items })
         }
         0x7E => Ok(WorldEvent::Logout),
+        0x80 => {
+            let count = reader.u16()?;
+            let quests = (0..count)
+                .map(|_| Ok((reader.u32()?, reader.u32()?)))
+                .collect::<Result<Vec<_>, DecodeError>>()?;
+            Ok(WorldEvent::QuestList { quests })
+        }
         other => Ok(WorldEvent::Unknown {
             opcode: other,
             frame: frame.to_vec(),
@@ -585,6 +651,64 @@ fn read_position(reader: &mut Reader<'_>) -> Result<Position, DecodeError> {
         x: reader.i32()?,
         y: reader.i32()?,
         z: reader.i32()?,
+    })
+}
+
+fn npc_dialog_actions(html: &str) -> Vec<String> {
+    // Формат штатных ссылок и кнопок LS [x10]. Поля ввода со значениями
+    // `$...` требуют отдельной типизации; без подстановки их не отправляем.
+    html.split('<')
+        .skip(1)
+        .filter_map(|element| element.split_once('>').map(|(tag, _)| tag))
+        .filter_map(|tag| {
+            let (name, attributes) = tag.split_once(char::is_whitespace)?;
+            if !name.eq_ignore_ascii_case("a") && !name.eq_ignore_ascii_case("button") {
+                return None;
+            }
+            let (prefix, attribute) = attributes.split_once("action=\"")?;
+            if !prefix.is_empty()
+                && !prefix
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                return None;
+            }
+            let (value, _) = attribute.split_once('"')?;
+            let action = value
+                .strip_prefix("bypass -h ")
+                .or_else(|| value.strip_prefix("bypass "))?;
+            (!action.trim().is_empty() && !action.contains('$')).then(|| action.to_owned())
+        })
+        .collect()
+}
+
+fn read_skill_launch(reader: &mut Reader<'_>) -> Result<WorldEvent, DecodeError> {
+    let object_id = reader.u32()?;
+    let skill_id = reader.u32()?;
+    let skill_level = reader.u32()?;
+    let count = reader.u32()? as usize;
+    if count == 1 {
+        return Ok(WorldEvent::SkillLaunched {
+            object_id,
+            skill_id,
+            skill_level,
+            failed: false,
+            target_id: reader.u32()?,
+        });
+    }
+    if count > reader.remaining() / size_of::<u32>() {
+        return Err(DecodeError::new("MagicSkillLaunched: список целей усечён"));
+    }
+
+    let target_ids = (0..count)
+        .map(|_| reader.u32())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(WorldEvent::SkillLaunchedTargets {
+        object_id,
+        skill_id,
+        skill_level,
+        target_ids,
     })
 }
 
@@ -692,6 +816,30 @@ mod tests {
     }
 
     #[test]
+    fn inventory_update_reads_change_type_per_entry() {
+        let single = parse_hex(
+            "2b0027010002000400c6e25f1039000000989f0000040000000000000000000000000000000000ffffffff",
+        );
+        let mut body = Vec::from(2_u16.to_le_bytes());
+        body.extend_from_slice(&single[5..]);
+        body.extend_from_slice(&3_u16.to_le_bytes());
+        body.extend_from_slice(&single[7..]);
+        let frame = crate::frame(0x27, &body).unwrap();
+        let WorldEvent::InventoryUpdate { entries } = decode_world(&frame).unwrap() else {
+            panic!("ожидалось обновление инвентаря");
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].change, InventoryChange::Modify);
+        assert_eq!(entries[1].change, InventoryChange::Remove);
+        assert_eq!(entries[1].item.object_id, 0x105f_e2c6);
+        assert_eq!(
+            decode_world(&parse_hex("0500270000")).unwrap(),
+            WorldEvent::InventoryUpdate {
+                entries: Vec::new(),
+            }
+        );
+    }
+    #[test]
     fn item_list_from_live_frame() {
         let frame = parse_hex(
             "03011b00000700040018519e11981e000001000000050000000000000000000000000000000000ffffffff040078429e119e160000c8000000050000000000000000000000000000000000ffffffff0400cfe25f10d415000001000000050000000000000000000000000000000000ffffffff0000cee25f100600000001000000000000000100800000000000000000000000ffffffff0100cce25f10cd01000001000000010000000100000800000000000000000000ffffffff0100cae25f10a901000001000000010000000100000400000000000000000000ffffffff0400c6e25f1039000000989f0000040000000000000000000000000000000000ffffffff",
@@ -719,6 +867,64 @@ mod tests {
             }
         );
         assert_eq!(
+            decode_world(&parse_hex("0900a6e12800100800")).unwrap(),
+            WorldEvent::OwnTargetSelected {
+                target_id: 0x1000_28e1,
+                color: 8,
+            }
+        );
+        assert_eq!(
+            decode_world(&parse_hex("170076c5e25f10990400000300000001000000e1280010")).unwrap(),
+            WorldEvent::SkillLaunched {
+                object_id: 0x105f_e2c5,
+                skill_id: 1177,
+                skill_level: 3,
+                failed: false,
+                target_id: 0x1000_28e1,
+            }
+        );
+    }
+
+    #[test]
+    fn skill_launch_preserves_all_targets_and_rejects_a_truncated_array() {
+        assert_eq!(
+            decode_world(&parse_hex(
+                "1b0076070000009904000003000000020000000800000009000000"
+            ))
+            .unwrap(),
+            WorldEvent::SkillLaunchedTargets {
+                object_id: 7,
+                skill_id: 1177,
+                skill_level: 3,
+                target_ids: vec![8, 9],
+            }
+        );
+        assert!(
+            decode_world(&parse_hex("1700760700000099040000030000000200000008000000")).is_err()
+        );
+    }
+
+    #[test]
+    fn action_failure_and_move_mode_from_live_frames() {
+        assert_eq!(
+            decode_world(&parse_hex("030025")).unwrap(),
+            WorldEvent::ActionFailed
+        );
+        assert_eq!(
+            decode_world(&parse_hex("0f002ec5e25f100100000000000000")).unwrap(),
+            WorldEvent::MoveTypeChanged {
+                object_id: 0x105f_e2c5,
+                running: true,
+            }
+        );
+        assert_eq!(
+            decode_world(&parse_hex("0f002eb52013110000000000000000")).unwrap(),
+            WorldEvent::MoveTypeChanged {
+                object_id: 0x1113_20b5,
+                running: false,
+            }
+        );
+        assert_eq!(
             decode_world(&parse_hex(
                 "370048c5e25f10f7280010990400000300000077100000b218000008700000f829000078efffff0000000088700000e828000078efffff"
             ))
@@ -731,6 +937,41 @@ mod tests {
                 hit_time: 0x1077,
                 reuse_delay: 0x18b2,
                 position: Position::new(0x7008, 0x29f8, -0x1088),
+            }
+        );
+    }
+
+    #[test]
+    fn npc_dialog_uses_visible_actions_without_substituting_input() {
+        let html = concat!(
+            "<html><body><a action=\"bypass -h npc_270950249_Quest\">Quest</a>",
+            "<button value=\"Coupon\" action=\"bypass -h Quest _704_Missqueen newbie_coupon\">",
+            "<button action=\"bypass -h Quest _704_Missqueen $answer\">",
+            "</body></html>"
+        );
+        let mut body = Vec::from(5_u32.to_le_bytes());
+        crate::put_utf16(&mut body, html);
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        let frame = crate::frame(0x0F, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::NpcDialog {
+                dialog_id: 5,
+                html: html.to_owned(),
+                actions: vec![
+                    "npc_270950249_Quest".to_owned(),
+                    "Quest _704_Missqueen newbie_coupon".to_owned(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn quest_status_from_live_frame() {
+        assert_eq!(
+            decode_world(&parse_hex("0d00800100c002000000000000")).unwrap(),
+            WorldEvent::QuestList {
+                quests: vec![(704, 0)],
             }
         );
     }
@@ -789,14 +1030,28 @@ mod tests {
 
     #[test]
     fn moved_from_live_frame_keeps_destination_not_origin() {
-        // Живой кадр `MoveToLocation`: сначала исходная точка, затем назначение.
-        // Остановка объекта позже пришла ровно во вторую точку.
+        // В записи LS [x10] NpcInfo даёт вторую точку как начальную,
+        // а последующий ValidateLocation уточняет позицию до первой.
         let frame = parse_hex("1f000153340b10a86300007825000090f1ffff48630000d825000090f1ffff");
         assert_eq!(
             decode_world(&frame).unwrap(),
             WorldEvent::Moved {
                 object_id: 0x100b_3453,
-                destination: Position::new(25416, 9688, -3696),
+                destination: Position::new(25512, 9592, -3696),
+            }
+        );
+    }
+
+    #[test]
+    fn moved_to_pawn_from_live_frame_keeps_target_and_origin() {
+        let frame = parse_hex("1b0060c5e25f10695f2610b80b0000f86e0000e82a000078efffff");
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::MovedToPawn {
+                object_id: 0x105f_e2c5,
+                target_id: 0x1026_5f69,
+                distance: 3000,
+                origin: Position::new(28408, 10984, -4232),
             }
         );
     }
@@ -897,6 +1152,7 @@ mod tests {
     fn short_frame_is_an_error_not_a_panic() {
         assert!(decode_world(&[0x05, 0x00, 0x03]).is_err());
         assert!(decode_login(&[0xff, 0x00, 0x03, 0x00]).is_err());
+        assert!(decode_world(&parse_hex("13006153340b10a86300007825000090f1ffff")).is_err());
     }
 
     #[test]

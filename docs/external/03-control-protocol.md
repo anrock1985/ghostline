@@ -100,7 +100,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `pvp_flag` | `u8` | Флаг PvP |
 | `karma` | `i32` | Карма |
 | `dead` | `bool` | Персонаж мёртв |
-| `running` | `bool` | Движется бегом |
+| `running` | `bool` | Последний наблюдавшийся режим бега, по умолчанию `false`; не означает, что объект сейчас движется |
 | `attackable` | `bool` | Атакуем |
 
 ### 3.2. `Item`
@@ -199,7 +199,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 |---|---|---|
 | `protocol` | `u16` | `2` |
 | `abi` | `u16` | `1` |
-| `agent_version` | `string` | Версия агента, например `0.1.235` |
+| `agent_version` | `string` | Версия агента, например `0.1.237` |
 | `capabilities` | `u32` | Маска возможностей |
 | `session_count` | `u16` | Число активных сессий |
 
@@ -326,6 +326,12 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `15` | `Raw` | `stream: u8` (`1` — login, `2` — game), `frame: raw` |
 | `16` | `CreateCharacter` | `name: string`, `race: u32`, `sex: u32`, `class_id: u32`, `hair_style: u32`, `hair_color: u32`, `face: u32` |
 | `17` | `SelectCharacter` | `slot: u32` |
+| `18` | `SetRunning` | `running: bool` |
+| `19` | `SetStanding` | `standing: bool` |
+| `20` | `DropItem` | `object_id: u32`, `count: u32`, `position: Position` |
+| `21` | `DestroyItem` | `object_id: u32`, `count: u32` |
+| `22` | `ChooseNpcDialogAction` | `dialog_revision: u32`, `action_index: u16` |
+| `23` | `RequestQuestList` | — |
 
 `chat_type` для `Say`: `0` — общий чат, `1` — шёпот, остальные значения
 передаются как есть. `target` — имя адресата для шёпота, иначе пустая строка.
@@ -447,16 +453,50 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 | `22` | `Logout` | — |
 | `23` | `Unknown` | `opcode: u8`, `frame: raw` |
 | `24` | `CharacterSelected` | `name: string`, `object_id: u32` |
+| `25` | `PositionValidated` | `object_id: u32`, `position: Position`, `heading: i32` |
+| `26` | `MovedToPawn` | `object_id: u32`, `target_id: u32`, `distance: i32`, `origin: Position` |
+| `27` | `MoveTypeChanged` | `object_id: u32`, `running: bool` |
+| `28` | `OwnTargetSelected` | `target_id: u32`, `color: i16` |
+| `29` | `ActionFailed` | — |
+| `30` | `SkillLaunchedTargets` | `object_id: u32`, `skill_id: u32`, `skill_level: u32`, `count: u16`, затем `count` × `target_id: u32` |
+| `31` | `SkillCanceled` | `object_id: u32` |
+| `32` | `NpcDialog` | `dialog_id: u32`, `html: raw` (UTF-8), `count: u16`, затем `count` × `action: raw` (UTF-8) |
+| `33` | `QuestList` | `count: u16`, затем `count` записей `quest_id: u32`, `condition: u32` |
 
 Известные атрибуты `Status`: `0x01` — максимальное HP, `0x02` — максимальное
 MP, `0x09` — текущее HP, `0x0A` — текущее MP, `0x0F` — уровень.
 
-`Moved` сообщает, куда объект направляется. Это не подтверждение прибытия и не
-изменение позиции в снимке: `Actor.position` в `WorldSnapshot` остаётся
-последней подтверждённой сервером позицией. Подтверждённую позицию дают
-`Stopped`, `Teleported`, `UserInfo`, `CharacterInfo`, `NpcInfo` и
-`ItemAppeared`. Приложение, которому нужно прибытие, ждёт одно из этих событий
-и сравнивает позицию с `destination` из `Moved`.
+`Moved` сообщает назначение отрезка движения. `MovedToPawn` сообщает подход
+к объекту: `distance` — дистанция подхода из серверного кадра, `origin` —
+исходная позиция движущегося объекта. Эти события не меняют `Actor.position`
+в `WorldSnapshot` и не подтверждают прибытие. `MovedToPawn.target_id` не меняет
+выбранную игровую цель.
+
+Подтверждённую позицию дают `Stopped`, `Teleported`, `PositionValidated`,
+`UserInfo`, `CharacterInfo`, `NpcInfo` и `ItemAppeared`. `PositionValidated`
+уточняет позицию и направление известного объекта, не подтверждая остановку
+или причинную связь с конкретной командой.
+
+`OwnTargetSelected` относится к персонажу сессии. `color` — знаковое значение
+серверного индикатора цели; пакет не сообщает координаты. `ActionFailed`
+сообщает отказ сервера без причины, объекта и `command_id`.
+
+`SkillUse` сообщает начало применения умения. `SkillLaunched` сохраняет
+формат для запуска по одной цели (с версии `0.1.236` поле `failed` в таком
+событии равно `false`); `SkillLaunchedTargets` используется, когда сервер
+прислал ноль или несколько целей. `SkillCanceled` сообщает прерывание у
+указанного объекта. События запуска не подтверждают урон или эффект:
+потребитель проверяет соответствующие наблюдения игрового состояния.
+
+С версии `0.1.237` диалог и журнал заданий передаются отдельными событиями.
+`NpcDialog.dialog_id` — идентификатор из серверного кадра; на LS [x10]
+он может отличаться от `object_id` NPC. Для выбора действия передайте
+`SessionEvent.revision` страницы как `dialog_revision` и индекс в её
+`actions`, начиная с нуля. `raw` кодируется как `u32` длины в байтах и
+соответствующее число байтов. `QuestList.condition` — непреобразованное
+значение стадии задания из серверного кадра; `0` не следует интерпретировать
+как признак завершения. Дополнительные данные журнала за пределами списка
+пар ID/стадия пока не публикуются.
 
 ### 4.12. `ListSessions` / `ListSessionsAck`
 

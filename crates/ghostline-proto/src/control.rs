@@ -431,6 +431,26 @@ pub enum Command {
     SelectCharacter {
         slot: u32,
     },
+    SetRunning {
+        running: bool,
+    },
+    SetStanding {
+        standing: bool,
+    },
+    DropItem {
+        object_id: u32,
+        count: u32,
+        position: Position,
+    },
+    DestroyItem {
+        object_id: u32,
+        count: u32,
+    },
+    ChooseNpcDialogAction {
+        dialog_revision: u32,
+        action_index: u16,
+    },
+    RequestQuestList,
 }
 
 /// Событие сессии или мира.
@@ -1366,6 +1386,38 @@ impl Writer {
                 self.u16(17);
                 self.u32(*slot);
             }
+            Command::SetRunning { running } => {
+                self.u16(18);
+                self.bool(*running);
+            }
+            Command::SetStanding { standing } => {
+                self.u16(19);
+                self.bool(*standing);
+            }
+            Command::DropItem {
+                object_id,
+                count,
+                position,
+            } => {
+                self.u16(20);
+                self.u32(*object_id);
+                self.u32(*count);
+                self.position(*position);
+            }
+            Command::DestroyItem { object_id, count } => {
+                self.u16(21);
+                self.u32(*object_id);
+                self.u32(*count);
+            }
+            Command::ChooseNpcDialogAction {
+                dialog_revision,
+                action_index,
+            } => {
+                self.u16(22);
+                self.u32(*dialog_revision);
+                self.u16(*action_index);
+            }
+            Command::RequestQuestList => self.u16(23),
         }
         Ok(())
     }
@@ -1533,6 +1585,28 @@ impl Writer {
                 self.position(*position);
                 self.i32(*heading);
             }
+            WorldEvent::PositionValidated {
+                object_id,
+                position,
+                heading,
+            } => {
+                self.u16(25);
+                self.u32(*object_id);
+                self.position(*position);
+                self.i32(*heading);
+            }
+            WorldEvent::MovedToPawn {
+                object_id,
+                target_id,
+                distance,
+                origin,
+            } => {
+                self.u16(26);
+                self.u32(*object_id);
+                self.u32(*target_id);
+                self.i32(*distance);
+                self.position(*origin);
+            }
             WorldEvent::Teleported {
                 object_id,
                 position,
@@ -1696,6 +1770,63 @@ impl Writer {
                 self.u16(23);
                 self.u8(*opcode);
                 self.raw(frame)?;
+            }
+            WorldEvent::MoveTypeChanged { object_id, running } => {
+                self.u16(27);
+                self.u32(*object_id);
+                self.bool(*running);
+            }
+            WorldEvent::OwnTargetSelected { target_id, color } => {
+                self.u16(28);
+                self.u32(*target_id);
+                self.u16(*color as u16);
+            }
+            WorldEvent::ActionFailed => self.u16(29),
+            WorldEvent::SkillLaunchedTargets {
+                object_id,
+                skill_id,
+                skill_level,
+                target_ids,
+            } => {
+                self.u16(30);
+                self.u32(*object_id);
+                self.u32(*skill_id);
+                self.u32(*skill_level);
+                self.u16(u16::try_from(target_ids.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много целей умения".to_owned())
+                })?);
+                for target_id in target_ids {
+                    self.u32(*target_id);
+                }
+            }
+            WorldEvent::SkillCanceled { object_id } => {
+                self.u16(31);
+                self.u32(*object_id);
+            }
+            WorldEvent::NpcDialog {
+                dialog_id,
+                html,
+                actions,
+            } => {
+                self.u16(32);
+                self.u32(*dialog_id);
+                self.raw(html.as_bytes())?;
+                self.u16(u16::try_from(actions.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много действий диалога NPC".to_owned())
+                })?);
+                for action in actions {
+                    self.raw(action.as_bytes())?;
+                }
+            }
+            WorldEvent::QuestList { quests } => {
+                self.u16(33);
+                self.u16(u16::try_from(quests.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много записей журнала заданий".to_owned())
+                })?);
+                for (quest_id, condition) in quests {
+                    self.u32(*quest_id);
+                    self.u32(*condition);
+                }
             }
         }
         Ok(())
@@ -1907,6 +2038,26 @@ impl<'a> Reader<'a> {
                 face: self.u32()?,
             },
             17 => Command::SelectCharacter { slot: self.u32()? },
+            18 => Command::SetRunning {
+                running: self.bool()?,
+            },
+            19 => Command::SetStanding {
+                standing: self.bool()?,
+            },
+            20 => Command::DropItem {
+                object_id: self.u32()?,
+                count: self.u32()?,
+                position: self.position()?,
+            },
+            21 => Command::DestroyItem {
+                object_id: self.u32()?,
+                count: self.u32()?,
+            },
+            22 => Command::ChooseNpcDialogAction {
+                dialog_revision: self.u32()?,
+                action_index: self.u16()?,
+            },
+            23 => Command::RequestQuestList,
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестная команда {other}"
@@ -2213,6 +2364,72 @@ impl<'a> Reader<'a> {
                 name: self.string()?,
                 object_id: self.u32()?,
             },
+            25 => WorldEvent::PositionValidated {
+                object_id: self.u32()?,
+                position: self.position()?,
+                heading: self.i32()?,
+            },
+            26 => WorldEvent::MovedToPawn {
+                object_id: self.u32()?,
+                target_id: self.u32()?,
+                distance: self.i32()?,
+                origin: self.position()?,
+            },
+            27 => WorldEvent::MoveTypeChanged {
+                object_id: self.u32()?,
+                running: self.bool()?,
+            },
+            28 => WorldEvent::OwnTargetSelected {
+                target_id: self.u32()?,
+                color: self.u16()? as i16,
+            },
+            29 => WorldEvent::ActionFailed,
+            30 => {
+                let object_id = self.u32()?;
+                let skill_id = self.u32()?;
+                let skill_level = self.u32()?;
+                let count = usize::from(self.u16()?);
+                let target_ids = (0..count)
+                    .map(|_| self.u32())
+                    .collect::<Result<Vec<_>, _>>()?;
+                WorldEvent::SkillLaunchedTargets {
+                    object_id,
+                    skill_id,
+                    skill_level,
+                    target_ids,
+                }
+            }
+            31 => WorldEvent::SkillCanceled {
+                object_id: self.u32()?,
+            },
+            32 => {
+                let dialog_id = self.u32()?;
+                let html = String::from_utf8(self.raw()?).map_err(|_| {
+                    ControlError::InvalidPayload("разметка диалога NPC не в UTF-8".to_owned())
+                })?;
+                let count = self.u16()?;
+                let actions = (0..count)
+                    .map(|_| {
+                        String::from_utf8(self.raw()?).map_err(|_| {
+                            ControlError::InvalidPayload(
+                                "действие диалога NPC не в UTF-8".to_owned(),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                WorldEvent::NpcDialog {
+                    dialog_id,
+                    html,
+                    actions,
+                }
+            }
+            33 => {
+                let count = self.u16()?;
+                let quests = (0..count)
+                    .map(|_| Ok((self.u32()?, self.u32()?)))
+                    .collect::<Result<Vec<_>, ControlError>>()?;
+                WorldEvent::QuestList { quests }
+            }
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие мира {other}"
@@ -2441,6 +2658,22 @@ mod tests {
                 face: 0,
             },
             Command::SelectCharacter { slot: 3 },
+            Command::SetRunning { running: true },
+            Command::SetStanding { standing: false },
+            Command::DropItem {
+                object_id: 55,
+                count: 2,
+                position: Position::new(1, -2, 3),
+            },
+            Command::DestroyItem {
+                object_id: 55,
+                count: 2,
+            },
+            Command::ChooseNpcDialogAction {
+                dialog_revision: 42,
+                action_index: 1,
+            },
+            Command::RequestQuestList,
         ] {
             roundtrip(ControlMessage::Command {
                 session_id: 1,
@@ -2452,6 +2685,48 @@ mod tests {
 
     #[test]
     fn session_events_roundtrip() {
+        for event in [
+            WorldEvent::MoveTypeChanged {
+                object_id: 7,
+                running: true,
+            },
+            WorldEvent::OwnTargetSelected {
+                target_id: 8,
+                color: -3,
+            },
+            WorldEvent::ActionFailed,
+            WorldEvent::SkillLaunchedTargets {
+                object_id: 7,
+                skill_id: 10,
+                skill_level: 2,
+                target_ids: vec![8, 9],
+            },
+            WorldEvent::SkillCanceled { object_id: 7 },
+            WorldEvent::NpcDialog {
+                dialog_id: 5,
+                html: "<html>Задания</html>".to_owned(),
+                actions: vec!["npc_270950249_Quest".to_owned()],
+            },
+            WorldEvent::QuestList {
+                quests: vec![(704, 0)],
+            },
+        ] {
+            roundtrip(ControlMessage::SessionEvent {
+                session_id: 1,
+                revision: 42,
+                event: SessionEvent::World(event),
+            });
+        }
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 42,
+            event: SessionEvent::World(WorldEvent::MovedToPawn {
+                object_id: 7,
+                target_id: 8,
+                distance: 40,
+                origin: Position::new(1, 2, -3),
+            }),
+        });
         roundtrip(ControlMessage::SessionEvent {
             session_id: 1,
             revision: 42,
@@ -2737,7 +3012,7 @@ mod tests {
         assert_eq!(ControlMessage::HelloAck {
             protocol: 2,
             abi: 1,
-            agent_version: "0.1.235".to_owned(),
+            agent_version: "0.1.236".to_owned(),
             capabilities: 0,
             session_count: 0,
         }

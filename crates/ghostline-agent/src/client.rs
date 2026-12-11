@@ -984,6 +984,27 @@ impl Runtime {
                 self.send_game(client::action(object_id, origin, 0))
             }
             Command::TargetCancel => self.send_game(client::target_cancel(0)),
+            Command::SetRunning { running } => {
+                self.send_game(client::change_move_type(u32::from(running)))
+            }
+            Command::SetStanding { standing } => {
+                self.send_game(client::change_wait_type(u32::from(standing)))
+            }
+            Command::ChooseNpcDialogAction {
+                dialog_revision,
+                action_index,
+            } => {
+                match self
+                    .world
+                    .take_npc_dialog_action(dialog_revision, action_index)
+                {
+                    Ok(action) => self.send_game(client::npc_dialog_action(&action)),
+                    Err(Status::NotReady) => {
+                        Outcome::error(Status::NotReady, "нет активной страницы диалога NPC")
+                    }
+                    Err(status) => Outcome::error(status, "нет такого действия в диалоге NPC"),
+                }
+            }
             Command::EnterWorld => self.send_game(client::enter_world()),
             Command::Logout => self.send_game(client::logout()),
             Command::Restart => self.send_game(client::restart()),
@@ -993,6 +1014,26 @@ impl Runtime {
             ),
             Command::UseItem { object_id } => self.send_game(client::use_item(object_id)),
             Command::RequestItemList => self.send_game(client::request_item_list()),
+            Command::RequestQuestList => self.send_game(client::request_quest_list()),
+            Command::DropItem {
+                object_id, count, ..
+            }
+            | Command::DestroyItem { object_id, count }
+                if object_id == 0 || count == 0 =>
+            {
+                Outcome::error(
+                    Status::InvalidRequest,
+                    "нужны ненулевые object_id и количество",
+                )
+            }
+            Command::DropItem {
+                object_id,
+                count,
+                position,
+            } => self.send_game(client::drop_item(object_id, count, position)),
+            Command::DestroyItem { object_id, count } => {
+                self.send_game(client::destroy_item(object_id, count))
+            }
             Command::CreateCharacter {
                 name,
                 race,

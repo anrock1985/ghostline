@@ -5,7 +5,7 @@
 //! внешнему приложению по запросу и не требует повторного разбора пакетов.
 
 use ghostline_l2::{Actor, ActorKind, InventoryChange, Item, WorldEvent};
-use ghostline_proto::control::WorldSnapshot;
+use ghostline_proto::control::{Status, WorldSnapshot};
 use std::collections::BTreeMap;
 
 /// Идентификаторы атрибутов `StatusUpdate` (Interlude).
@@ -45,6 +45,7 @@ pub struct World {
     pub entered_world: bool,
     pub last_event_ms: u64,
     pub forward_unknown: bool,
+    npc_dialog: Option<(u32, Vec<String>)>,
 }
 
 impl Default for World {
@@ -61,6 +62,7 @@ impl Default for World {
             entered_world: false,
             last_event_ms: 0,
             forward_unknown: false,
+            npc_dialog: None,
         }
     }
 }
@@ -90,6 +92,15 @@ impl World {
 
     pub fn set_phase(&mut self, phase: u8) {
         if self.phase != phase {
+            if self.phase == 3 {
+                self.own_id = 0;
+                self.own_name.clear();
+                self.target_id = 0;
+                self.actors.clear();
+                self.items.clear();
+                self.npc_dialog = None;
+                self.entered_world = false;
+            }
             self.phase = phase;
             self.generation = self.generation.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
@@ -98,6 +109,27 @@ impl World {
 
     pub fn own(&self) -> Option<&Actor> {
         self.actors.get(&self.own_id)
+    }
+
+    /// Снимает страницу при выборе действия, чтобы тайм-аут не привёл
+    /// к повторной отправке того же выбора.
+    pub fn take_npc_dialog_action(
+        &mut self,
+        dialog_revision: u32,
+        action_index: u16,
+    ) -> Result<String, Status> {
+        let Some((revision, actions)) = self.npc_dialog.as_ref() else {
+            return Err(Status::NotReady);
+        };
+        if *revision != dialog_revision {
+            return Err(Status::NotReady);
+        }
+        let action = actions
+            .get(usize::from(action_index))
+            .cloned()
+            .ok_or(Status::InvalidRequest)?;
+        self.npc_dialog = None;
+        Ok(action)
     }
 
     /// Совпадает ли объект с выбранным персонажем.
@@ -182,12 +214,18 @@ impl World {
                 // отдельно через `ItemList` и `InventoryUpdate`.
                 self.upsert_actor(actor.clone());
             }
-            WorldEvent::Moved { .. } => {
-                // `Moved` сообщает, куда объект направляется, а не где он
-                // находится. Позиция в снимке остаётся последней подтверждённой
-                // сервером; назначение доступно в самом событии.
+            WorldEvent::NpcDialog { actions, .. } if self.entered_world => {
+                self.npc_dialog = Some((self.revision, actions.clone()));
+            }
+            WorldEvent::Moved { .. } | WorldEvent::MovedToPawn { .. } => {
+                // Начало отрезка движения не заменяет подтверждённую позицию.
             }
             WorldEvent::Stopped {
+                object_id,
+                position,
+                heading,
+            }
+            | WorldEvent::PositionValidated {
                 object_id,
                 position,
                 heading,
@@ -244,10 +282,13 @@ impl World {
                     actor.dead = false;
                 }
             }
-            WorldEvent::WaitTypeChanged { object_id, .. } => {
+            WorldEvent::MoveTypeChanged { object_id, running } => {
                 if let Some(actor) = self.actors.get_mut(object_id) {
-                    actor.running = false;
+                    actor.running = *running;
                 }
+            }
+            WorldEvent::OwnTargetSelected { target_id, .. } => {
+                self.target_id = *target_id;
             }
             WorldEvent::TargetSelected {
                 object_id,
@@ -334,8 +375,8 @@ impl World {
                 existing.pvp_flag = actor.pvp_flag;
                 existing.karma = actor.karma;
                 existing.dead = actor.dead;
-                existing.running = actor.running;
                 existing.attackable = actor.attackable;
+                // Режим бега сохраняем: кадры появления его пока не декодируют.
             }
             None => {
                 self.actors.insert(actor.object_id, actor);
@@ -441,6 +482,120 @@ mod tests {
         let own = world.own().unwrap();
         assert_eq!(own.position, Position::new(10, 20, 30));
         assert_eq!(own.heading, 42);
+    }
+
+    #[test]
+    fn npc_movement_replay_updates_snapshot_only_after_position_validation() {
+        use ghostline_l2::server::{ServerEvent, decode_game};
+        use ghostline_proto::control::{ControlMessage, SessionEvent};
+
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        let object_id = 0x100b_3453;
+        let origin = Position::new(25416, 9688, -3696);
+        let destination = Position::new(25512, 9592, -3696);
+        let mut npc = Actor::new(object_id, ActorKind::Npc);
+        npc.position = origin;
+        world.apply(WorldEvent::NpcInfo { actor: npc }, 2);
+
+        let movement_frame = [
+            0x1f, 0, 0x01, 0x53, 0x34, 0x0b, 0x10, 0xa8, 0x63, 0, 0, 0x78, 0x25, 0, 0, 0x90, 0xf1,
+            0xff, 0xff, 0x48, 0x63, 0, 0, 0xd8, 0x25, 0, 0, 0x90, 0xf1, 0xff, 0xff,
+        ];
+        let ServerEvent::World(event) = decode_game(&movement_frame).unwrap() else {
+            panic!("ожидалось событие мира");
+        };
+        assert_eq!(
+            world.apply(event, 3).forward,
+            Some(WorldEvent::Moved {
+                object_id,
+                destination,
+            })
+        );
+        assert_eq!(world.snapshot(3).actors[1].position, origin);
+
+        let validation_frame = [
+            0x17, 0, 0x61, 0x53, 0x34, 0x0b, 0x10, 0xa8, 0x63, 0, 0, 0x78, 0x25, 0, 0, 0x90, 0xf1,
+            0xff, 0xff, 0xff, 0xdf, 0, 0,
+        ];
+        let ServerEvent::World(event) = decode_game(&validation_frame).unwrap() else {
+            panic!("ожидалось событие мира");
+        };
+        let published = world.apply(event, 4).forward.unwrap();
+        let message = ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: world.revision,
+            event: SessionEvent::World(published),
+        };
+        let frame = message.encode_frame(0, 1).unwrap();
+        assert_eq!(&frame[26..28], &25_u16.to_le_bytes());
+        assert_eq!(
+            ControlMessage::decode_frame(&frame).unwrap().1,
+            ControlMessage::SessionEvent {
+                session_id: 1,
+                revision: world.revision,
+                event: SessionEvent::World(WorldEvent::PositionValidated {
+                    object_id,
+                    position: destination,
+                    heading: 0xdfff,
+                }),
+            }
+        );
+        let snapshot = world.snapshot(4);
+        assert_eq!(snapshot.actors[1].position, destination);
+        assert_eq!(snapshot.actors[1].heading, 0xdfff);
+        assert_eq!(snapshot.own.unwrap().position, Position::new(1, 2, 3));
+    }
+
+    #[test]
+    fn move_to_pawn_leaves_confirmed_position_and_selection_intact() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        let event = WorldEvent::MovedToPawn {
+            object_id: 7,
+            target_id: 8,
+            distance: 40,
+            origin: Position::new(10, 20, 30),
+        };
+
+        assert_eq!(world.apply(event.clone(), 2).forward, Some(event));
+        let snapshot = world.snapshot(2);
+        assert_eq!(snapshot.own.unwrap().position, Position::new(1, 2, 3));
+        assert_eq!(snapshot.target_id, 0);
+        assert_eq!(snapshot.actors.len(), 1);
+    }
+
+    #[test]
+    fn position_validation_updates_own_actor_without_recreating_removed_objects() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        let own_position = Position::new(10, 20, 30);
+        world.apply(
+            WorldEvent::PositionValidated {
+                object_id: 7,
+                position: own_position,
+                heading: 42,
+            },
+            2,
+        );
+
+        let npc = Actor::new(8, ActorKind::Npc);
+        world.apply(WorldEvent::NpcInfo { actor: npc }, 3);
+        world.apply(WorldEvent::Removed { object_id: 8 }, 4);
+        world.apply(
+            WorldEvent::PositionValidated {
+                object_id: 8,
+                position: Position::new(40, 50, 60),
+                heading: 43,
+            },
+            5,
+        );
+
+        let snapshot = world.snapshot(5);
+        let own = snapshot.own.unwrap();
+        assert_eq!(own.position, own_position);
+        assert_eq!(own.heading, 42);
+        assert_eq!(snapshot.actors, vec![own]);
     }
 
     #[test]
@@ -588,10 +743,21 @@ mod tests {
     fn logout_publishes_return_to_character_selection() {
         let mut world = World::default();
         world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 8,
+                color: -3,
+            },
+            1,
+        );
         let applied = world.apply(WorldEvent::Logout, 2);
         assert!(applied.left_world);
         assert!(!world.entered_world);
         assert_eq!(world.phase, 2);
+        let snapshot = world.snapshot(2);
+        assert_eq!(snapshot.target_id, 0);
+        assert!(snapshot.actors.is_empty());
+        assert!(snapshot.own.is_none());
         // Повторный `Logout` не создаёт второго события выхода.
         let repeated = world.apply(WorldEvent::Logout, 3);
         assert!(!repeated.left_world);
@@ -605,6 +771,110 @@ mod tests {
         assert_eq!(snapshot.own.unwrap().object_id, 7);
         assert_eq!(snapshot.actors.len(), 1);
         assert_eq!(snapshot.phase, 3);
+    }
+
+    #[test]
+    fn npc_dialog_state_follows_latest_page_and_is_cleared_on_leaving_world() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::NpcDialog {
+                dialog_id: 5,
+                html: String::new(),
+                actions: vec!["npc_270950249_Quest".to_owned()],
+            },
+            2,
+        );
+        assert_eq!(world.npc_dialog.as_ref().unwrap().0, world.revision);
+        let first_revision = world.revision;
+        assert_eq!(
+            world.take_npc_dialog_action(first_revision, 1),
+            Err(Status::InvalidRequest)
+        );
+        assert_eq!(
+            world.take_npc_dialog_action(first_revision, 0),
+            Ok("npc_270950249_Quest".to_owned())
+        );
+        assert_eq!(
+            world.take_npc_dialog_action(first_revision, 0),
+            Err(Status::NotReady)
+        );
+        world.apply(
+            WorldEvent::NpcDialog {
+                dialog_id: 5,
+                html: String::new(),
+                actions: Vec::new(),
+            },
+            3,
+        );
+        assert_eq!(world.npc_dialog, Some((world.revision, Vec::new())));
+        assert_eq!(
+            world.take_npc_dialog_action(first_revision, 0),
+            Err(Status::NotReady)
+        );
+        world.apply(WorldEvent::Logout, 4);
+        assert!(world.npc_dialog.is_none());
+    }
+
+    #[test]
+    fn own_target_is_confirmed_without_coordinates_and_only_own_actor_can_clear_it() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 8,
+                color: -3,
+            },
+            2,
+        );
+        world.apply(
+            WorldEvent::TargetUnselected {
+                object_id: 8,
+                position: Position::default(),
+            },
+            3,
+        );
+        assert_eq!(world.snapshot(3).target_id, 8);
+
+        world.apply(
+            WorldEvent::TargetUnselected {
+                object_id: 7,
+                position: Position::default(),
+            },
+            4,
+        );
+        assert_eq!(world.snapshot(4).target_id, 0);
+    }
+
+    #[test]
+    fn posture_and_actor_refresh_do_not_overwrite_run_mode() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::MoveTypeChanged {
+                object_id: 7,
+                running: true,
+            },
+            2,
+        );
+        world.apply(
+            WorldEvent::WaitTypeChanged {
+                object_id: 7,
+                wait_type: 0,
+                position: Position::new(1, 2, 3),
+            },
+            3,
+        );
+        world.apply(user_info(7), 4);
+        assert!(world.snapshot(4).own.unwrap().running);
+        world.apply(
+            WorldEvent::MoveTypeChanged {
+                object_id: 7,
+                running: false,
+            },
+            5,
+        );
+        assert!(!world.snapshot(5).own.unwrap().running);
     }
 
     #[test]

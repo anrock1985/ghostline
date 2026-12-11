@@ -56,6 +56,18 @@ pub fn action(object_id: u32, origin: Position, shift_flag: u8) -> Result<Vec<u8
     build(0x04, &body)
 }
 
+/// Штатный ответ клиента на выбор действия из диалога NPC (`0x21`).
+pub fn npc_dialog_action(action: &str) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::new();
+    put_utf16(&mut body, action);
+    build(0x21, &body)
+}
+
+/// `RequestQuestList` (`0x63`): обновить журнал заданий.
+pub fn request_quest_list() -> Result<Vec<u8>, DecodeError> {
+    build(0x63, &[])
+}
+
 /// `Attack` (`0x0A`): обычная атака объекта.
 pub fn attack(object_id: u32, origin: Position, shift_flag: u8) -> Result<Vec<u8>, DecodeError> {
     let mut body = Vec::with_capacity(17);
@@ -71,9 +83,9 @@ pub fn use_skill(
     ctrl_pressed: bool,
     shift_pressed: bool,
 ) -> Result<Vec<u8>, DecodeError> {
-    let mut body = Vec::with_capacity(6);
+    let mut body = Vec::with_capacity(9);
     body.extend_from_slice(&skill_id.to_le_bytes());
-    body.push(u8::from(ctrl_pressed));
+    body.extend_from_slice(&u32::from(ctrl_pressed).to_le_bytes());
     body.push(u8::from(shift_pressed));
     build(0x2F, &body)
 }
@@ -130,6 +142,23 @@ pub fn use_item(object_id: u32) -> Result<Vec<u8>, DecodeError> {
 /// `RequestItemList` (`0x0F`).
 pub fn request_item_list() -> Result<Vec<u8>, DecodeError> {
     build(0x0F, &[])
+}
+
+/// `RequestDropItem` (`0x12`): выбросить указанное количество в заданную точку.
+pub fn drop_item(object_id: u32, count: u32, position: Position) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(20);
+    body.extend_from_slice(&object_id.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
+    put_position(&mut body, position);
+    build(0x12, &body)
+}
+
+/// `RequestDestroyItem` (`0x59`): уничтожить количество предметов из стопки.
+pub fn destroy_item(object_id: u32, count: u32) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&object_id.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
+    build(0x59, &body)
 }
 
 /// `RequestSocialAction` (`0x1B`).
@@ -272,6 +301,36 @@ mod tests {
         assert_eq!(attack.len(), 20);
         assert_eq!(attack[2], 0x0A);
         assert_eq!(*attack.last().unwrap(), 1);
+    }
+
+    #[test]
+    fn skill_request_matches_live_client_and_preserves_modifier_widths() {
+        assert_eq!(
+            hex(&use_skill(1177, false, false).unwrap()),
+            "0c002f990400000000000000"
+        );
+        assert_eq!(
+            hex(&use_skill(1177, true, true).unwrap()),
+            "0c002f990400000100000001"
+        );
+    }
+
+    #[test]
+    fn item_drop_and_destroy_match_interlude_layouts() {
+        assert_eq!(
+            hex(&drop_item(7, 2, Position::new(1, -2, 3)).unwrap()),
+            "170012070000000200000001000000feffffff03000000"
+        );
+        assert_eq!(hex(&destroy_item(7, 2).unwrap()), "0b00590700000002000000");
+    }
+
+    #[test]
+    fn npc_dialog_action_matches_client_selection() {
+        assert_eq!(
+            hex(&npc_dialog_action("npc_270950249_Quest").unwrap()),
+            "2b00216e00700063005f003200370030003900350030003200340039005f00510075006500730074000000"
+        );
+        assert_eq!(hex(&request_quest_list().unwrap()), "030063");
     }
 
     #[test]
