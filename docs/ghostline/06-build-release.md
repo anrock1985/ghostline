@@ -176,7 +176,6 @@ logs/ghostline-adapter-<PID-l2>.log
 
 ## 9. Связанные документы
 
-* [Среда разработки](06-build-release.md) — этот документ.
 * [Инструкция комплекта](../../packaging/INSTRUCTIONS.md) — для оператора.
 * [Диагностика](07-diagnostics-and-signatures.md) — разбор журналов.
-* [Требования](08-requirements.md) — критерии выпуска.
+* [Требования](../requirements.md) — критерии выпуска.

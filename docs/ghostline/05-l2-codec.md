@@ -62,15 +62,15 @@ let frame = ghostline_l2::frame(0x38, &body)?;
 | `logout()` | `0x09` | Выход |
 | `restart()` | `0x46` | Рестарт |
 | `restart_point(point)` | `0x6D` | Точка возрождения |
-| `validate_position(x, y, z, heading)` | `0x48` | Коррекция позиции |
+| `validate_position(position, heading, data)` | `0x48` | Коррекция позиции |
 | `use_item(object_id)` | `0x14` | Использовать предмет |
 | `request_item_list()` | `0x0F` | Запросить инвентарь |
 | `request_social_action(action)` | `0x1B` | Социальное действие |
 | `change_wait_type(wait_type)` | `0x1D` | Смена состояния ожидания |
-| `change_move_type(move_type)` | `0x1E` | Режим движения |
+| `change_move_type(move_type)` | `0x1C` | Режим движения |
 | `char_selected(slot)` | `0x0D` | Выбор персонажа |
 | `login_request(opcode, ids, server_id)` | `0x02`/`0x05` | Выбор сервера / список |
-| `protocol_version(version)` | `0x0B` | Версия протокола |
+| `protocol_version(version)` | `0x00` | Версия протокола |
 | `request_key_mapping()` | `0xD0/0x0008` | Запрос раскладки |
 
 Особенности:
@@ -96,6 +96,7 @@ let frame = ghostline_l2::frame(0x38, &body)?;
 | `0x07` | `PlayOk` | `id1: u32`, `id2: u32` |
 | `0x13` | `CharacterSelection` | список `CharacterSummary` |
 | `0x15` | `CharacterSelected` | `name`, `object_id` |
+| `0x01`/`0x06`/`0x14` | `LoginFailed` | `reason: u32` |
 | другое | `Unknown` | `opcode`, сырой кадр |
 
 `decode_game` разбирает игровое соединение. Список персонажей `0x13` на

@@ -24,8 +24,6 @@
 | [`research`](research/README.md) | Архитектурные исследования, перенесённые из `eidolon` |
 | [`scanner`](scanner/SCANNER_DESIGN.md) | Проект сканера сигнатур |
 | [`development`](development/windows-environment.md) | Среда разработки и цикл выпуска |
-| [`protocol-v1.md`](protocol-v1.md) | Прежняя спецификация IPC v1 (перенесена в каталог `ghostline`) |
-| [`control-protocol-v1.md`](control-protocol-v1.md) | Прежняя спецификация управляющего протокола (перенесена в каталог `external`) |
 | [`SIGNATURE_LEARNING.md`](SIGNATURE_LEARNING.md) | Заметки по обучению сигнатур |
 
 Номера документов, даты прогонов и ссылки внутри архива отражают тот момент,
@@ -35,6 +33,6 @@
 
 * Рабочие инструкции на архив не ссылаются: ссылки на архив допустимы только
   как историческая справка.
-* Опубликованные адреса сохранены: см. редиректы
-  [`docs/protocol-v1.md`](../protocol-v1.md) и
-  [`docs/control-protocol-v1.md`](../control-protocol-v1.md).
+* Прежние адреса `docs/protocol-v1.md` и `docs/control-protocol-v1.md` убраны:
+  действующие спецификации — [`docs/ghostline/04-ipc-v1.md`](../ghostline/04-ipc-v1.md)
+  и [`docs/external/03-control-protocol.md`](../external/03-control-protocol.md).

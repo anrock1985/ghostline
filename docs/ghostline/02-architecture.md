@@ -27,7 +27,9 @@
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-Схема: [`architecture.dot`](architecture.dot) / [`architecture.svg`](architecture.svg).
+![Компоненты, процессы и каналы](architecture.svg)
+
+Исходник схемы — [`architecture.dot`](architecture.dot).
 
 ## 2. Крейты
 
@@ -132,7 +134,7 @@ ghostline-ctl attach --pid N --backend engine_packet --log-dir DIR
 | Слой | Модули | Проверка |
 |---|---|---|
 | Переносимый | `backend`, `hook::engine`, `hook::packet`, `hook::events`, `hook::profile`, `hook::session`, `hook::rtti`, `hook::image`, `hook::debug` | `cargo test -p ghostline-adapter` на любой ОС |
-| Windows | `hook::runtime`, `hook::win`, `hook::scanner`, `hook::signature_*`, `hook::call_graph`, `hook::stack_walker`, `hook::memory_dumper`, `hook::imports`, `hook::exports`, `diag` | Только сборка под Windows |
+| Windows | `hook::runtime`, `hook::win`, `hook::scanner`, `hook::signature_*`, `hook::call_graph`, `hook::stack_walker`, `hook::memory_dumper`, `hook::imports`, `hook::exports`, `diag` (сборка платформенной части) | Только сборка под Windows |
 
 Переносимый слой отвечает за:
 
@@ -192,8 +194,9 @@ IPC SendPacket
   → StopAck / закрытие процесса
 ```
 
-Схема: [`session-lifecycle.dot`](session-lifecycle.dot) /
-[`session-lifecycle.svg`](session-lifecycle.svg).
+![Стадии сессии и переходы](session-lifecycle.svg)
+
+Исходник схемы — [`session-lifecycle.dot`](session-lifecycle.dot).
 
 Стадия `Disconnected` после `InGame` в одном соединении не публикуется:
 конец сеанса выражается `Closing`. Поздний кадр авторизационного сокета не
@@ -206,7 +209,6 @@ IPC SendPacket
 | Несовпадение SHA-256 профиля | Хуки не ставятся, бэкенд остаётся `none`, клиент жив |
 | Не найден пролог тела | Хук не ставится, причина в журнале |
 | Не найдена сигнатура | Используется RVA профиля после проверки; иначе отказ |
-| Канал занят | `ERROR_PIPE_BUSY`, клиент повторяет подключение |
 | Разрыв канала | Сессия агента публикует `Error` и `Disconnected` |
 | Переполнение очереди событий | События отбрасываются, приходит `BUSY` с числом потерь |
 | Ошибка команды | Сессия остаётся живой, ошибка возвращается в ответе |

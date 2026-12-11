@@ -484,5 +484,6 @@ MP, `0x09` — текущее HP, `0x0A` — текущее MP, `0x0F` — ур�
   │ ◄────────────────────────────────────│
 ```
 
-Схема: [`message-flow.dot`](message-flow.dot) /
-[`message-flow.svg`](message-flow.svg).
+![Последовательность запросов и событий](message-flow.svg)
+
+Исходник схемы — [`message-flow.dot`](message-flow.dot).

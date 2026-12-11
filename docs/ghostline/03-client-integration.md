@@ -111,8 +111,9 @@ body = engine_base + rva
 чтобы видеть, какое тело реально находится на живом пути, и не ставить
 функциональный хук наугад.
 
-Полная схема: [`hook-paths.dot`](hook-paths.dot) /
-[`hook-paths.svg`](hook-paths.svg).
+![Пути приёма и отправки внутри Engine.dll](hook-paths.svg)
+
+Исходник схемы — [`hook-paths.dot`](hook-paths.dot).
 
 ## 6. Определение потока и стадии
 
@@ -139,8 +140,9 @@ body = engine_base + rva
 Кадр смены стадии публикуется **перед** пакетом, который вызвал переход.
 Потребитель сначала узнаёт стадию, затем видит пакет в её контексте.
 
-Схема: [`session-lifecycle.dot`](session-lifecycle.dot) /
-[`session-lifecycle.svg`](session-lifecycle.svg).
+![Стадии сессии и переходы](session-lifecycle.svg)
+
+Исходник схемы — [`session-lifecycle.dot`](session-lifecycle.dot).
 
 ## 7. Отправка команд потребителя
 
@@ -187,7 +189,9 @@ IPC-поток
 раскладке. Если объект не найден или страница не исполняемая, вызов
 отменяется, а причина пишется в журнал.
 
-Схема: [`auth-flow.dot`](auth-flow.dot) / [`auth-flow.svg`](auth-flow.svg).
+![Автоматический вход от auth до мира](auth-flow.svg)
+
+Исходник схемы — [`auth-flow.dot`](auth-flow.dot).
 
 ## 9. Динамическое разрешение адресов
 

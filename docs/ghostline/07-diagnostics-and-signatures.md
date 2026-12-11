@@ -126,8 +126,9 @@ scan_engine_bodies(layout)
   └─ вернуть список (name, rva)
 ```
 
-Схема: [`signature-scan.dot`](signature-scan.dot) /
-[`signature-scan.svg`](signature-scan.svg).
+![Порядок поиска сигнатуры](signature-scan.svg)
+
+Исходник схемы — [`signature-scan.dot`](signature-scan.dot).
 
 ### 4.3. Быстрый префикс
 
@@ -166,10 +167,24 @@ scan_engine_bodies(layout)
 ```json
 {
   "engine_sha256": "...",
-  "profile_version": "...",
+  "profile_version": "ls-x10",
   "addresses": {
-    "ReceivedRawPacket": { "rva": 465440, "prologue": [85, 139, 236] },
-    "SendRawBunch": { "rva": 4599808, "prologue": [85, 139, 236] }
+    "ReceivedRawPacket": {
+      "name": "ReceivedRawPacket",
+      "rva": 465440,
+      "engine_sha256": "...",
+      "profile_version": "ls-x10",
+      "found_at": 0,
+      "prologue_bytes": [85, 139, 236]
+    },
+    "SendRawBunch": {
+      "name": "SendRawBunch",
+      "rva": 4599808,
+      "engine_sha256": "...",
+      "profile_version": "ls-x10",
+      "found_at": 0,
+      "prologue_bytes": [85, 139, 236]
+    }
   }
 }
 ```
@@ -184,7 +199,7 @@ scan_engine_bodies(layout)
 
 После успешной установки хука backward scanner ищет точку входа функции:
 
-1. От текущего адреса назад до 256 байт.
+1. От текущего адреса назад до `16384` байт (`find_function_entry_backward_default`).
 2. Ищет стандартный пролог `55 8B EC` или SEH-пролог.
 3. Берёт байты от пролога до уникальной части.
 4. Строит маску: конкретные байты — `0xFF`, переменные — `0x00`.
@@ -202,9 +217,11 @@ scan_engine_bodies(layout)
 | `send` | Журнал/сводка | Отправленные кадры |
 | `lost` | Сводка | Потерянные события |
 | `errors` | Сводка | Ошибки разбора/канала |
-| `scan_ms` | Журнал | Время поиска |
-| `cache_hit` | Журнал | Источник адреса |
-| `queue_depth` | Журнал | Глубина очереди отправки |
+| `scan_time_ms` | Результат сканирования | Время поиска тела функции |
+
+Источник адреса виден по записи в `addresses_cache.json` (`engine_sha256`,
+`profile_version`); отдельной метрики попадания в кэш нет. Глубины очереди
+отправки в журнале нет — о переполнении агент сообщает событием `BUSY`.
 
 В норме `lost=0`, `errors=0`; рост `lost` означает переполнение очереди, рост
 `errors` — проблему разбора или канала.
