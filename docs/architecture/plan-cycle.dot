@@ -1,0 +1,33 @@
+digraph PlanCycle {
+    graph [bgcolor="#FFFFFF" ranksep=0.46 nodesep=0.39 pad=0.24 splines=polyline outputorder=edgesfirst]
+    node [fontname="Arial" fontsize=15 fontcolor="#132D44" shape=box style="filled,rounded" margin="0.20,0.12" penwidth=1.3]
+    edge [fontname="Arial" fontsize=12 fontcolor="#3C5368" color="#597187" penwidth=1.25 arrowsize=0.72]
+
+    scope [label="Eidolon выбирает часть плана\nСценарий и критерий успеха" fillcolor="#E6F0FF" color="#4273AD"]
+    change [label="Разработчик вносит правки\nи проверяет их локально" fillcolor="#E6F0FF" color="#4273AD"]
+    prepare [label="Сверить состав и зависимости\nСообщить о готовности" fillcolor="#E6F0FF" color="#4273AD"]
+    decision [label="Решение человека\nо выпуске" fillcolor="#FFF1D6" color="#C88B2F"]
+    package [label="Собрать и проверить\nсогласованный комплект" fillcolor="#E6F0FF" color="#4273AD"]
+    run [label="Оператор на стенде\nПрогон и журналы" fillcolor="#E6F0FF" color="#4273AD"]
+    review [label="Сверить результат\nс критерием приёмки" fillcolor="#FFF1D6" color="#C88B2F"]
+    bridge [label="Ghostline разбирает задачу\nОтвет и проверка исправления" fillcolor="#F1ECFC" color="#8565B0"]
+    accepted [label="Eidolon принимает результат\nи сверяет остальные критерии" fillcolor="#DDF5EE" color="#258572"]
+    complete [label="Закрыть план\nИтоги и доказательства" fillcolor="#DDF5EE" color="#258572"]
+
+    scope -> change [label=" цель определена "]
+    change -> prepare [label=" нужен новый выпуск "]
+    prepare -> decision [label=" готово "]
+    decision -> package [label=" отдельная команда "]
+    prepare -> change [label=" есть препятствия " color="#B57618" constraint=false]
+    package -> run [label=" ZIP проверен "]
+    run -> review [label=" данные прогона "]
+    change -> review [label="    достаточно    \n    локального теста    " color="#4273AD"]
+    review -> accepted [label=" подтверждено "]
+    accepted -> complete [label=" всё принято "]
+    review -> run [label=" тот же ZIP,\nновая попытка " color="#B57618" constraint=false]
+    review -> change [label="   ошибка Eidolon   " color="#B57618" constraint=false]
+    review -> bridge [label=" задача для Ghostline " color="#8565B0"]
+    bridge -> change [label=" ответ по задаче " color="#8565B0" constraint=false]
+    accepted -> scope [label=" остались\nкритерии " color="#258572" constraint=false]
+    {rank=same; package; bridge}
+}

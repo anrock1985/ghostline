@@ -1,6 +1,6 @@
 # Инварианты. Проверка архитектуры
 
-[Реестр проекта](../INVARIANTS.md) · [REQUIREMENT-IG-07](../docs/requirements.md#requirement-ig-07) · [Проверка целевого процесса](loader_x86.c)
+[Реестр проекта](../INVARIANTS.md) · [REQUIREMENT-INT-IG-07](../docs/requirements/integration/README.md#requirement-int-ig-07) · [Проверка целевого процесса](loader_x86.c)
 
 ## INV-GL-13
 

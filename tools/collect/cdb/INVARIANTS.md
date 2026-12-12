@@ -1,6 +1,6 @@
 # Инварианты. Завершение запуска CDB
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DIAG-01](../../../docs/requirements.md#requirement-diag-01) · [Сценарий запуска](run-collect.cmd)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INFRA-DIAG-01](../../../docs/requirements/infrastructure/README.md#requirement-infra-diag-01) · [Сценарий запуска](run-collect.cmd)
 
 ## INV-GL-16
 

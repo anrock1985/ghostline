@@ -1,6 +1,6 @@
 # Инварианты. Проверка таймаута CLI
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DIAG-01](../../../docs/requirements.md#requirement-diag-01) · [Интеграционный тест на Unix](attach_deadline.rs)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INFRA-DIAG-01](../../../docs/requirements/infrastructure/README.md#requirement-infra-diag-01) · [Интеграционный тест на Unix](attach_deadline.rs)
 
 ## INV-GL-14
 

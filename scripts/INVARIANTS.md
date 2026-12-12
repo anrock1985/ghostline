@@ -1,6 +1,6 @@
 # Инварианты. Сборка релиза
 
-[Реестр проекта](../INVARIANTS.md) · [REQUIREMENT-DOC-03](../docs/requirements.md#requirement-doc-03) · [Сценарий сборки](build-windows.sh)
+[Реестр проекта](../INVARIANTS.md) · [REQUIREMENT-INFRA-DOC-03](../docs/requirements/infrastructure/README.md#requirement-infra-doc-03) · [Общий цикл выпуска](../docs/release-cycle.md) · [Сценарий сборки](build-windows.sh)
 
 ## INV-GL-06
 

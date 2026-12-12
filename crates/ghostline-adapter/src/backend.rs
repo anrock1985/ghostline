@@ -74,7 +74,7 @@ impl BackendMode {
     /// `+0x74`, подмена ячейки vtable шифра `+0x78`) с `PKT_DECRYPTED`;
     /// потребитель отличает их по флагу кадра, а не по биту способности.
     /// Маска при активном бэкенде — `0x0F`, без бэкенда — `0x03`
-    /// (`docs/archive/stage1/14-decrypted-capture.md`, разделы 6–9).
+    /// (см. `docs/ghostline/04-ipc-v1.md`).
     pub fn capabilities(self) -> u32 {
         if self.hooks_engine() {
             // Намерение режима: оба открытых потока ожидаются. Фактическая

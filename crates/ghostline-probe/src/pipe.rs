@@ -12,7 +12,7 @@
 //! адресу. Так [`Transport::send`](crate::Transport::send) и
 //! [`Transport::recv`](crate::Transport::recv) получают общий абсолютный дедлайн
 //! и не могут «съесть» окно наблюдения
-//! (`docs/archive/stage1/14-decrypted-capture.md`, раздел 12). По дедлайну операция
+//! (см. `docs/ghostline/07-diagnostics-and-signatures.md`). По дедлайну операция
 //! отменяется через `CancelIoEx` и дожидается окончательного результата —
 //! прошлая версия получала `ERROR_IO_INCOMPLETE` (996) из-за времени жизни
 //! структуры и повторного использования события, чего здесь нет.
@@ -163,7 +163,7 @@ mod imp {
     const INFINITE: u32 = 0xFFFF_FFFF;
 
     /// `OVERLAPPED` в раскладке Win32: фиксированный размер для x86 и x64 при
-    /// использовании `usize` под указатели (`docs/archive/stage1/...` шаг 4).
+    /// использовании `usize` под указатели (см. `docs/ghostline/07-diagnostics-and-signatures.md`).
     #[repr(C)]
     #[derive(Default)]
     struct Overlapped {

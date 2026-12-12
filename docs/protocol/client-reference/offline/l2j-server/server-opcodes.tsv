@@ -1,0 +1,905 @@
+profile	service	direction	opcode	subtype	message	header_evidence
+acis-409-interlude	game	S2C	0x00		VersionCheck	literal
+acis-409-interlude	game	S2C	0x01		MoveToLocation	literal
+acis-409-interlude	game	S2C	0x02		NpcSay	literal
+acis-409-interlude	game	S2C	0x03		CharInfo	body-verified
+acis-409-interlude	game	S2C	0x04		UserInfo	literal
+acis-409-interlude	game	S2C	0x05		Attack	literal
+acis-409-interlude	game	S2C	0x06		Die	body-verified
+acis-409-interlude	game	S2C	0x07		Revive	literal
+acis-409-interlude	game	S2C	0x0B		SpawnItem	literal
+acis-409-interlude	game	S2C	0x0C		DropItem	literal
+acis-409-interlude	game	S2C	0x0D		GetItem	literal
+acis-409-interlude	game	S2C	0x0E		StatusUpdate	literal
+acis-409-interlude	game	S2C	0x0F		NpcHtmlMessage	literal
+acis-409-interlude	game	S2C	0x10		SellList	literal
+acis-409-interlude	game	S2C	0x11		BuyList	literal
+acis-409-interlude	game	S2C	0x12		DeleteObject	literal
+acis-409-interlude	game	S2C	0x13		CharSelectInfo	body-verified
+acis-409-interlude	game	S2C	0x15		CharSelected	literal
+acis-409-interlude	game	S2C	0x16		NpcInfo	nested-class
+acis-409-interlude	game	S2C	0x16		PcMorphInfo	nested-class
+acis-409-interlude	game	S2C	0x16		SummonInfo	nested-class
+acis-409-interlude	game	S2C	0x17		NewCharacterSuccess	literal
+acis-409-interlude	game	S2C	0x19		CharCreateOk	literal
+acis-409-interlude	game	S2C	0x1A		CharCreateFail	literal
+acis-409-interlude	game	S2C	0x1B		ItemList	literal
+acis-409-interlude	game	S2C	0x1C		SunRise	literal
+acis-409-interlude	game	S2C	0x1D		SunSet	literal
+acis-409-interlude	game	S2C	0x1E		TradeStart	body-verified
+acis-409-interlude	game	S2C	0x20		TradeOwnAdd	literal
+acis-409-interlude	game	S2C	0x21		TradeOtherAdd	literal
+acis-409-interlude	game	S2C	0x22		SendTradeDone	literal
+acis-409-interlude	game	S2C	0x23		CharDeleteOk	literal
+acis-409-interlude	game	S2C	0x24		CharDeleteFail	literal
+acis-409-interlude	game	S2C	0x25		ActionFailed	literal
+acis-409-interlude	game	S2C	0x26		ServerClose	literal
+acis-409-interlude	game	S2C	0x27		InventoryUpdate	player
+acis-409-interlude	game	S2C	0x27		PetInventoryUpdate	player
+acis-409-interlude	game	S2C	0x28		TeleportToLocation	literal
+acis-409-interlude	game	S2C	0x29		TargetSelected	literal
+acis-409-interlude	game	S2C	0x2A		TargetUnselected	literal
+acis-409-interlude	game	S2C	0x2B		AutoAttackStart	literal
+acis-409-interlude	game	S2C	0x2C		AutoAttackStop	literal
+acis-409-interlude	game	S2C	0x2D		SocialAction	literal
+acis-409-interlude	game	S2C	0x2E		ChangeMoveType	literal
+acis-409-interlude	game	S2C	0x2F		ChangeWaitType	literal
+acis-409-interlude	game	S2C	0x30		ManagePledgePower	literal
+acis-409-interlude	game	S2C	0x32		AskJoinPledge	literal
+acis-409-interlude	game	S2C	0x33		JoinPledge	literal
+acis-409-interlude	game	S2C	0x39		AskJoinParty	literal
+acis-409-interlude	game	S2C	0x3A		JoinParty	literal
+acis-409-interlude	game	S2C	0x41		WarehouseDepositList	literal
+acis-409-interlude	game	S2C	0x42		WarehouseWithdrawList	literal
+acis-409-interlude	game	S2C	0x44		ShortCutRegister	literal
+acis-409-interlude	game	S2C	0x45		ShortCutInit	literal
+acis-409-interlude	game	S2C	0x46		ShortCutDelete	literal
+acis-409-interlude	game	S2C	0x47		StopMove	literal
+acis-409-interlude	game	S2C	0x48		MagicSkillUse	literal
+acis-409-interlude	game	S2C	0x49		MagicSkillCanceled	literal
+acis-409-interlude	game	S2C	0x4A		BoatSay	inherited
+acis-409-interlude	game	S2C	0x4A		CreatureSay	literal
+acis-409-interlude	game	S2C	0x4B		EquipUpdate	literal
+acis-409-interlude	game	S2C	0x4C		DoorInfo	literal
+acis-409-interlude	game	S2C	0x4D		DoorStatusUpdate	literal
+acis-409-interlude	game	S2C	0x4E		PartySmallWindowAll	literal
+acis-409-interlude	game	S2C	0x4F		PartySmallWindowAdd	literal
+acis-409-interlude	game	S2C	0x50		PartySmallWindowDeleteAll	literal
+acis-409-interlude	game	S2C	0x51		PartySmallWindowDelete	literal
+acis-409-interlude	game	S2C	0x52		PartySmallWindowUpdate	literal
+acis-409-interlude	game	S2C	0x53		PledgeShowMemberListAll	literal
+acis-409-interlude	game	S2C	0x54		PledgeShowMemberListUpdate	literal
+acis-409-interlude	game	S2C	0x55		PledgeShowMemberListAdd	literal
+acis-409-interlude	game	S2C	0x56		PledgeShowMemberListDelete	literal
+acis-409-interlude	game	S2C	0x58		SkillList	literal
+acis-409-interlude	game	S2C	0x59		VehicleInfo	literal
+acis-409-interlude	game	S2C	0x5A		VehicleDeparture	literal
+acis-409-interlude	game	S2C	0x5B		OnVehicleCheckLocation	literal
+acis-409-interlude	game	S2C	0x5C		GetOnVehicle	literal
+acis-409-interlude	game	S2C	0x5D		GetOffVehicle	literal
+acis-409-interlude	game	S2C	0x5E		SendTradeRequest	literal
+acis-409-interlude	game	S2C	0x5F		RestartResponse	literal
+acis-409-interlude	game	S2C	0x60		MoveToPawn	literal
+acis-409-interlude	game	S2C	0x61		ValidateLocation	literal
+acis-409-interlude	game	S2C	0x62		StartRotation	literal
+acis-409-interlude	game	S2C	0x63		FinishRotation	literal
+acis-409-interlude	game	S2C	0x63		StopRotation	literal
+acis-409-interlude	game	S2C	0x64		SystemMessage	literal
+acis-409-interlude	game	S2C	0x65		StartPledgeWar	literal
+acis-409-interlude	game	S2C	0x67		StopPledgeWar	literal
+acis-409-interlude	game	S2C	0x69		SurrenderPledgeWar	literal
+acis-409-interlude	game	S2C	0x6C		PledgeCrest	literal
+acis-409-interlude	game	S2C	0x6D		SetupGauge	literal
+acis-409-interlude	game	S2C	0x6E		ShowBoard	literal
+acis-409-interlude	game	S2C	0x6F		ChooseInventoryItem	literal
+acis-409-interlude	game	S2C	0x71		MoveToLocationInVehicle	literal
+acis-409-interlude	game	S2C	0x72		StopMoveInVehicle	literal
+acis-409-interlude	game	S2C	0x73		ValidateLocationInVehicle	literal
+acis-409-interlude	game	S2C	0x74		TradeItemUpdate	literal
+acis-409-interlude	game	S2C	0x74		TradeUpdate	literal
+acis-409-interlude	game	S2C	0x75		TradePressOwnOk	literal
+acis-409-interlude	game	S2C	0x76		MagicSkillLaunched	literal
+acis-409-interlude	game	S2C	0x77		FriendAddRequestResult	literal
+acis-409-interlude	game	S2C	0x7B		FriendStatus	literal
+acis-409-interlude	game	S2C	0x7C		TradePressOtherOk	literal
+acis-409-interlude	game	S2C	0x7D		FriendAddRequest	literal
+acis-409-interlude	game	S2C	0x7E		LeaveWorld	literal
+acis-409-interlude	game	S2C	0x7F		AbnormalStatusUpdate	literal
+acis-409-interlude	game	S2C	0x80		QuestList	literal
+acis-409-interlude	game	S2C	0x81		EnchantResult	literal
+acis-409-interlude	game	S2C	0x82		PledgeShowMemberListDeleteAll	literal
+acis-409-interlude	game	S2C	0x83		PledgeInfo	literal
+acis-409-interlude	game	S2C	0x86		Ride	literal
+acis-409-interlude	game	S2C	0x88		PledgeShowInfoUpdate	literal
+acis-409-interlude	game	S2C	0x8A		AcquireSkillList	literal
+acis-409-interlude	game	S2C	0x8B		AcquireSkillInfo	literal
+acis-409-interlude	game	S2C	0x8C		ServerObjectInfo	literal
+acis-409-interlude	game	S2C	0x8E		AcquireSkillDone	literal
+acis-409-interlude	game	S2C	0x8F		GMViewCharacterInfo	literal
+acis-409-interlude	game	S2C	0x90		GMViewPledgeInfo	literal
+acis-409-interlude	game	S2C	0x91		GMViewSkillInfo	literal
+acis-409-interlude	game	S2C	0x93		GMViewQuestList	literal
+acis-409-interlude	game	S2C	0x94		GMViewItemList	literal
+acis-409-interlude	game	S2C	0x95		GMViewWarehouseWithdrawList	literal
+acis-409-interlude	game	S2C	0x96		PartyMatchList	literal
+acis-409-interlude	game	S2C	0x97		PartyMatchDetail	literal
+acis-409-interlude	game	S2C	0x98		PlaySound	literal
+acis-409-interlude	game	S2C	0x99		StaticObjectInfo	literal
+acis-409-interlude	game	S2C	0x9A		PrivateStoreManageListSell	literal
+acis-409-interlude	game	S2C	0x9B		PrivateStoreListSell	literal
+acis-409-interlude	game	S2C	0x9C		PrivateStoreMsgSell	literal
+acis-409-interlude	game	S2C	0x9D		ShowMiniMap	literal
+acis-409-interlude	game	S2C	0xA0		TutorialShowHtml	literal
+acis-409-interlude	game	S2C	0xA1		TutorialShowQuestionMark	literal
+acis-409-interlude	game	S2C	0xA2		TutorialEnableClientEvent	literal
+acis-409-interlude	game	S2C	0xA3		TutorialCloseHtml	literal
+acis-409-interlude	game	S2C	0xA6		MyTargetSelected	literal
+acis-409-interlude	game	S2C	0xA7		PartyMemberPosition	literal
+acis-409-interlude	game	S2C	0xA8		AskJoinAlly	literal
+acis-409-interlude	game	S2C	0xAE		AllyCrest	literal
+acis-409-interlude	game	S2C	0xB0		PetStatusShow	literal
+acis-409-interlude	game	S2C	0xB1		PetInfo	literal
+acis-409-interlude	game	S2C	0xB2		PetItemList	literal
+acis-409-interlude	game	S2C	0xB3		InventoryUpdate	other-playable
+acis-409-interlude	game	S2C	0xB3		PetInventoryUpdate	other-playable
+acis-409-interlude	game	S2C	0xB4		AllianceInfo	literal
+acis-409-interlude	game	S2C	0xB5		PetStatusUpdate	literal
+acis-409-interlude	game	S2C	0xB6		PetDelete	literal
+acis-409-interlude	game	S2C	0xB7		PrivateStoreManageListBuy	literal
+acis-409-interlude	game	S2C	0xB8		PrivateStoreListBuy	literal
+acis-409-interlude	game	S2C	0xB9		PrivateStoreMsgBuy	literal
+acis-409-interlude	game	S2C	0xBA		VehicleStarted	literal
+acis-409-interlude	game	S2C	0xBB		RequestTimeCheck	literal
+acis-409-interlude	game	S2C	0xC1		SkillCoolTime	literal
+acis-409-interlude	game	S2C	0xC2		PackageToList	literal
+acis-409-interlude	game	S2C	0xC3		PackageSendableList	literal
+acis-409-interlude	game	S2C	0xC4		Earthquake	literal
+acis-409-interlude	game	S2C	0xC5		FlyToLocation	literal
+acis-409-interlude	game	S2C	0xC7		SpecialCamera	literal
+acis-409-interlude	game	S2C	0xC8		NormalCamera	literal
+acis-409-interlude	game	S2C	0xC9		SiegeInfo	body-verified
+acis-409-interlude	game	S2C	0xCA		SiegeAttackerList	literal
+acis-409-interlude	game	S2C	0xCB		SiegeDefenderList	literal
+acis-409-interlude	game	S2C	0xCC		TitleUpdate	literal
+acis-409-interlude	game	S2C	0xCD		PledgeStatusChanged	literal
+acis-409-interlude	game	S2C	0xCE		RelationChanged	literal
+acis-409-interlude	game	S2C	0xCF		EventTrigger	literal
+acis-409-interlude	game	S2C	0xD0		MultiSellList	literal
+acis-409-interlude	game	S2C	0xD1		SetSummonRemainTime	literal
+acis-409-interlude	game	S2C	0xD4		Dice	literal
+acis-409-interlude	game	S2C	0xD5		Snoop	literal
+acis-409-interlude	game	S2C	0xD6		RecipeBookItemList	literal
+acis-409-interlude	game	S2C	0xD7		RecipeItemMakeInfo	body-verified
+acis-409-interlude	game	S2C	0xD8		RecipeShopManageList	literal
+acis-409-interlude	game	S2C	0xD9		RecipeShopSellList	literal
+acis-409-interlude	game	S2C	0xDA		RecipeShopItemInfo	literal
+acis-409-interlude	game	S2C	0xDB		RecipeShopMsg	literal
+acis-409-interlude	game	S2C	0xDC		ShowCalculator	literal
+acis-409-interlude	game	S2C	0xDD		MonRaceInfo	literal
+acis-409-interlude	game	S2C	0xDE		ShowTownMap	literal
+acis-409-interlude	game	S2C	0xDF		ObserverStart	literal
+acis-409-interlude	game	S2C	0xE0		ObserverEnd	literal
+acis-409-interlude	game	S2C	0xE1		ChairSit	literal
+acis-409-interlude	game	S2C	0xE2		HennaEquipList	literal
+acis-409-interlude	game	S2C	0xE3		HennaItemInfo	literal
+acis-409-interlude	game	S2C	0xE4		HennaInfo	literal
+acis-409-interlude	game	S2C	0xE5		HennaUnequipList	literal
+acis-409-interlude	game	S2C	0xE6		HennaItemUnequipInfo	literal
+acis-409-interlude	game	S2C	0xE7		SendMacroList	literal
+acis-409-interlude	game	S2C	0xE8		BuyListSeed	literal
+acis-409-interlude	game	S2C	0xE9		SellListProcure	literal
+acis-409-interlude	game	S2C	0xEA		GMHennaInfo	literal
+acis-409-interlude	game	S2C	0xEB		RadarControl	literal
+acis-409-interlude	game	S2C	0xEC		ClientSetTime	literal
+acis-409-interlude	game	S2C	0xED		ConfirmDlg	literal
+acis-409-interlude	game	S2C	0xEE		PartySpelled	literal
+acis-409-interlude	game	S2C	0xEF		ShopPreviewList	literal
+acis-409-interlude	game	S2C	0xF0		ShopPreviewInfo	literal
+acis-409-interlude	game	S2C	0xF1		CameraMode	literal
+acis-409-interlude	game	S2C	0xF2		ShowXMasSeal	literal
+acis-409-interlude	game	S2C	0xF3		EtcStatusUpdate	literal
+acis-409-interlude	game	S2C	0xF4		ShortBuffStatusUpdate	literal
+acis-409-interlude	game	S2C	0xF5		SSQStatus	body-verified
+acis-409-interlude	game	S2C	0xF6		PetitionVote	literal
+acis-409-interlude	game	S2C	0xF7		ClanHallDecoration	literal
+acis-409-interlude	game	S2C	0xF8		SSQInfo	literal
+acis-409-interlude	game	S2C	0xFA		FriendList	literal
+acis-409-interlude	game	S2C	0xFB		L2Friend	literal
+acis-409-interlude	game	S2C	0xFC		L2FriendStatus	literal
+acis-409-interlude	game	S2C	0xFD		L2FriendSay	literal
+acis-409-interlude	game	S2C	0xFE	0x0001	ExRegenMax	literal
+acis-409-interlude	game	S2C	0xFE	0x0009	ExColosseumFenceInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x000E	ExPartyRoomMember	literal
+acis-409-interlude	game	S2C	0xFE	0x000F	ExClosePartyRoom	literal
+acis-409-interlude	game	S2C	0xFE	0x0010	ExManagePartyRoomMember	literal
+acis-409-interlude	game	S2C	0xFE	0x0012	ExAutoSoulShot	literal
+acis-409-interlude	game	S2C	0xFE	0x0013	ExFishingStart	literal
+acis-409-interlude	game	S2C	0xFE	0x0014	ExFishingEnd	literal
+acis-409-interlude	game	S2C	0xFE	0x0015	ExFishingStartCombat	literal
+acis-409-interlude	game	S2C	0xFE	0x0016	ExFishingHpRegen	literal
+acis-409-interlude	game	S2C	0xFE	0x0017	ExEnchantSkillList	literal
+acis-409-interlude	game	S2C	0xFE	0x0018	ExEnchantSkillInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x0019	ExShowQuestInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x001A	ExShowQuestMark	literal
+acis-409-interlude	game	S2C	0xFE	0x001B	ExSendManorList	literal
+acis-409-interlude	game	S2C	0xFE	0x001C	ExShowSeedInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x001D	ExShowCropInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x001E	ExShowManorDefaultInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x001F	ExShowSeedSetting	literal
+acis-409-interlude	game	S2C	0xFE	0x0020	ExShowCropSetting	literal
+acis-409-interlude	game	S2C	0xFE	0x0021	ExShowSellCropList	literal
+acis-409-interlude	game	S2C	0xFE	0x0022	ExShowProcureCropDetail	literal
+acis-409-interlude	game	S2C	0xFE	0x0023	ExHeroList	literal
+acis-409-interlude	game	S2C	0xFE	0x0024	ExServerPrimitive	literal
+acis-409-interlude	game	S2C	0xFE	0x0025	ExOpenMPCC	literal
+acis-409-interlude	game	S2C	0xFE	0x0026	ExCloseMPCC	literal
+acis-409-interlude	game	S2C	0xFE	0x0027	ExAskJoinMPCC	literal
+acis-409-interlude	game	S2C	0xFE	0x0028	ExPledgeCrestLarge	literal
+acis-409-interlude	game	S2C	0xFE	0x0029	ExOlympiadUserInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x002A	ExOlympiadSpelledInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x002B	ExOlympiadMode	literal
+acis-409-interlude	game	S2C	0xFE	0x002C	ExOlympiadMatchEnd	literal
+acis-409-interlude	game	S2C	0xFE	0x002D	ExMailArrived	literal
+acis-409-interlude	game	S2C	0xFE	0x002E	ExStorageMaxCount	literal
+acis-409-interlude	game	S2C	0xFE	0x0030	ExMultiPartyCommandChannelInfo	body-verified
+acis-409-interlude	game	S2C	0xFE	0x0031	ExPCCafePointInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x0032	ExSetCompassZoneCode	literal
+acis-409-interlude	game	S2C	0xFE	0x0033	ExGetBossRecord	literal
+acis-409-interlude	game	S2C	0xFE	0x0034	ExAskJoinPartyRoom	literal
+acis-409-interlude	game	S2C	0xFE	0x0035	ExListPartyMatchingWaitingRoom	literal
+acis-409-interlude	game	S2C	0xFE	0x0037	ExShowAdventurerGuideBook	literal
+acis-409-interlude	game	S2C	0xFE	0x0038	ExShowScreenMessage	literal
+acis-409-interlude	game	S2C	0xFE	0x0039	PledgeSkillList	literal
+acis-409-interlude	game	S2C	0xFE	0x003A	PledgeSkillListAdd	literal
+acis-409-interlude	game	S2C	0xFE	0x003B	PledgePowerGradeList	literal
+acis-409-interlude	game	S2C	0xFE	0x003C	PledgeReceivePowerInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x003D	PledgeReceiveMemberInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x003E	PledgeReceiveWarList	literal
+acis-409-interlude	game	S2C	0xFE	0x003F	PledgeReceiveSubPledgeCreated	literal
+acis-409-interlude	game	S2C	0xFE	0x0040	ExRedSky	literal
+acis-409-interlude	game	S2C	0xFE	0x0043	ShowPCCafeCouponShowUI	literal
+acis-409-interlude	game	S2C	0xFE	0x0044	ExOrcMove	literal
+acis-409-interlude	game	S2C	0xFE	0x0045	ExCursedWeaponList	literal
+acis-409-interlude	game	S2C	0xFE	0x0046	ExCursedWeaponLocation	literal
+acis-409-interlude	game	S2C	0xFE	0x0047	ExRestartClient	literal
+acis-409-interlude	game	S2C	0xFE	0x0048	ExRequestHackShield	literal
+acis-409-interlude	game	S2C	0xFE	0x0049	ExUseSharedGroupItem	literal
+acis-409-interlude	game	S2C	0xFE	0x004A	ExMPCCShowPartyMemberInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x004B	ExDuelAskStart	literal
+acis-409-interlude	game	S2C	0xFE	0x004C	ExDuelReady	literal
+acis-409-interlude	game	S2C	0xFE	0x004D	ExDuelStart	literal
+acis-409-interlude	game	S2C	0xFE	0x004E	ExDuelEnd	literal
+acis-409-interlude	game	S2C	0xFE	0x004F	ExDuelUpdateUserInfo	literal
+acis-409-interlude	game	S2C	0xFE	0x0050	ExShowVariationMakeWindow	literal
+acis-409-interlude	game	S2C	0xFE	0x0051	ExShowVariationCancelWindow	literal
+acis-409-interlude	game	S2C	0xFE	0x0052	ExConfirmVariationItem	literal
+acis-409-interlude	game	S2C	0xFE	0x0053	ExConfirmVariationRefiner	literal
+acis-409-interlude	game	S2C	0xFE	0x0054	ExConfirmVariationGemstone	literal
+acis-409-interlude	game	S2C	0xFE	0x0055	ExVariationResult	literal
+acis-409-interlude	game	S2C	0xFE	0x0056	ExConfirmCancelItem	literal
+acis-409-interlude	game	S2C	0xFE	0x0057	ExVariationCancelResult	literal
+acis-409-interlude	game	S2C	0xFE	0x0058	ExDuelEnemyRelation	literal
+acis-409-interlude	game	S2C	0xFE	0x005A	ExMPCCPartyInfoUpdate	literal
+acis-409-interlude	game	S2C	0xFE	0x005B	ExPlayScene	literal
+acis-409-interlude	game	S2C			L2GameServerPacket	base
+l2j-high-five	game	S2C	0x00		Die	literal
+l2j-high-five	game	S2C	0x01		Revive	literal
+l2j-high-five	game	S2C	0x05		SpawnItem	literal
+l2j-high-five	game	S2C	0x06		SellList	literal
+l2j-high-five	game	S2C	0x08		DeleteObject	literal
+l2j-high-five	game	S2C	0x09		CharSelectionInfo	literal
+l2j-high-five	game	S2C	0x0A		LoginFail	literal
+l2j-high-five	game	S2C	0x0B		CharSelected	literal
+l2j-high-five	game	S2C	0x0C		CharInfo	npc-appearance
+l2j-high-five	game	S2C	0x0C		NpcInfo	nested-class
+l2j-high-five	game	S2C	0x0C		SummonInfo	nested-class
+l2j-high-five	game	S2C	0x0C		TrapInfo	nested-class
+l2j-high-five	game	S2C	0x0D		NewCharacterSuccess	literal
+l2j-high-five	game	S2C	0x0F		CharCreateOk	literal
+l2j-high-five	game	S2C	0x10		CharCreateFail	literal
+l2j-high-five	game	S2C	0x11		ItemList	literal
+l2j-high-five	game	S2C	0x12		SunRise	literal
+l2j-high-five	game	S2C	0x13		SunSet	literal
+l2j-high-five	game	S2C	0x14		TradeStart	body-verified
+l2j-high-five	game	S2C	0x16		DropItem	literal
+l2j-high-five	game	S2C	0x17		GetItem	literal
+l2j-high-five	game	S2C	0x18		StatusUpdate	literal
+l2j-high-five	game	S2C	0x19		NpcHtmlMessage	literal
+l2j-high-five	game	S2C	0x1A		TradeOwnAdd	literal
+l2j-high-five	game	S2C	0x1B		TradeOtherAdd	literal
+l2j-high-five	game	S2C	0x1C		TradeDone	literal
+l2j-high-five	game	S2C	0x1D		CharDeleteSuccess	literal
+l2j-high-five	game	S2C	0x1E		CharDeleteFail	literal
+l2j-high-five	game	S2C	0x1F		ActionFailed	literal
+l2j-high-five	game	S2C	0x20		ServerClose	literal
+l2j-high-five	game	S2C	0x21		InventoryUpdate	literal
+l2j-high-five	game	S2C	0x22		TeleportToLocation	literal
+l2j-high-five	game	S2C	0x23		TargetSelected	literal
+l2j-high-five	game	S2C	0x24		TargetUnselected	literal
+l2j-high-five	game	S2C	0x25		AutoAttackStart	literal
+l2j-high-five	game	S2C	0x26		AutoAttackStop	literal
+l2j-high-five	game	S2C	0x27		SocialAction	literal
+l2j-high-five	game	S2C	0x28		ChangeMoveType	literal
+l2j-high-five	game	S2C	0x29		ChangeWaitType	literal
+l2j-high-five	game	S2C	0x2A		ManagePledgePower	body-verified
+l2j-high-five	game	S2C	0x2C		AskJoinPledge	literal
+l2j-high-five	game	S2C	0x2D		JoinPledge	literal
+l2j-high-five	game	S2C	0x2F		MoveToLocation	literal
+l2j-high-five	game	S2C	0x30		NpcSay	literal
+l2j-high-five	game	S2C	0x31		CharInfo	character-appearance
+l2j-high-five	game	S2C	0x32		UserInfo	literal
+l2j-high-five	game	S2C	0x33		Attack	body-verified
+l2j-high-five	game	S2C	0x39		AskJoinParty	literal
+l2j-high-five	game	S2C	0x3A		JoinParty	literal
+l2j-high-five	game	S2C	0x41		WareHouseDepositList	literal
+l2j-high-five	game	S2C	0x42		SortedWareHouseWithdrawalList	literal
+l2j-high-five	game	S2C	0x42		WareHouseWithdrawalList	literal
+l2j-high-five	game	S2C	0x44		ShortCutRegister	literal
+l2j-high-five	game	S2C	0x45		ShortCutInit	literal
+l2j-high-five	game	S2C	0x47		StopMove	literal
+l2j-high-five	game	S2C	0x48		MagicSkillUse	literal
+l2j-high-five	game	S2C	0x49		MagicSkillCanceled	literal
+l2j-high-five	game	S2C	0x4A		CreatureSay	literal
+l2j-high-five	game	S2C	0x4B		EquipUpdate	body-verified
+l2j-high-five	game	S2C	0x4C		DoorInfo	literal
+l2j-high-five	game	S2C	0x4D		DoorStatusUpdate	literal
+l2j-high-five	game	S2C	0x4E		PartySmallWindowAll	literal
+l2j-high-five	game	S2C	0x4F		PartySmallWindowAdd	literal
+l2j-high-five	game	S2C	0x50		PartySmallWindowDeleteAll	literal
+l2j-high-five	game	S2C	0x51		PartySmallWindowDelete	literal
+l2j-high-five	game	S2C	0x52		PartySmallWindowUpdate	literal
+l2j-high-five	game	S2C	0x54		MagicSkillLaunched	literal
+l2j-high-five	game	S2C	0x58		FriendListExtended	literal
+l2j-high-five	game	S2C	0x5A		PledgeShowMemberListAll	helper
+l2j-high-five	game	S2C	0x5B		PledgeShowMemberListUpdate	literal
+l2j-high-five	game	S2C	0x5C		PledgeShowMemberListAdd	literal
+l2j-high-five	game	S2C	0x5D		PledgeShowMemberListDelete	literal
+l2j-high-five	game	S2C	0x5F		SkillList	literal
+l2j-high-five	game	S2C	0x60		VehicleInfo	literal
+l2j-high-five	game	S2C	0x61		StopRotation	literal
+l2j-high-five	game	S2C	0x62		SystemMessage	literal
+l2j-high-five	game	S2C	0x63		StartPledgeWar	literal
+l2j-high-five	game	S2C	0x65		StopPledgeWar	literal
+l2j-high-five	game	S2C	0x67		SurrenderPledgeWar	literal
+l2j-high-five	game	S2C	0x6A		PledgeCrest	literal
+l2j-high-five	game	S2C	0x6B		SetupGauge	literal
+l2j-high-five	game	S2C	0x6C		VehicleDeparture	literal
+l2j-high-five	game	S2C	0x6D		VehicleCheckLocation	literal
+l2j-high-five	game	S2C	0x6E		GetOnVehicle	literal
+l2j-high-five	game	S2C	0x6F		GetOffVehicle	literal
+l2j-high-five	game	S2C	0x70		SendTradeRequest	literal
+l2j-high-five	game	S2C	0x71		RestartResponse	literal
+l2j-high-five	game	S2C	0x72		MoveToPawn	literal
+l2j-high-five	game	S2C	0x73		SSQInfo	literal
+l2j-high-five	game	S2C	0x75		FriendList	literal
+l2j-high-five	game	S2C	0x76		FriendPacket	literal
+l2j-high-five	game	S2C	0x77		FriendStatusPacket	literal
+l2j-high-five	game	S2C	0x78		L2FriendSay	literal
+l2j-high-five	game	S2C	0x79		ValidateLocation	literal
+l2j-high-five	game	S2C	0x7A		StartRotation	literal
+l2j-high-five	game	S2C	0x7B		CSShowComBoard	literal
+l2j-high-five	game	S2C	0x7B		ShowBoard	literal
+l2j-high-five	game	S2C	0x7C		ChooseInventoryItem	literal
+l2j-high-five	game	S2C	0x7E		MoveToLocationInVehicle	literal
+l2j-high-five	game	S2C	0x7F		StopMoveInVehicle	literal
+l2j-high-five	game	S2C	0x80		ValidateLocationInVehicle	literal
+l2j-high-five	game	S2C	0x82		TradeOtherDone	literal
+l2j-high-five	game	S2C	0x83		FriendAddRequest	literal
+l2j-high-five	game	S2C	0x84		LeaveWorld	literal
+l2j-high-five	game	S2C	0x85		AbnormalStatusUpdate	literal
+l2j-high-five	game	S2C	0x86		QuestList	body-verified
+l2j-high-five	game	S2C	0x87		EnchantResult	literal
+l2j-high-five	game	S2C	0x88		PledgeShowMemberListDeleteAll	literal
+l2j-high-five	game	S2C	0x89		PledgeInfo	literal
+l2j-high-five	game	S2C	0x8C		Ride	literal
+l2j-high-five	game	S2C	0x8E		PledgeShowInfoUpdate	literal
+l2j-high-five	game	S2C	0x90		AcquireSkillList	body-verified
+l2j-high-five	game	S2C	0x91		AcquireSkillInfo	literal
+l2j-high-five	game	S2C	0x92		ServerObjectInfo	literal
+l2j-high-five	game	S2C	0x93		GMHide	literal
+l2j-high-five	game	S2C	0x94		AcquireSkillDone	literal
+l2j-high-five	game	S2C	0x95		GMViewCharacterInfo	literal
+l2j-high-five	game	S2C	0x96		GMViewPledgeInfo	literal
+l2j-high-five	game	S2C	0x97		GMViewSkillInfo	literal
+l2j-high-five	game	S2C	0x99		GmViewQuestInfo	literal
+l2j-high-five	game	S2C	0x9A		GMViewItemList	literal
+l2j-high-five	game	S2C	0x9B		GMViewWarehouseWithdrawList	literal
+l2j-high-five	game	S2C	0x9C		ListPartyWaiting	body-verified
+l2j-high-five	game	S2C	0x9D		PartyMatchDetail	literal
+l2j-high-five	game	S2C	0x9E		PlaySound	literal
+l2j-high-five	game	S2C	0x9F		StaticObject	literal
+l2j-high-five	game	S2C	0xA0		PrivateStoreManageListSell	literal
+l2j-high-five	game	S2C	0xA1		PrivateStoreListSell	literal
+l2j-high-five	game	S2C	0xA2		PrivateStoreMsgSell	literal
+l2j-high-five	game	S2C	0xA3		ShowMiniMap	literal
+l2j-high-five	game	S2C	0xA6		TutorialShowHtml	literal
+l2j-high-five	game	S2C	0xA7		TutorialShowQuestionMark	literal
+l2j-high-five	game	S2C	0xA8		TutorialEnableClientEvent	literal
+l2j-high-five	game	S2C	0xA9		TutorialCloseHtml	literal
+l2j-high-five	game	S2C	0xAF		AllyCrest	literal
+l2j-high-five	game	S2C	0xB1		PetStatusShow	literal
+l2j-high-five	game	S2C	0xB2		PetInfo	literal
+l2j-high-five	game	S2C	0xB3		PetItemList	literal
+l2j-high-five	game	S2C	0xB4		PetInventoryUpdate	literal
+l2j-high-five	game	S2C	0xB5		AllianceInfo	literal
+l2j-high-five	game	S2C	0xB6		PetStatusUpdate	literal
+l2j-high-five	game	S2C	0xB7		PetDelete	literal
+l2j-high-five	game	S2C	0xB9		MyTargetSelected	literal
+l2j-high-five	game	S2C	0xBA		PartyMemberPosition	literal
+l2j-high-five	game	S2C	0xBB		AskJoinAlly	literal
+l2j-high-five	game	S2C	0xBD		PrivateStoreManageListBuy	literal
+l2j-high-five	game	S2C	0xBE		PrivateStoreListBuy	literal
+l2j-high-five	game	S2C	0xBF		PrivateStoreMsgBuy	literal
+l2j-high-five	game	S2C	0xC0		VehicleStarted	literal
+l2j-high-five	game	S2C	0xC7		SkillCoolTime	literal
+l2j-high-five	game	S2C	0xC8		PackageToList	literal
+l2j-high-five	game	S2C	0xC9		SiegeInfo	body-verified
+l2j-high-five	game	S2C	0xCA		SiegeAttackerList	literal
+l2j-high-five	game	S2C	0xCB		SiegeDefenderList	literal
+l2j-high-five	game	S2C	0xCC		NicknameChanged	literal
+l2j-high-five	game	S2C	0xCD		PledgeStatusChanged	literal
+l2j-high-five	game	S2C	0xCE		RelationChanged	literal
+l2j-high-five	game	S2C	0xCF		OnEventTrigger	literal
+l2j-high-five	game	S2C	0xD0		MultiSellList	literal
+l2j-high-five	game	S2C	0xD1		SetSummonRemainTime	literal
+l2j-high-five	game	S2C	0xD2		PackageSendableList	literal
+l2j-high-five	game	S2C	0xD3		Earthquake	literal
+l2j-high-five	game	S2C	0xD4		FlyToLocation	literal
+l2j-high-five	game	S2C	0xD6		SpecialCamera	literal
+l2j-high-five	game	S2C	0xD7		NormalCamera	literal
+l2j-high-five	game	S2C	0xDA		Dice	literal
+l2j-high-five	game	S2C	0xDB		Snoop	literal
+l2j-high-five	game	S2C	0xDC		RecipeBookItemList	literal
+l2j-high-five	game	S2C	0xDD		RecipeItemMakeInfo	body-verified
+l2j-high-five	game	S2C	0xDE		RecipeShopManageList	literal
+l2j-high-five	game	S2C	0xDF		RecipeShopSellList	literal
+l2j-high-five	game	S2C	0xE0		RecipeShopItemInfo	literal
+l2j-high-five	game	S2C	0xE1		RecipeShopMsg	literal
+l2j-high-five	game	S2C	0xE2		ShowCalculator	literal
+l2j-high-five	game	S2C	0xE3		MonRaceInfo	literal
+l2j-high-five	game	S2C	0xE4		HennaItemDrawInfo	literal
+l2j-high-five	game	S2C	0xE5		HennaInfo	literal
+l2j-high-five	game	S2C	0xE6		HennaRemoveList	literal
+l2j-high-five	game	S2C	0xE7		HennaItemRemoveInfo	literal
+l2j-high-five	game	S2C	0xE8		SendMacroList	literal
+l2j-high-five	game	S2C	0xE9		BuyListSeed	literal
+l2j-high-five	game	S2C	0xEA		ShowTownMap	literal
+l2j-high-five	game	S2C	0xEB		ObservationMode	literal
+l2j-high-five	game	S2C	0xEC		ObservationReturn	literal
+l2j-high-five	game	S2C	0xED		ChairSit	literal
+l2j-high-five	game	S2C	0xEE		HennaEquipList	literal
+l2j-high-five	game	S2C	0xEF		SellListProcure	literal
+l2j-high-five	game	S2C	0xF0		GMHennaInfo	literal
+l2j-high-five	game	S2C	0xF1		RadarControl	literal
+l2j-high-five	game	S2C	0xF2		ClientSetTime	literal
+l2j-high-five	game	S2C	0xF3		ConfirmDlg	literal
+l2j-high-five	game	S2C	0xF4		PartySpelled	literal
+l2j-high-five	game	S2C	0xF5		ShopPreviewList	literal
+l2j-high-five	game	S2C	0xF6		ShopPreviewInfo	literal
+l2j-high-five	game	S2C	0xF7		CameraMode	literal
+l2j-high-five	game	S2C	0xF8		ShowXMasSeal	literal
+l2j-high-five	game	S2C	0xF9		EtcStatusUpdate	literal
+l2j-high-five	game	S2C	0xFA		ShortBuffStatusUpdate	literal
+l2j-high-five	game	S2C	0xFB		SSQStatus	body-verified
+l2j-high-five	game	S2C	0xFC		PetitionVotePacket	literal
+l2j-high-five	game	S2C	0xFD		AgitDecoInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0001	ExRegenMax	literal
+l2j-high-five	game	S2C	0xFE	0x0003	ExColosseumFenceInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0008	ExPartyRoomMember	literal
+l2j-high-five	game	S2C	0xFE	0x0009	ExClosePartyRoom	literal
+l2j-high-five	game	S2C	0xFE	0x000A	ExManagePartyRoomMember	literal
+l2j-high-five	game	S2C	0xFE	0x000C	ExAutoSoulShot	literal
+l2j-high-five	game	S2C	0xFE	0x000F	ExEventMatchMessage	literal
+l2j-high-five	game	S2C	0xFE	0x0011	ExServerPrimitive	literal
+l2j-high-five	game	S2C	0xFE	0x0012	ExOpenMPCC	literal
+l2j-high-five	game	S2C	0xFE	0x0013	ExCloseMPCC	literal
+l2j-high-five	game	S2C	0xFE	0x0014	ExShowCastleInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0015	ExShowFortressInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0016	ExShowAgitInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0017	ExShowFortressSiegeInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0018	ExPartyPetWindowAdd	literal
+l2j-high-five	game	S2C	0xFE	0x0019	ExPartyPetWindowUpdate	literal
+l2j-high-five	game	S2C	0xFE	0x001A	ExAskJoinMPCC	literal
+l2j-high-five	game	S2C	0xFE	0x001B	ExPledgeCrestLarge	literal
+l2j-high-five	game	S2C	0xFE	0x001E	ExFishingStart	literal
+l2j-high-five	game	S2C	0xFE	0x001F	ExFishingEnd	literal
+l2j-high-five	game	S2C	0xFE	0x0020	ExShowQuestInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0021	ExShowQuestMark	literal
+l2j-high-five	game	S2C	0xFE	0x0022	ExSendManorList	body-verified
+l2j-high-five	game	S2C	0xFE	0x0023	ExShowSeedInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0024	ExShowCropInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0025	ExShowManorDefaultInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0026	ExShowSeedSetting	literal
+l2j-high-five	game	S2C	0xFE	0x0027	ExFishingStartCombat	literal
+l2j-high-five	game	S2C	0xFE	0x0028	ExFishingHpRegen	literal
+l2j-high-five	game	S2C	0xFE	0x0029	ExEnchantSkillList	literal
+l2j-high-five	game	S2C	0xFE	0x002A	ExEnchantSkillInfo	literal
+l2j-high-five	game	S2C	0xFE	0x002B	ExShowCropSetting	literal
+l2j-high-five	game	S2C	0xFE	0x002C	ExShowSellCropList	literal
+l2j-high-five	game	S2C	0xFE	0x002D	ExOlympiadMatchEnd	literal
+l2j-high-five	game	S2C	0xFE	0x002E	ExMailArrived	literal
+l2j-high-five	game	S2C	0xFE	0x002F	ExStorageMaxCount	literal
+l2j-high-five	game	S2C	0xFE	0x0031	ExMultiPartyCommandChannelInfo	body-verified
+l2j-high-five	game	S2C	0xFE	0x0032	ExPCCafePointInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0033	ExSetCompassZoneCode	literal
+l2j-high-five	game	S2C	0xFE	0x0034	ExGetBossRecord	literal
+l2j-high-five	game	S2C	0xFE	0x0035	ExAskJoinPartyRoom	literal
+l2j-high-five	game	S2C	0xFE	0x0036	ExListPartyMatchingWaitingRoom	literal
+l2j-high-five	game	S2C	0xFE	0x0038	ExShowAdventurerGuideBook	literal
+l2j-high-five	game	S2C	0xFE	0x0039	ExShowScreenMessage	literal
+l2j-high-five	game	S2C	0xFE	0x003A	PledgeSkillList	literal
+l2j-high-five	game	S2C	0xFE	0x003B	PledgeSkillListAdd	literal
+l2j-high-five	game	S2C	0xFE	0x003C	PledgePowerGradeList	literal
+l2j-high-five	game	S2C	0xFE	0x003D	PledgeReceivePowerInfo	literal
+l2j-high-five	game	S2C	0xFE	0x003E	PledgeReceiveMemberInfo	literal
+l2j-high-five	game	S2C	0xFE	0x003F	PledgeReceiveWarList	literal
+l2j-high-five	game	S2C	0xFE	0x0040	PledgeReceiveSubPledgeCreated	literal
+l2j-high-five	game	S2C	0xFE	0x0041	ExRedSky	literal
+l2j-high-five	game	S2C	0xFE	0x0044	ShowPCCafeCouponShowUI	literal
+l2j-high-five	game	S2C	0xFE	0x0045	ExCaptureOrc	literal
+l2j-high-five	game	S2C	0xFE	0x0045	ExSearchOrc	literal
+l2j-high-five	game	S2C	0xFE	0x0046	ExCursedWeaponList	literal
+l2j-high-five	game	S2C	0xFE	0x0047	ExCursedWeaponLocation	literal
+l2j-high-five	game	S2C	0xFE	0x0048	ExRestartClient	literal
+l2j-high-five	game	S2C	0xFE	0x0049	ExRequestHackShield	literal
+l2j-high-five	game	S2C	0xFE	0x004A	ExUseSharedGroupItem	literal
+l2j-high-five	game	S2C	0xFE	0x004B	ExMPCCShowPartyMemberInfo	literal
+l2j-high-five	game	S2C	0xFE	0x004C	ExDuelAskStart	literal
+l2j-high-five	game	S2C	0xFE	0x004D	ExDuelReady	literal
+l2j-high-five	game	S2C	0xFE	0x004E	ExDuelStart	literal
+l2j-high-five	game	S2C	0xFE	0x004F	ExDuelEnd	literal
+l2j-high-five	game	S2C	0xFE	0x0050	ExDuelUpdateUserInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0051	ExShowVariationMakeWindow	literal
+l2j-high-five	game	S2C	0xFE	0x0052	ExShowVariationCancelWindow	literal
+l2j-high-five	game	S2C	0xFE	0x0053	ExPutItemResultForVariationMake	literal
+l2j-high-five	game	S2C	0xFE	0x0054	ExPutIntensiveResultForVariationMake	literal
+l2j-high-five	game	S2C	0xFE	0x0055	ExPutCommissionResultForVariationMake	literal
+l2j-high-five	game	S2C	0xFE	0x0056	ExVariationResult	literal
+l2j-high-five	game	S2C	0xFE	0x0057	ExPutItemResultForVariationCancel	literal
+l2j-high-five	game	S2C	0xFE	0x0058	ExVariationCancelResult	literal
+l2j-high-five	game	S2C	0xFE	0x005B	ExMPCCPartyInfoUpdate	literal
+l2j-high-five	game	S2C	0xFE	0x005C	ExPlayScene	literal
+l2j-high-five	game	S2C	0xFE	0x005D	ExSpawnEmitter	literal
+l2j-high-five	game	S2C	0xFE	0x005E	ExEnchantSkillInfoDetail	literal
+l2j-high-five	game	S2C	0xFE	0x005F	ExBasicActionList	literal
+l2j-high-five	game	S2C	0xFE	0x0060	ExAirShipInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0061	ExAttributeEnchantResult	literal
+l2j-high-five	game	S2C	0xFE	0x0062	ExChooseInventoryAttributeItem	literal
+l2j-high-five	game	S2C	0xFE	0x0063	ExGetOnAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x0064	ExGetOffAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x0065	ExMoveToLocationAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x0066	ExAirShipStopMove	literal
+l2j-high-five	game	S2C	0xFE	0x0066	ExStopMoveAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x0067	ExShowTrace	literal
+l2j-high-five	game	S2C	0xFE	0x0068	ExItemAuctionInfoPacket	literal
+l2j-high-five	game	S2C	0xFE	0x0069	ExNeedToChangeName	literal
+l2j-high-five	game	S2C	0xFE	0x006A	ExPartyPetWindowDelete	literal
+l2j-high-five	game	S2C	0xFE	0x006C	ExRpItemLink	literal
+l2j-high-five	game	S2C	0xFE	0x006D	ExMoveToLocationInAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x006E	ExStopMoveInAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x006F	ExValidateLocationInAirShip	literal
+l2j-high-five	game	S2C	0xFE	0x0070	ExUISetting	literal
+l2j-high-five	game	S2C	0xFE	0x0074	ExShowBaseAttributeCancelWindow	literal
+l2j-high-five	game	S2C	0xFE	0x0075	ExBaseAttributeCancelResult	literal
+l2j-high-five	game	S2C	0xFE	0x0076	ExSubPledgeSkillAdd	literal
+l2j-high-five	game	S2C	0xFE	0x0078	ExShowProcureCropDetail	literal
+l2j-high-five	game	S2C	0xFE	0x0079	ExHeroList	literal
+l2j-high-five	game	S2C	0xFE	0x007A	ExOlympiadUserInfo	literal
+l2j-high-five	game	S2C	0xFE	0x007B	ExOlympiadSpelledInfo	literal
+l2j-high-five	game	S2C	0xFE	0x007C	ExOlympiadMode	literal
+l2j-high-five	game	S2C	0xFE	0x007D	ExShowFortressMapInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0080	ExPrivateStoreSetWholeMsg	literal
+l2j-high-five	game	S2C	0xFE	0x0081	ExPutEnchantTargetItemResult	literal
+l2j-high-five	game	S2C	0xFE	0x0081	RequestEnchant	literal
+l2j-high-five	game	S2C	0xFE	0x0082	ExPutEnchantSupportItemResult	literal
+l2j-high-five	game	S2C	0xFE	0x0083	ExRequestChangeNicknameColor	literal
+l2j-high-five	game	S2C	0xFE	0x0084	ExGetBookMarkInfoPacket	literal
+l2j-high-five	game	S2C	0xFE	0x0085	ExNotifyPremiumItem	literal
+l2j-high-five	game	S2C	0xFE	0x0086	ExGetPremiumItemList	literal
+l2j-high-five	game	S2C	0xFE	0x008D	NpcQuestHtmlMessage	literal
+l2j-high-five	game	S2C	0xFE	0x008E	ExSendUIEvent	literal
+l2j-high-five	game	S2C	0xFE	0x008F	ExBirthdayPopup	literal
+l2j-high-five	game	S2C	0xFE	0x0090	ExShowDominionRegistry	literal
+l2j-high-five	game	S2C	0xFE	0x0092	ExReplyDominionInfo	literal
+l2j-high-five	game	S2C	0xFE	0x0093	ExShowOwnthingPos	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameAddPlayer	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameChangeTeam	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameChangeTimeToStart	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameCloseUI	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameRemovePlayer	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameRequestReady	literal
+l2j-high-five	game	S2C	0xFE	0x0097	ExCubeGameTeamList	literal
+l2j-high-five	game	S2C	0xFE	0x0098	ExCubeGameChangePoints	literal
+l2j-high-five	game	S2C	0xFE	0x0098	ExCubeGameEnd	literal
+l2j-high-five	game	S2C	0xFE	0x0098	ExCubeGameExtendedChangePoints	literal
+l2j-high-five	game	S2C	0xFE	0x0099	ExStartScenePlayer	literal
+l2j-high-five	game	S2C	0xFE	0x009A	ExAirShipTeleportList	literal
+l2j-high-five	game	S2C	0xFE	0x00A0	ExVitalityPointInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00A1	ExShowSeedMapInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00A3	ExDominionWarStart	literal
+l2j-high-five	game	S2C	0xFE	0x00A4	ExDominionWarEnd	literal
+l2j-high-five	game	S2C	0xFE	0x00A7	ExEnchantSkillResult	literal
+l2j-high-five	game	S2C	0xFE	0x00A9	ExNoticePostArrived	literal
+l2j-high-five	game	S2C	0xFE	0x00AA	ExShowReceivedPostList	literal
+l2j-high-five	game	S2C	0xFE	0x00AA	PremiumState	literal
+l2j-high-five	game	S2C	0xFE	0x00AB	ExReplyReceivedPost	literal
+l2j-high-five	game	S2C	0xFE	0x00AC	ExShowSentPostList	literal
+l2j-high-five	game	S2C	0xFE	0x00AD	ExReplySentPost	literal
+l2j-high-five	game	S2C	0xFE	0x00B2	ExReplyPostItemList	literal
+l2j-high-five	game	S2C	0xFE	0x00B3	ExChangePostState	literal
+l2j-high-five	game	S2C	0xFE	0x00B4	ExNoticePostSent	literal
+l2j-high-five	game	S2C	0xFE	0x00B7	BuyList	literal
+l2j-high-five	game	S2C	0xFE	0x00B7	ExBuySellList	literal
+l2j-high-five	game	S2C	0xFE	0x00BB	ExAskCoupleAction	literal
+l2j-high-five	game	S2C	0xFE	0x00BC	ExBrBroadcastEventState	literal
+l2j-high-five	game	S2C	0xFE	0x00BD	ExBrLoadEventTopRankers	literal
+l2j-high-five	game	S2C	0xFE	0x00BE	ExChangeNpcState	literal
+l2j-high-five	game	S2C	0xFE	0x00BF	ExAskModifyPartyLooting	literal
+l2j-high-five	game	S2C	0xFE	0x00C0	ExSetPartyLooting	literal
+l2j-high-five	game	S2C	0xFE	0x00C1	ExRotation	literal
+l2j-high-five	game	S2C	0xFE	0x00C2	ExChangeClientEffectInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00C5	ExQuestNpcLogList	literal
+l2j-high-five	game	S2C	0xFE	0x00C6	ExQuestItemList	literal
+l2j-high-five	game	S2C	0xFE	0x00C9	ExVoteSystemInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00D2	ExConfirmAddingContact	literal
+l2j-high-five	game	S2C	0xFE	0x00D3	ExShowContactList	literal
+l2j-high-five	game	S2C	0xFE	0x00D4	ExOlympiadMatchList	literal
+l2j-high-five	game	S2C	0xFE	0x00D4	ExOlympiadMatchResult	literal
+l2j-high-five	game	S2C	0xFE	0x00D9	ExBrPremiumState	literal
+l2j-high-five	game	S2C	0xFE	0x00DA	ExBrExtraUserInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00DB	ExBrBuffEventState	literal
+l2j-high-five	game	S2C	0xFE	0x00DE	ExBR_AgathionEnergyInfo	literal
+l2j-high-five	game	S2C	0xFE	0x00DF	ExNevitAdventPointInfoPacket	literal
+l2j-high-five	game	S2C	0xFE	0x00E0	ExNevitAdventEffect	literal
+l2j-high-five	game	S2C	0xFE	0x00E1	ExNevitAdventTimeChange	literal
+l2j-high-five	game	S2C	0xFE	0x00E5	Ex2ndPasswordCheck	literal
+l2j-high-five	game	S2C	0xFE	0x00E6	Ex2ndPasswordVerify	literal
+l2j-high-five	game	S2C	0xFE	0x00E7	Ex2ndPasswordAck	literal
+l2j-high-five	game	S2C			L2GameServerPacket	base
+l2j-interlude	game	S2C	0x01		CharMoveToLocation	literal
+l2j-interlude	game	S2C	0x03		CharInfo	character-appearance
+l2j-interlude	game	S2C	0x04		UserInfo	literal
+l2j-interlude	game	S2C	0x05		Attack	literal
+l2j-interlude	game	S2C	0x06		Die	body-verified
+l2j-interlude	game	S2C	0x07		Revive	literal
+l2j-interlude	game	S2C	0x0B		SpawnItem	literal
+l2j-interlude	game	S2C	0x0B		SpawnItemPoly	literal
+l2j-interlude	game	S2C	0x0C		DropItem	literal
+l2j-interlude	game	S2C	0x0D		GetItem	literal
+l2j-interlude	game	S2C	0x0E		StatusUpdate	literal
+l2j-interlude	game	S2C	0x0F		NpcHtmlMessage	literal
+l2j-interlude	game	S2C	0x10		SellList	literal
+l2j-interlude	game	S2C	0x11		BuyList	literal
+l2j-interlude	game	S2C	0x12		DeleteObject	literal
+l2j-interlude	game	S2C	0x13		CharSelectInfo	body-verified
+l2j-interlude	game	S2C	0x15		CharSelected	literal
+l2j-interlude	game	S2C	0x16		CharInfo	npc-appearance
+l2j-interlude	game	S2C	0x16		NpcInfo	body-verified
+l2j-interlude	game	S2C	0x16		NpcInfoPoly	literal
+l2j-interlude	game	S2C	0x17		CharTemplates	literal
+l2j-interlude	game	S2C	0x19		CharCreateOk	literal
+l2j-interlude	game	S2C	0x1A		CharCreateFail	literal
+l2j-interlude	game	S2C	0x1B		ItemList	literal
+l2j-interlude	game	S2C	0x1C		SunRise	literal
+l2j-interlude	game	S2C	0x1D		SunSet	literal
+l2j-interlude	game	S2C	0x1E		TradeStart	body-verified
+l2j-interlude	game	S2C	0x20		TradeOwnAdd	literal
+l2j-interlude	game	S2C	0x21		TradeOtherAdd	literal
+l2j-interlude	game	S2C	0x22		SendTradeDone	literal
+l2j-interlude	game	S2C	0x23		CharDeleteOk	literal
+l2j-interlude	game	S2C	0x24		CharDeleteFail	literal
+l2j-interlude	game	S2C	0x25		ActionFailed	literal
+l2j-interlude	game	S2C	0x26		ServerClose	literal
+l2j-interlude	game	S2C	0x27		InventoryUpdate	literal
+l2j-interlude	game	S2C	0x28		TeleportToLocation	literal
+l2j-interlude	game	S2C	0x29		TargetSelected	literal
+l2j-interlude	game	S2C	0x2A		TargetUnselected	literal
+l2j-interlude	game	S2C	0x2B		AutoAttackStart	literal
+l2j-interlude	game	S2C	0x2C		AutoAttackStop	literal
+l2j-interlude	game	S2C	0x2D		SocialAction	literal
+l2j-interlude	game	S2C	0x2E		ChangeMoveType	literal
+l2j-interlude	game	S2C	0x2F		ChangeWaitType	literal
+l2j-interlude	game	S2C	0x30		ManagePledgePower	body-verified
+l2j-interlude	game	S2C	0x32		AskJoinPledge	literal
+l2j-interlude	game	S2C	0x33		JoinPledge	literal
+l2j-interlude	game	S2C	0x39		AskJoinParty	literal
+l2j-interlude	game	S2C	0x3A		JoinParty	literal
+l2j-interlude	game	S2C	0x41		WareHouseDepositList	literal
+l2j-interlude	game	S2C	0x42		WareHouseWithdrawalList	literal
+l2j-interlude	game	S2C	0x44		ShortCutRegister	literal
+l2j-interlude	game	S2C	0x45		ShortCutInit	literal
+l2j-interlude	game	S2C	0x47		StopMove	literal
+l2j-interlude	game	S2C	0x48		MagicSkillUser	literal
+l2j-interlude	game	S2C	0x49		MagicSkillCanceld	literal
+l2j-interlude	game	S2C	0x4A		CreatureSay	literal
+l2j-interlude	game	S2C	0x4B		EquipUpdate	body-verified
+l2j-interlude	game	S2C	0x4C		DoorInfo	literal
+l2j-interlude	game	S2C	0x4D		DoorStatusUpdate	literal
+l2j-interlude	game	S2C	0x4E		PartySmallWindowAll	literal
+l2j-interlude	game	S2C	0x4F		PartySmallWindowAdd	literal
+l2j-interlude	game	S2C	0x50		PartySmallWindowDeleteAll	literal
+l2j-interlude	game	S2C	0x51		PartySmallWindowDelete	literal
+l2j-interlude	game	S2C	0x52		PartySmallWindowUpdate	literal
+l2j-interlude	game	S2C	0x53		PledgeShowMemberListAll	helper
+l2j-interlude	game	S2C	0x54		PledgeShowMemberListUpdate	literal
+l2j-interlude	game	S2C	0x55		PledgeShowMemberListAdd	literal
+l2j-interlude	game	S2C	0x56		PledgeShowMemberListDelete	literal
+l2j-interlude	game	S2C	0x58		SkillList	literal
+l2j-interlude	game	S2C	0x59		VehicleInfo	literal
+l2j-interlude	game	S2C	0x5A		VehicleDeparture	literal
+l2j-interlude	game	S2C	0x5B		OnVehicleCheckLocation	literal
+l2j-interlude	game	S2C	0x5C		GetOnVehicle	literal
+l2j-interlude	game	S2C	0x5D		GetOffVehicle	body-verified
+l2j-interlude	game	S2C	0x5E		SendTradeRequest	literal
+l2j-interlude	game	S2C	0x5F		RestartResponse	literal
+l2j-interlude	game	S2C	0x60		MoveToPawn	literal
+l2j-interlude	game	S2C	0x61		ValidateLocation	literal
+l2j-interlude	game	S2C	0x62		BeginRotation	literal
+l2j-interlude	game	S2C	0x63		FinishRotation	literal
+l2j-interlude	game	S2C	0x63		StopRotation	literal
+l2j-interlude	game	S2C	0x64		SystemMessage	literal
+l2j-interlude	game	S2C	0x65		StartPledgeWar	literal
+l2j-interlude	game	S2C	0x67		StopPledgeWar	literal
+l2j-interlude	game	S2C	0x69		SurrenderPledgeWar	literal
+l2j-interlude	game	S2C	0x6C		PledgeCrest	literal
+l2j-interlude	game	S2C	0x6D		SetupGauge	literal
+l2j-interlude	game	S2C	0x6E		ShowBoard	literal
+l2j-interlude	game	S2C	0x6F		ChooseInventoryItem	literal
+l2j-interlude	game	S2C	0x71		MoveOnVehicle	literal
+l2j-interlude	game	S2C	0x71		MoveToLocationInVehicle	literal
+l2j-interlude	game	S2C	0x72		StopMoveInVehicle	literal
+l2j-interlude	game	S2C	0x73		ValidateLocationInVehicle	literal
+l2j-interlude	game	S2C	0x76		MagicSkillLaunched	literal
+l2j-interlude	game	S2C	0x76		SetToLocation	literal
+l2j-interlude	game	S2C	0x7D		AskJoinFriend	literal
+l2j-interlude	game	S2C	0x7E		LeaveWorld	literal
+l2j-interlude	game	S2C	0x7F		MagicEffectIcons	literal
+l2j-interlude	game	S2C	0x80		QuestList	body-verified
+l2j-interlude	game	S2C	0x81		EnchantResult	literal
+l2j-interlude	game	S2C	0x82		PledgeShowMemberListDeleteAll	literal
+l2j-interlude	game	S2C	0x83		PledgeInfo	literal
+l2j-interlude	game	S2C	0x86		Ride	literal
+l2j-interlude	game	S2C	0x88		PledgeShowInfoUpdate	literal
+l2j-interlude	game	S2C	0x8A		AquireSkillList	literal
+l2j-interlude	game	S2C	0x8B		AquireSkillInfo	literal
+l2j-interlude	game	S2C	0x8F		GMViewCharacterInfo	body-verified
+l2j-interlude	game	S2C	0x90		GMViewPledgeInfo	literal
+l2j-interlude	game	S2C	0x91		GMViewSkillInfo	literal
+l2j-interlude	game	S2C	0x93		GMViewQuestList	literal
+l2j-interlude	game	S2C	0x94		GMViewItemList	literal
+l2j-interlude	game	S2C	0x95		GMViewWarehouseWithdrawList	literal
+l2j-interlude	game	S2C	0x96		PartyMatchList	literal
+l2j-interlude	game	S2C	0x97		PartyMatchDetail	literal
+l2j-interlude	game	S2C	0x98		PlaySound	literal
+l2j-interlude	game	S2C	0x99		StaticObject	literal
+l2j-interlude	game	S2C	0x9A		PrivateStoreManageListSell	literal
+l2j-interlude	game	S2C	0x9B		PrivateStoreListSell	literal
+l2j-interlude	game	S2C	0x9C		PrivateStoreMsgSell	literal
+l2j-interlude	game	S2C	0x9D		ShowMiniMap	literal
+l2j-interlude	game	S2C	0xA0		TutorialShowHtml	literal
+l2j-interlude	game	S2C	0xA1		TutorialShowQuestionMark	literal
+l2j-interlude	game	S2C	0xA6		MyTargetSelected	literal
+l2j-interlude	game	S2C	0xA7		PartyMemberPosition	literal
+l2j-interlude	game	S2C	0xA8		AskJoinAlly	literal
+l2j-interlude	game	S2C	0xAE		AllyCrest	literal
+l2j-interlude	game	S2C	0xB0		PetStatusShow	literal
+l2j-interlude	game	S2C	0xB1		PetInfo	literal
+l2j-interlude	game	S2C	0xB2		PetItemList	literal
+l2j-interlude	game	S2C	0xB3		PetInventoryUpdate	literal
+l2j-interlude	game	S2C	0xB5		PetStatusUpdate	literal
+l2j-interlude	game	S2C	0xB6		PetDelete	literal
+l2j-interlude	game	S2C	0xB7		PrivateStoreManageListBuy	literal
+l2j-interlude	game	S2C	0xB8		PrivateStoreListBuy	literal
+l2j-interlude	game	S2C	0xB9		PrivateStoreMsgBuy	literal
+l2j-interlude	game	S2C	0xC2		PackageToList	literal
+l2j-interlude	game	S2C	0xC3		PackageSendableList	literal
+l2j-interlude	game	S2C	0xC4		Earthquake	literal
+l2j-interlude	game	S2C	0xC7		SpecialCamera	literal
+l2j-interlude	game	S2C	0xC8		NormalCamera	literal
+l2j-interlude	game	S2C	0xC9		SiegeInfo	body-verified
+l2j-interlude	game	S2C	0xCA		SiegeAttackerList	literal
+l2j-interlude	game	S2C	0xCB		SiegeDefenderList	literal
+l2j-interlude	game	S2C	0xCC		TitleUpdate	literal
+l2j-interlude	game	S2C	0xCD		PledgeStatusChanged	literal
+l2j-interlude	game	S2C	0xCE		RelationChanged	literal
+l2j-interlude	game	S2C	0xD0		MultiSellList	literal
+l2j-interlude	game	S2C	0xD1		SetSummonRemainTime	literal
+l2j-interlude	game	S2C	0xD4		Dice	literal
+l2j-interlude	game	S2C	0xD5		Snoop	literal
+l2j-interlude	game	S2C	0xD6		RecipeBookItemList	literal
+l2j-interlude	game	S2C	0xD7		RecipeItemMakeInfo	body-verified
+l2j-interlude	game	S2C	0xD8		RecipeShopManageList	literal
+l2j-interlude	game	S2C	0xD9		RecipeShopSellList	body-verified
+l2j-interlude	game	S2C	0xDA		RecipeShopItemInfo	body-verified
+l2j-interlude	game	S2C	0xDB		RecipeShopMsg	literal
+l2j-interlude	game	S2C	0xDC		ShowCalculator	literal
+l2j-interlude	game	S2C	0xDD		MonRaceInfo	literal
+l2j-interlude	game	S2C	0xDE		ShowTownMap	literal
+l2j-interlude	game	S2C	0xDF		ObservationMode	literal
+l2j-interlude	game	S2C	0xE0		ObservationReturn	literal
+l2j-interlude	game	S2C	0xE1		ChairSit	literal
+l2j-interlude	game	S2C	0xE2		HennaEquipList	literal
+l2j-interlude	game	S2C	0xE3		HennaItemInfo	literal
+l2j-interlude	game	S2C	0xE4		HennaInfo	literal
+l2j-interlude	game	S2C	0xE7		SendMacroList	literal
+l2j-interlude	game	S2C	0xE8		BuyListSeed	literal
+l2j-interlude	game	S2C	0xE9		SellListProcure	literal
+l2j-interlude	game	S2C	0xEB		RadarControl	literal
+l2j-interlude	game	S2C	0xED		ConfirmDlg	literal
+l2j-interlude	game	S2C	0xEE		PartySpelled	body-verified
+l2j-interlude	game	S2C	0xEF		WearList	literal
+l2j-interlude	game	S2C	0xF1		CameraMode	literal
+l2j-interlude	game	S2C	0xF2		ShowXMasSeal	literal
+l2j-interlude	game	S2C	0xF3		EtcStatusUpdate	literal
+l2j-interlude	game	S2C	0xF4		ShortBuffStatusUpdate	literal
+l2j-interlude	game	S2C	0xF5		SSQStatus	body-verified
+l2j-interlude	game	S2C	0xF7		ClanHallDecoration	literal
+l2j-interlude	game	S2C	0xF8		SignsSky	literal
+l2j-interlude	game	S2C	0xFA		FriendList	body-verified
+l2j-interlude	game	S2C	0xFD		FriendRecvMsg	literal
+l2j-interlude	game	S2C	0xFE	0x0012	ExAutoSoulShot	literal
+l2j-interlude	game	S2C	0xFE	0x0013	ExFishingStart	literal
+l2j-interlude	game	S2C	0xFE	0x0014	ExFishingEnd	literal
+l2j-interlude	game	S2C	0xFE	0x0015	ExFishingStartCombat	literal
+l2j-interlude	game	S2C	0xFE	0x0016	ExFishingHpRegen	literal
+l2j-interlude	game	S2C	0xFE	0x0017	ExEnchantSkillList	literal
+l2j-interlude	game	S2C	0xFE	0x0018	ExEnchantSkillInfo	literal
+l2j-interlude	game	S2C	0xFE	0x0019	ExQuestInfo	literal
+l2j-interlude	game	S2C	0xFE	0x001A	ExShowQuestMark	literal
+l2j-interlude	game	S2C	0xFE	0x001B	ExSendManorList	literal
+l2j-interlude	game	S2C	0xFE	0x001C	ExShowSeedInfo	literal
+l2j-interlude	game	S2C	0xFE	0x001D	ExShowCropInfo	literal
+l2j-interlude	game	S2C	0xFE	0x001E	ExShowManorDefaultInfo	literal
+l2j-interlude	game	S2C	0xFE	0x001F	ExShowSeedSetting	literal
+l2j-interlude	game	S2C	0xFE	0x0020	ExShowCropSetting	literal
+l2j-interlude	game	S2C	0xFE	0x0021	ExShowSellCropList	literal
+l2j-interlude	game	S2C	0xFE	0x0022	ExShowProcureCropDetail	literal
+l2j-interlude	game	S2C	0xFE	0x0023	ExHeroList	literal
+l2j-interlude	game	S2C	0xFE	0x0025	ExOpenMPCC	literal
+l2j-interlude	game	S2C	0xFE	0x0026	ExCloseMPCC	literal
+l2j-interlude	game	S2C	0xFE	0x0027	ExAskJoinMPCC	literal
+l2j-interlude	game	S2C	0xFE	0x0028	ExPledgeCrestLarge	literal
+l2j-interlude	game	S2C	0xFE	0x0029	ExOlympiadUserInfoSpectator	literal
+l2j-interlude	game	S2C	0xFE	0x002A	ExOlympiadSpelledInfo	body-verified
+l2j-interlude	game	S2C	0xFE	0x002B	ExOlympiadMode	literal
+l2j-interlude	game	S2C	0xFE	0x002D	ExMailArrived	literal
+l2j-interlude	game	S2C	0xFE	0x002E	ExStorageMaxCount	literal
+l2j-interlude	game	S2C	0xFE	0x0031	ExPCCafePointInfo	literal
+l2j-interlude	game	S2C	0xFE	0x0032	ExSetCompassZoneCode	literal
+l2j-interlude	game	S2C	0xFE	0x0033	ExGetBossRecord	literal
+l2j-interlude	game	S2C	0xFE	0x0034	ExAskJoinPartyRoom	literal
+l2j-interlude	game	S2C	0xFE	0x0037	ExShowAdventurerGuideBook	literal
+l2j-interlude	game	S2C	0xFE	0x0039	PledgeSkillList	body-verified
+l2j-interlude	game	S2C	0xFE	0x003A	PledgeSkillListAdd	literal
+l2j-interlude	game	S2C	0xFE	0x003B	PledgePowerGradeList	literal
+l2j-interlude	game	S2C	0xFE	0x003C	PledgeReceivePowerInfo	literal
+l2j-interlude	game	S2C	0xFE	0x003D	PledgeReceiveMemberInfo	literal
+l2j-interlude	game	S2C	0xFE	0x003E	PledgeReceiveWarList	literal
+l2j-interlude	game	S2C	0xFE	0x003F	PledgeReceiveSubPledgeCreated	literal
+l2j-interlude	game	S2C	0xFE	0x0040	ExRedSky	literal
+l2j-interlude	game	S2C	0xFE	0x0043	ShowPCCafeCouponShowUI	literal
+l2j-interlude	game	S2C	0xFE	0x0044	ExCaptureOrc	literal
+l2j-interlude	game	S2C	0xFE	0x0044	ExOrcMove	literal
+l2j-interlude	game	S2C	0xFE	0x0045	ExCursedWeaponList	literal
+l2j-interlude	game	S2C	0xFE	0x0046	ExCursedWeaponLocation	literal
+l2j-interlude	game	S2C	0xFE	0x0047	ExRestartClient	literal
+l2j-interlude	game	S2C	0xFE	0x0048	ExRequestHackShield	literal
+l2j-interlude	game	S2C	0xFE	0x0049	ExUseSharedGroupItem	literal
+l2j-interlude	game	S2C	0xFE	0x004A	ExMPCCShowPartyMemberInfo	literal
+l2j-interlude	game	S2C	0xFE	0x004B	ExDuelAskStart	literal
+l2j-interlude	game	S2C	0xFE	0x004C	ExDuelReady	literal
+l2j-interlude	game	S2C	0xFE	0x004D	ExDuelStart	literal
+l2j-interlude	game	S2C	0xFE	0x004E	ExDuelEnd	literal
+l2j-interlude	game	S2C	0xFE	0x004F	ExDuelUpdateUserInfo	literal
+l2j-interlude	game	S2C	0xFE	0x0050	ExShowVariationMakeWindow	literal
+l2j-interlude	game	S2C	0xFE	0x0051	ExShowVariationCancelWindow	literal
+l2j-interlude	game	S2C	0xFE	0x0052	ExConfirmVariationItem	literal
+l2j-interlude	game	S2C	0xFE	0x0053	ExConfirmVariationRefiner	literal
+l2j-interlude	game	S2C	0xFE	0x0054	ExConfirmVariationGemstone	literal
+l2j-interlude	game	S2C	0xFE	0x0055	ExVariationResult	literal
+l2j-interlude	game	S2C	0xFE	0x0056	ExConfirmCancelItem	literal
+l2j-interlude	game	S2C	0xFE	0x0057	ExVariationCancelResult	literal
+l2j-interlude	game	S2C	0xFE	0x005B	ExShowSlideshowKamael	literal
+l2j-interlude	game	S2C			AllyInfo	other-messages
+l2j-interlude	game	S2C			ExOlympiadUserInfo	empty-body
+l2j-interlude	game	S2C			L2GameServerPacket	base

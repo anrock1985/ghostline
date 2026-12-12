@@ -1,6 +1,6 @@
 # Инварианты `ghostline`
 
-При изменении кода сверяйте гарантии в `INVARIANTS.md` того же каталога. Изменившуюся гарантию обновляйте в той же правке. Каждый ID закреплён за одной формулировкой и сохраняется при её переносе. [Требование к инвариантам](docs/requirements.md#requirement-doc-06)
+При изменении кода сверяйте гарантии в `INVARIANTS.md` того же каталога. Изменившуюся гарантию обновляйте в той же правке. Каждый ID закреплён за одной формулировкой и сохраняется при её переносе. [Требование к инвариантам](docs/requirements/infrastructure/README.md#requirement-infra-doc-06)
 
 ## Общий контракт
 
@@ -14,7 +14,7 @@
 
 ## Инварианты каталогов
 
-Название области открывает документ целиком. Ссылка с номером ведёт к заголовку инварианта и его определению. Для каждого нового ID добавляйте Markdown-заголовок с точным идентификатором.
+Название области открывает документ целиком. Ссылка с номером ведёт к заголовку инварианта и его определению. Для индивидуального перехода добавляйте Markdown-заголовок с точным идентификатором. Общие таблицы и небольшие модули открываются целиком.
 
 | Область | ID и определения |
 |---|---|
@@ -35,22 +35,21 @@
 | [Статический отчёт](tools/collect/INVARIANTS.md) | [INV-GL-18](tools/collect/INVARIANTS.md#inv-gl-18), [INV-GL-33](tools/collect/INVARIANTS.md#inv-gl-33) |
 | [Локальный контрольный прогон](tools/collect/test/INVARIANTS.md) | [INV-GL-19](tools/collect/test/INVARIANTS.md#inv-gl-19) |
 | [Статус сценариев](tools/collect/x64dbg/INVARIANTS.md) | [INV-GL-20](tools/collect/x64dbg/INVARIANTS.md#inv-gl-20) |
-| [Исходники исследовательских диаграмм](docs/archive/research/INVARIANTS.md) | [INV-GL-21](docs/archive/research/INVARIANTS.md#inv-gl-21) |
+| [Исходники исследовательских диаграмм](docs/protocol/research/INVARIANTS.md) | [INV-GL-21](docs/protocol/research/INVARIANTS.md#inv-gl-21) |
 | [Внутренняя документация](docs/ghostline/INVARIANTS.md) | [INV-GL-56](docs/ghostline/INVARIANTS.md#inv-gl-56) |
 | [Внешняя документация](docs/external/INVARIANTS.md) | [INV-GL-57](docs/external/INVARIANTS.md#inv-gl-57) |
+| [Диаграмма приёмки](docs/ghostline/09-channel-acceptance.md) | [INV-PLAN-IPC-01](docs/ghostline/INVARIANTS.md#inv-plan-ipc-01), [INV-PLAN-IPC-02](docs/ghostline/INVARIANTS.md#inv-plan-ipc-02) |
 
-> `INV-GL-22` (отрицательные проверки этапа 0) снят вместе с архивным стендом
-> `archive/stage0`: стенд исключён, гарантии этапа 0 остаются в истории Git.
-> Номер больше не переиспользуется.
+## Сборочные модули и документация
 
-## Предложения этапа 1
-
-В § 14 плана этапа 1 зарезервированы [INV-GL-07](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-07), [INV-GL-08](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-08), [INV-GL-09](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-09), [INV-GL-10](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-10), [INV-GL-11](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-11), [INV-GL-12](docs/archive/stage1/03-injection-and-control-flow.md#inv-gl-12). При принятии предложения его ID переходит к модулю реализации после проверки поведения.
-
-## Инварианты этапа 0
-
-Прежние ID сохранены за исходными определениями. Определения стенда `archive/stage0` (INV-S0-*) исключены вместе с каталогом; они остаются в истории Git и не переиспользуются.
-
-| Область | ID и определения |
+| Область | Определения |
 |---|---|
-| [Диаграмма приёмки](docs/archive/stage0/INVARIANTS.md) | [INV-PLAN-IPC-01](docs/archive/stage0/INVARIANTS.md#inv-plan-ipc-01), [INV-PLAN-IPC-02](docs/archive/stage0/INVARIANTS.md#inv-plan-ipc-02) |
+| Сборка приложения агента | [build.rs](crates/ghostline-agent/INVARIANTS.md) |
+| Сборка лаунчера | [build.rs](crates/ghostline-launcher/INVARIANTS.md) |
+| Схемы взаимодействия | [Архитектура](docs/architecture/INVARIANTS.md) |
+| Синхронные разделы | [Обмен](docs/sync/INVARIANTS.md) · [Требования и обмен](docs/requirements/INVARIANTS.md) · [Источники](docs/sources/INVARIANTS.md) · [Протоколы](docs/protocol/INVARIANTS.md) |
+| Общие диаграммы | [Справочники](docs/protocol/client-reference/INVARIANTS.md) · [Проекция Ghostline](docs/protocol/ghostline/INVARIANTS.md) |
+
+## Зарезервированные идентификаторы
+
+Не присваивайте новым гарантиям идентификаторы `INV-S0-*` и `INV-GL-22`. Идентификаторы `INV-GL-07`–`INV-GL-12` зарезервированы за предложениями по исполнению команд, границам кадра, проверке профиля, подтверждению результата, неблокирующей обработке и завершению работы. Действующие гарантии проверяйте по таблице выше.

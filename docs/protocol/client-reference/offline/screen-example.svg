@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="392" viewBox="0 0 800 392" role="img" aria-labelledby="title description">
+  <title id="title">Два одноимённых NPC и собственная цель</title>
+  <desc id="description">Схема игрового окна. В центре два стражника, выделен левый. Легенда разработчика сопоставляет цель с экземпляром 501.</desc>
+  <rect x="1" y="1" width="798" height="390" rx="12" fill="#f4f7fa" stroke="#8494a3"/>
+  <g font-family="Arial, sans-serif" fill="#182d40">
+    <rect x="18" y="18" width="202" height="83" rx="7" fill="white" stroke="#8091a1"/>
+    <text x="31" y="43" font-size="17">Свой персонаж</text><text x="31" y="72" font-size="14">HP</text>
+    <rect x="60" y="61" width="137" height="13" rx="4" fill="#e4e8ed"/><rect x="60" y="61" width="98" height="13" rx="4" fill="#ce6464"/>
+    <rect x="285" y="18" width="230" height="53" rx="7" fill="white" stroke="#8091a1"/>
+    <text x="301" y="50" font-size="16">Цель: Стражник</text>
+    <rect x="18" y="116" width="202" height="94" rx="7" fill="white" stroke="#8091a1"/>
+    <text x="31" y="142" font-size="17">Группа</text><text x="31" y="168" font-size="14">Союзник</text>
+    <rect x="31" y="180" width="122" height="8" rx="3" fill="#447baa"/>
+    <circle cx="696" cy="90" r="63" fill="#e6f0eb" stroke="#728a7b"/>
+    <text x="689" y="48" font-size="13">С</text><text x="675" y="177" font-size="15">Радар</text>
+    <circle cx="695" cy="90" r="5" fill="#172c40"/><circle cx="683" cy="74" r="5" fill="#b74140"/><circle cx="713" cy="66" r="5" fill="white" stroke="#647e6d"/>
+    <text x="281" y="139" font-size="15">Стражник</text><circle cx="319" cy="163" r="8" fill="#556b7d"/>
+    <ellipse cx="319" cy="176" rx="29" ry="9" fill="none" stroke="#b74140" stroke-width="3"/>
+    <text x="448" y="130" font-size="15">Стражник</text><circle cx="486" cy="154" r="8" fill="#556b7d"/>
+    <rect x="19" y="233" width="762" height="55" rx="7" fill="#fff" stroke="#8091a1"/>
+    <text x="32" y="256" font-size="15">Панель быстрых действий</text><text x="32" y="276" font-size="13">Назначение ячейки зависит от выбранной страницы.</text>
+    <rect x="19" y="303" width="762" height="70" rx="7" fill="#e3edf6"/>
+    <text x="32" y="328" font-size="16" font-weight="bold">Легенда разработчика</text>
+    <text x="32" y="353" font-size="15">Слева ID 501, справа ID 502. Подтверждённая цель — 501.</text>
+  </g>
+</svg>

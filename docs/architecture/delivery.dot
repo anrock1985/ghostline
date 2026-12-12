@@ -1,0 +1,20 @@
+digraph Architecture {
+    graph [bgcolor="#FFFFFF" ranksep=0.46 nodesep=0.47 pad=0.23 splines=polyline outputorder=edgesfirst]
+    node [fontname="Arial" fontsize=15 fontcolor="#132D44" shape=box style="filled,rounded" margin="0.22,0.14" penwidth=1.3]
+    edge [fontname="Arial" fontsize=12 fontcolor="#3C5368" color="#597187" penwidth=1.25 arrowsize=0.72]
+
+    bus [label="Шина событий\nПолучатель выбран по подписке" fillcolor="#DDF5EE" color="#258572"]
+    forward [label="Пересылка сообщений\nКанал подписчика" fillcolor="#DDF5EE" color="#258572"]
+    queue [label="Очередь записи соединения\nДо 4096 сообщений" fillcolor="#E6F0FF" color="#4273AD"]
+    ok [label="Писатель\nПоследовательная запись" fillcolor="#E6F0FF" color="#4273AD"]
+    drop [label="Пропуск события\nСчётчик по сессии" fillcolor="#FFF1D6" color="#C88B2F"]
+    snapshot [label="Адресный снимок\nОжидание места" fillcolor="#F2F4F8" color="#8A95AB"]
+    state [label="Состояние можно перечитать\nРазовый факт может быть утрачен" fillcolor="#FFF1D6" color="#C88B2F"]
+
+    bus -> forward [label=" сообщение "]
+    forward -> queue [label=" попытка постановки "]
+    queue -> ok [label=" есть место "]
+    queue -> drop [label=" полна, событие "]
+    queue -> snapshot [label=" полна, снимок "]
+    drop -> state [label=" предупреждение тоже может потеряться "]
+}

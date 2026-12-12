@@ -1,16 +1,15 @@
-# packaging: файлы готового Windows-релиза
+# Настройки Windows-релиза
 
-Каталог содержит то, что попадает в релиз, кроме бинарников: инструкцию
-оператора и настройки лаунчера ([REQUIREMENT-DOC-07](../docs/requirements.md#requirement-doc-07)).
+В `packaging/` хранятся настройки лаунчера. Инструкцию оператора сборщик берёт из `docs/ghostline/` ([REQUIREMENT-INFRA-DOC-07](../docs/requirements/infrastructure/README.md#requirement-infra-doc-07)).
 
 | Файл | Назначение |
 |---|---|
-| [INSTRUCTIONS.md](INSTRUCTIONS.md) | Пошаговая инструкция для оператора: состав релиза, требования к машине, порядок запуска, ожидаемый вывод, сигналы хука и разбор типовых ошибок |
+| [INSTRUCTIONS.md](../docs/ghostline/INSTRUCTIONS.md) | Пошаговая инструкция для оператора: состав релиза, требования к машине, порядок запуска, ожидаемый вывод, сигналы хука и разбор типовых ошибок |
 | [ghostline.ini](ghostline.ini) | Настройки лаунчера: путь к игре, длительность, режим адаптера, каталог журналов |
 
 ## Как это попадает в релиз
 
-`scripts/build-windows.sh` копирует `INSTRUCTIONS.md` и `ghostline.ini` в
+`scripts/build-windows.sh` копирует `docs/ghostline/INSTRUCTIONS.md` и `packaging/ghostline.ini` в
 `builds/ghostline-<версия>/`, кладёт туда собранный
 `ghostline-launcher.exe` и генерирует `README.md` релиза, `BUILD-INFO.txt`
 и `SHA256SUMS.txt`. Оттуда же в релиз попадает справочник
@@ -27,9 +26,10 @@
 лаунчером: `run-<дата-время>.log`, `watch-<дата-время>.log` и
 `ghostline-adapter-<PID-l2>.log`. После прогона `logs/` упаковывается и
 возвращается на машину сборки для разбора — там её распаковывают в
-`runs/ghostline-<версия>/`. Каждый прогон — отдельный релиз с новой версией,
-поэтому журналы разных прогонов не смешиваются.
+`runs/ghostline-<версия>/`. Следующий приёмочный выпуск получает новый
+номер. Если оператор повторяет проверку того же ZIP, журналы повторов
+хранят раздельно внутри каталога этой версии.
 
-Цикл выпуска и разбор результатов —
-[быстрая проверка локально](../README.md#быстрая-проверка-локально) и
-[инструкция к релизу](INSTRUCTIONS.md).
+См. [общий цикл выпуска](../docs/release-cycle.md),
+[проверки сборщика Ghostline](../docs/ghostline/06-build-release.md) и
+[инструкцию к релизу](../docs/ghostline/INSTRUCTIONS.md).

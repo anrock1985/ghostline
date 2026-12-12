@@ -1,0 +1,22 @@
+digraph Architecture {
+    graph [bgcolor="#FFFFFF" ranksep=0.46 nodesep=0.47 pad=0.23 splines=polyline outputorder=edgesfirst]
+    node [fontname="Arial" fontsize=15 fontcolor="#132D44" shape=box style="filled,rounded" margin="0.22,0.14" penwidth=1.3]
+    edge [fontname="Arial" fontsize=12 fontcolor="#3C5368" color="#597187" penwidth=1.25 arrowsize=0.72]
+
+    app [label="Внешнее приложение · Eidolon\nНамерение и критерий успеха" fillcolor="#E6F0FF" color="#4273AD"]
+    request [label="Обработчик соединения\nПроверяет запрос и адресата" fillcolor="#E6F0FF" color="#4273AD"]
+    session [label="Поток игровой сессии\nСтадия входа и модель мира" fillcolor="#DDF5EE" color="#258572"]
+    client [label="Игровой клиент\nИсполнение и наблюдения" fillcolor="#F2F4F8" color="#8A95AB"]
+    world [label="Шина событий\nОбновление мира или снимок" fillcolor="#DDF5EE" color="#258572"]
+    writer [label="Запись в управляющий канал\nОтдельная очередь соединения" fillcolor="#E6F0FF" color="#4273AD"]
+    reader [label="Получатель в приложении\nСверяет сессию и результат" fillcolor="#FFF1D6" color="#C88B2F"]
+
+    app -> request [label=" запрос v2 "]
+    request -> session [label=" очередь сессии "]
+    session -> client [label=" действие "]
+    client -> session [label=" наблюдение "]
+    session -> world [label=" состояние после обработки "]
+    world -> writer [label=" через пересылку подписчика "]
+    request -> writer [label=" ответ на запрос "]
+    writer -> reader [label=" ответы и события "]
+}

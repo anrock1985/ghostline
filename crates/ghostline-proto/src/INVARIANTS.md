@@ -1,6 +1,6 @@
 # Инварианты. Кодек IPC v1
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-ARCH-05](../../../docs/requirements.md#requirement-arch-05) · [Формат кадра](lib.rs)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INT-CONTRACT-01](../../../docs/requirements/integration/README.md#requirement-int-contract-01) · [Формат кадра](lib.rs) · [Кодек L2](../../../docs/ghostline/05-l2-codec.md)
 
 ## INV-GL-01
 

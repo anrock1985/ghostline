@@ -1,6 +1,6 @@
 # Инварианты. Локальный контрольный прогон
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DOC-03](../../../docs/requirements.md#requirement-doc-03) · [Контрольная программа](winsock-loopback-x86.c)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INFRA-DOC-03](../../../docs/requirements/infrastructure/README.md#requirement-infra-doc-03) · [Контрольная программа](winsock-loopback-x86.c)
 
 ## INV-GL-19
 

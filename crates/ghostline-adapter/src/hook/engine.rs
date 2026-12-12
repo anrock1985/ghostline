@@ -3,8 +3,7 @@
 //!
 //! Модуль сознательно **без `cfg(windows)`**: вся арифметика и проверки
 //! тестируются на хосте, а платформенная часть (чтение памяти) живёт в
-//! `runtime.rs`. Константы — из `docs/archive/stage1/07-static-results.md` §6 и
-//! `docs/archive/stage1/09-inside-engine-bp-x32dbg.md` §4.5/§4.9.
+//! `runtime.rs`. Профиль клиента — в `docs/ghostline/03-client-integration.md`.
 //!
 //! # Почему база берётся из IAT `l2.exe`
 //!
@@ -24,7 +23,7 @@ use crate::hook::PROLOGUE_PREFIX;
 /// RVA тел функций `Engine.dll` (постоянны для SHA-256 `508974c7…`).
 ///
 /// Это **тела**, а не thunk'и экспорта: внутренние вызовы движка идут в тело
-/// напрямую, минуя thunk, поэтому хукать надо именно эти адреса (`ls-x10-hooks.md` T2а).
+/// напрямую, минуя thunk, поэтому хукать надо именно эти адреса.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineRvas;
 

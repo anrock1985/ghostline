@@ -1,0 +1,13 @@
+digraph ClientObservations {
+  graph [rankdir=TB, bgcolor="white", pad=0.2, nodesep=0.25, ranksep=0.42];
+  node [shape=box, style="rounded,filled", color="#42566b", fontname="Arial", fontsize=12, margin="0.15,0.10"];
+  edge [color="#526070", arrowsize=0.66];
+  windows [label="Окно Windows\nPID и HWND", fillcolor="#e8f0fa"];
+  game [label="Игровое событие\nПерсонаж и ID цели", fillcolor="#e1f3ed"];
+  image [label="Свежий кадр окна\nВидимая панель цели", fillcolor="#fff2d8"];
+  result [label="Сопоставление в одной сессии\nКакой персонаж выбрал какой объект?", fillcolor="#f2edf9"];
+  {rank=same; windows; game; image;}
+  windows -> result;
+  game -> result;
+  image -> result [style=dashed];
+}

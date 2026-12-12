@@ -1,6 +1,6 @@
 # Инварианты. Хранение результатов
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-PROTOCOL-01](../../../docs/requirements.md#requirement-protocol-01) · [Создание каталога прогона](collect_packets.py)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-GL-PROTOCOL-01](../../../docs/requirements/project/README.md#requirement-gl-protocol-01) · [Создание каталога прогона](collect_packets.py)
 
 ## INV-GL-15
 

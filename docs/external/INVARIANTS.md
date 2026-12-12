@@ -1,6 +1,6 @@
 # Инварианты. Внешняя документация
 
-[Реестр проекта](../../INVARIANTS.md) · [REQUIREMENT-DOC-02](../requirements.md#requirement-doc-02) · [Оглавление](README.md)
+[Реестр проекта](../../INVARIANTS.md) · [REQUIREMENT-INFRA-DOC-02](../requirements/infrastructure/README.md#requirement-infra-doc-02) · [Оглавление](README.md)
 
 ## INV-GL-57
 

@@ -1,12 +1,12 @@
 # Инварианты. Лаунчер релиза
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DOC-07](../../../docs/requirements.md#requirement-doc-07) · [Реализация](main.rs)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INFRA-DOC-07](../../../docs/requirements/infrastructure/README.md#requirement-infra-doc-07) · [Реализация](main.rs) · [Диагностика](../../../docs/ghostline/07-diagnostics-and-signatures.md)
 
 ## INV-GL-25
 
 | ID | Инвариант |
 |---|---|
-| [INV-GL-25](#inv-gl-25) | Лаунчер определяет рабочий каталог по расположению своего файла: `ghostline.ini` читается оттуда же, а журнал каждого прогона пишется отдельным файлом `logs/run-<дата-время>.log`. Дамп наблюдателя сохраняется как `logs/watch-<дата-время>.log`, лог адаптера — `logs/ghostline-adapter-<PID-l2>.log` ([INV-GL-28](../../ghostline-adapter/src/INVARIANTS.md#inv-gl-28)). Окно не закрывается до вывода итога. В игре ничего не меняется: наблюдение только читает поток ([INV-GL-24](../../ghostline-probe/src/INVARIANTS.md#inv-gl-24)). В журнал не попадают реквизиты: значения `--auto-login-user` и `--auto-login-password` заменяются на `***`, а пароль передаётся probe переменной окружения `GHOSTLINE_AUTO_LOGIN_PASSWORD`. |
+| [INV-GL-25](#inv-gl-25) | Лаунчер определяет рабочий каталог по расположению своего файла: `ghostline.ini` читается оттуда же, а журнал каждого прогона пишется отдельным файлом `logs/run-<дата-время>-<PID>-<номер>.log` до разбора настроек. При отказе открытия основного журнала запуска резервная папка — `%LOCALAPPDATA%/Ghostline/logs`. При совпадении имени создаётся следующий файл без перезаписи. При смене каталога `launch_id` в продолжении и `part` в первом журнале связывают обе части одного запуска. Повторного `launcher_started` нет. При отказе перехода сохраняется исходный файл. Дамп наблюдателя сохраняется как `logs/watch-<дата-время>.log`, лог адаптера — `logs/ghostline-adapter-<PID-l2>.log` ([INV-GL-28](../../ghostline-adapter/src/INVARIANTS.md#inv-gl-28)). Окно не закрывается до вывода итога. В игре ничего не меняется: наблюдение только читает поток ([INV-GL-24](../../ghostline-probe/src/INVARIANTS.md#inv-gl-24)). В журнал не попадают реквизиты: значения `--auto-login-user` и `--auto-login-password` заменяются на `***`, а пароль передаётся probe переменной окружения `GHOSTLINE_AUTO_LOGIN_PASSWORD`. |
 
 ## INV-GL-30
 

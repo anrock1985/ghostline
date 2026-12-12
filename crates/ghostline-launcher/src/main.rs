@@ -2,7 +2,9 @@
 //!
 //! Дабл-клик: сам поднимает UAC (один раз), находит l2.exe, делает attach,
 //! запускает probe — всё в **одном окне**, без лишних консолей.
-//! Все логи в logs\run-<timestamp>.log.
+//! Журнал запуска хранится в logs/run-<ID>.log.
+
+mod journal;
 
 use ghostline_proto::{backend_mode_code, pipe_name_for_pid, PKT_DECRYPTED};
 use std::env;
@@ -129,20 +131,25 @@ struct Options {
 }
 
 struct Logger {
-    file: Option<File>,
+    file: File,
     json: bool,
+    id: String,
 }
 
 impl Logger {
-    fn new(log_dir: &Path, json: bool) -> Self {
-        let _ = fs::create_dir_all(log_dir);
+    fn new(log_dir: &Path) -> io::Result<Self> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let log_path = log_dir.join(format!("run-{}.log", stamp));
-        let mut file = File::create(&log_path).ok();
-        if let Some(ref mut f) = file {
-            let _ = writeln!(f, "[{}] ghostline-launcher started", chrono::Local::now().format("%H:%M:%S"));
-        }
-        Self { file, json }
+        let prefix = format!("{stamp}-{}", std::process::id());
+        let fallback = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join("Ghostline").join("logs"));
+        let (file, id) = journal::open_startup(log_dir, fallback.as_deref(), &prefix)?;
+        Ok(Self {
+            file,
+            json: false,
+            id,
+        })
     }
 
     fn log(&mut self, level: &str, msg: &str) {
@@ -151,10 +158,10 @@ impl Logger {
         } else {
             format!("[{}] {}", level, msg)
         };
-        println!("{}", line);
-        if let Some(ref mut f) = self.file {
-            let _ = writeln!(f, "{}", line);
+        if let Err(error) = writeln!(self.file, "{line}") {
+            eprintln!("ERR-GL-025 — запись журнала прервана: {error}");
         }
+        println!("{line}");
     }
 
     fn info(&mut self, msg: &str) { self.log("info", msg); }
@@ -1075,7 +1082,7 @@ pub fn parse_dump_streams(content: &str) -> DumpStreams {
 }
 
 /// Криптоанализ снятого дампа: сколько тел уже похожи на plaintext и можно ли
-/// расшифровать поток моделью GameCrypt (см. `docs/archive/stage1/14-decrypted-capture.md`).
+/// расшифровать поток моделью GameCrypt (см. `docs/ghostline/05-l2-codec.md`).
 ///
 /// Порядок шагов повторяет то, как это делается вручную:
 /// 1. если задан 16-байтный ключ — применить его к началу каждого направления
@@ -1277,6 +1284,15 @@ fn run_cleanup(logger: &mut Logger, tools_dir: &Path) -> bool {
 }
 
 fn main() -> ExitCode {
+    let exe_dir = current_exe_dir();
+    let default_logs = exe_dir.join("logs");
+    let mut logger = match Logger::new(&default_logs) {
+        Ok(logger) => logger,
+        Err(error) => {
+            eprintln!("ERR-GL-025 — невозможно открыть журнал запуска: {error}");
+            return ExitCode::from(1);
+        }
+    };
     let args: Vec<String> = env::args().skip(1).collect();
 
     // Проверка админа и самоподнятие через UAC (один раз при старте)
@@ -1288,24 +1304,31 @@ fn main() -> ExitCode {
         }
     }
 
-    let exe_dir = current_exe_dir();
+    if let Err(error) = writeln!(logger.file, "event=settings_started") {
+        eprintln!("ERR-GL-025 — {error}");
+        return ExitCode::from(1);
+    }
     // Порядок приоритетов: умолчания -> ghostline.ini -> аргументы командной строки.
     let mut opts = default_options();
     apply_ini(&mut opts, &exe_dir);
-    if let Err(msg) = apply_args(&mut opts, &args) {
-        let mut logger = Logger::new(&exe_dir.join("logs"), false);
-        logger.error(&format!("ERR-GL-005 — {}", msg));
+    if apply_args(&mut opts, &args).is_err() {
+        logger.error("ERR-GL-005 — неверные параметры запуска event=arguments_invalid");
         return pause_and_exit(&mut logger, 2);
     }
-    if let Err(msg) = validate_options(&opts) {
-        let mut logger = Logger::new(&exe_dir.join("logs"), false);
-        logger.error(&format!("ERR-GL-005 — {}", msg));
+    if validate_options(&opts).is_err() {
+        logger.error("ERR-GL-005 — неверные настройки event=settings_invalid");
         return pause_and_exit(&mut logger, 2);
     }
 
     // Каталог логов: из конфига (по умолчанию `logs` рядом с лаунчером).
     let logs_dir = resolve_log_dir(&exe_dir, opts.log_dir.as_deref());
-    let mut logger = Logger::new(&logs_dir, opts.json);
+    logger.json = opts.json;
+    if logs_dir != default_logs {
+        if let Err(error) = journal::relocate(&mut logger.file, &logs_dir, &logger.id) {
+            logger.error(&format!("ERR-GL-025 — {error}"));
+            return ExitCode::from(1);
+        }
+    }
     logger.info(&format!(
         "ghostline-launcher version {} (протокол/ABI уточняются у ghostline-ctl)",
         env!("CARGO_PKG_VERSION")

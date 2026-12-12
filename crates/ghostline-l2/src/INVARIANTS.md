@@ -1,6 +1,6 @@
 # Инварианты. Кодек игрового протокола L2
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-PROTOCOL-01](../../../docs/requirements.md#requirement-protocol-01) · [Кодек L2](lib.rs)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-GL-PROTOCOL-01](../../../docs/requirements/project/README.md#requirement-gl-protocol-01) · [Кодек L2](lib.rs)
 
 ## INV-GL-50
 

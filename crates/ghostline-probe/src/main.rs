@@ -11,7 +11,7 @@
 //! Итог всегда печатается один раз. Неустранимая ошибка прогона даёт
 //! `status="error"` в отчёте и ненулевой код процесса; ошибка запуска (канал,
 //! дамп) — отдельное сообщение `ERR-GL-*` до начала наблюдения
-//! (`docs/archive/stage1/14-decrypted-capture.md`, раздел 12).
+//! (см. `docs/ghostline/07-diagnostics-and-signatures.md`).
 
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_probe::{Options, parse_args, run_watch};

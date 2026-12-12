@@ -1,6 +1,6 @@
 # Инварианты. Статический отчёт
 
-[Реестр проекта](../../INVARIANTS.md) · [REQUIREMENT-PROTOCOL-01](../../docs/requirements.md#requirement-protocol-01) · [Формирование отчёта](collect-static.ps1)
+[Реестр проекта](../../INVARIANTS.md) · [REQUIREMENT-GL-PROTOCOL-01](../../docs/requirements/project/README.md#requirement-gl-protocol-01) · [Формирование отчёта](collect-static.ps1)
 
 ## INV-GL-18
 

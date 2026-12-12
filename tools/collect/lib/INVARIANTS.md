@@ -1,6 +1,6 @@
 # Инварианты. Выбор процесса
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-IG-10](../../../docs/requirements.md#requirement-ig-10) · [Выбор PID](select-process.ps1) · [Выбор пути](pick-path.ps1)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-GL-IG-10](../../../docs/requirements/project/README.md#requirement-gl-ig-10) · [Выбор PID](select-process.ps1) · [Выбор пути](pick-path.ps1)
 
 ## INV-GL-17
 

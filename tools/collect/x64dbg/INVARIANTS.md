@@ -1,6 +1,6 @@
 # Инварианты. Статус сценариев
 
-[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-DOC-03](../../../docs/requirements.md#requirement-doc-03)
+[Реестр проекта](../../../INVARIANTS.md) · [REQUIREMENT-INFRA-DOC-03](../../../docs/requirements/infrastructure/README.md#requirement-infra-doc-03)
 
 ## INV-GL-20
 

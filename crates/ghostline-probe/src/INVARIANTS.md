@@ -1,6 +1,6 @@
 # Инварианты. Тестовый клиент probe
 
-[Реестр проекта](../../../INVARIANTS.md) · [План этапа 1](../../../docs/archive/stage1/00-plan.md) · [Наблюдение](lib.rs)
+[Реестр проекта](../../../INVARIANTS.md) · [Диагностика](../../../docs/ghostline/07-diagnostics-and-signatures.md) · [Наблюдение](lib.rs)
 
 ## INV-GL-24
 

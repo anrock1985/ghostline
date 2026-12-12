@@ -153,7 +153,7 @@ pub struct ChainCapture {
 ///
 /// Счётчики **накопительные** и живут всё время процесса: по ним видно, на
 /// какой границе расходятся вызовы детура, сформированные события и успешно
-/// опубликованные кадры (`docs/archive/stage1/14-decrypted-capture.md`, раздел 11).
+/// опубликованные кадры (см. `docs/ghostline/07-diagnostics-and-signatures.md`).
 #[derive(Debug, Default)]
 pub struct Counters {
     /// Сколько раз детур приёма был **вызван** (включая пустые `len<=0`).

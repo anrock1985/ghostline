@@ -14,8 +14,8 @@ set -euo pipefail
 #   6. вернуть logs/ архивом, прочитать журналы, выдать отчёт и дальнейшие действия;
 #   7. следующий запуск оформлять новым релизом с увеличенным C.
 #
-# Шаги 0-3 выполняет этот скрипт; шаги 4-7 — на Windows, см.
-# docs/archive/development/windows-environment.md#цикл-выпуска-релиза.
+# Порядок проверок, передачи на Windows и разбора результатов описан
+# в docs/release-cycle.md.
 #
 # Версия релиза — это `version` из Cargo.toml в формате A.B.C. Скрипт не
 # придумывает версию сам: чтобы выпустить следующий релиз, увеличьте C
@@ -246,7 +246,7 @@ echo "Building ghostline-agent (встраивает ctl/loader/adapter)..."
 )
 cp "$cli_dir/ghostline-agent.exe" "$dist/ghostline-agent.exe"
 
-cp "$root_dir/packaging/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
+cp "$root_dir/docs/ghostline/INSTRUCTIONS.md" "$dist/INSTRUCTIONS.md"
 cp "$root_dir/packaging/ghostline.ini" "$dist/ghostline.ini"
 # Справочник ошибок входит в поставку: по коду из кадра или журнала оператор
 # находит причину и действия без обращения к репозиторию.
