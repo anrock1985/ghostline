@@ -9,7 +9,7 @@
 | Проследить изменение модели мира | [Клиент и наблюдения](client-reference/11-client-interface.md) · [Функции](client-reference/offline/18-client-functions.md) · [События](client-reference/offline/19-events.md) · [Воспроизведение](client-reference/offline/20-record-and-replay.md) |
 | Проверить серверную трактовку | [L2J и aCis](client-reference/21-l2j-server.md) · [Регистрация, поля и идентификаторы](client-reference/offline/l2j-server/README.md) · [Семейства серверов](research/22-l2j-forks.md) |
 | Сопоставить движение, высоту и видимость | [Движение и геодата](client-reference/30-movement-and-geodata.md) · [Прямая видимость](client-reference/32-line-of-sight.md) · [Наблюдения LS](ghostline/gl-ig-11-position-after-move.md) |
-| Найти применение в проектах | [Сравнение декодеров Interlude](research/interlude-decoders.md) · [Eidolon](eidolon/README.md) · [Ghostline](ghostline/README.md) · [Что подтверждено на LS](ghostline/interlude-coverage.md) |
+| Сверить реализацию Ghostline | [Декодирование Interlude](research/interlude-decoders.md) · [Модули Ghostline](ghostline/README.md) · [Что подтверждено на LS](ghostline/interlude-coverage.md) |
 | Проверить происхождение | [Исследования](research/README.md) · [Внешние источники](../sources/README.md) · [Полное оглавление справочника](client-reference/README.md) |
 
 ## Хроники и направления

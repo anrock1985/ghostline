@@ -9,7 +9,7 @@
 
 ## Что проверяют открытые реализации
 
-Для сравнения использованы [каталог ботов](../../sources/01-bots.md), [путь команды и подтверждения](../research/26-ig-command-interface.md), [события IG](../research/25-ig-bot-observations.md) и [исследование навигации](../eidolon/29-pathfinding.md). Ниже приведены результаты чтения исходников шести ботов (`Rafflesia`, `ciws`, `Ariakan79`, `xarkes`, `k0t9i`, `L2Net`) и одной клиентской библиотеки (`l2js-client`). Реализации игровых серверов приведены отдельно для пояснения протокола.
+Для сравнения использованы [каталог ботов](../../sources/01-bots.md), [путь команды и подтверждения](../research/26-ig-command-interface.md), [события IG](../research/25-ig-bot-observations.md) и [движение и геодата](../client-reference/30-movement-and-geodata.md). Ниже приведены результаты чтения исходников шести ботов (`Rafflesia`, `ciws`, `Ariakan79`, `xarkes`, `k0t9i`, `L2Net`) и одной клиентской библиотеки (`l2js-client`). Реализации игровых серверов приведены отдельно для пояснения протокола.
 
 ### Ssttuudd/Rafflesia: IG, Classic, протокол 140
 

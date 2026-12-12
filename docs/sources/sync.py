@@ -88,7 +88,7 @@ def scan(roots, manual, pending):
 
     # Учитываем его один раз, включая ещё не добавленные в Git страницы.
     # Производные материалы уже представлены в указателе своими оригиналами.
-    for folder in ("client-reference", "research", "ghostline", "guide", "eidolon"):
+    for folder in ("client-reference", "research", "ghostline", "guide"):
         for path in sorted((roots[0] / PROTOCOL / folder).rglob("*.md")):
             if not path.is_symlink():
                 collect(index, f"Протокол/{path.relative_to(roots[0] / PROTOCOL).as_posix()}", read_content(path, pending).decode("utf-8"))

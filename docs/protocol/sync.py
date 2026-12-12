@@ -98,7 +98,6 @@ def reconcile(local, views):
     for name in baseline:
         if name not in expected and name not in views:
             raise ValueError(f"Пропал файл справочника {name}")
-    # Учебный курс и материалы потребителя остаются локальными снимками.
     for name, data in views.items():
         current = local.get(name)
         if current is not None and current != data and digest(current) != baseline.get(name):

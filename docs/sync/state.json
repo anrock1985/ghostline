@@ -1559,25 +1559,9 @@
     "17795:dd01c5d5f45af876c7759906e67756d7f1ed9d986d1213bbf6eeb721b38f428b",
     "17795:dd01c5d5f45af876c7759906e67756d7f1ed9d986d1213bbf6eeb721b38f428b"
   ],
-  "protocol/client-reference/23-bidirectional-protocol.md": [
-    "19154:6880755bc12368a06dedab04e7e6eac6f4df5974813f8778333f951d541456d0",
-    "19154:6880755bc12368a06dedab04e7e6eac6f4df5974813f8778333f951d541456d0"
-  ],
-  "protocol/client-reference/30-movement-and-geodata.md": [
-    "18271:49d1f9c4441d5ce587b5512912007e9416620fb7b99ba097a0bc86e69c3a6e1e",
-    "18271:49d1f9c4441d5ce587b5512912007e9416620fb7b99ba097a0bc86e69c3a6e1e"
-  ],
-  "protocol/client-reference/32-line-of-sight.md": [
-    "25166:7cde838ac073a8b53ada574ca7c6d12b76b48d16d74e54a0d81321782cea7f99",
-    "25166:7cde838ac073a8b53ada574ca7c6d12b76b48d16d74e54a0d81321782cea7f99"
-  ],
   "protocol/client-reference/INVARIANTS.md": [
     "470:46193724c874441cd8e3bdb07965190327f3176b3d9db0762017b9fdd9a34003",
     "470:46193724c874441cd8e3bdb07965190327f3176b3d9db0762017b9fdd9a34003"
-  ],
-  "protocol/client-reference/offline/20-record-and-replay.md": [
-    "10946:2babcacc8bd4c82287e80b0c225c547e72e84ae707820491a710f4b4b0fb0f81",
-    "10946:2babcacc8bd4c82287e80b0c225c547e72e84ae707820491a710f4b4b0fb0f81"
   ],
   "protocol/client-reference/offline/high-five/15-link-map.md": [
     "7773:b6035606a71a1997d6361409fc9cb8d2a2df1e40652d8a888df5400548ed6ac0",
@@ -1670,10 +1654,6 @@
   "protocol/client-reference/offline/l2j-server/server-opcodes.tsv": [
     "52047:5d462629b8f22cc66c5a8558984a1cf2d8e6048a829afa969353fd0ef8515282",
     "52047:5d462629b8f22cc66c5a8558984a1cf2d8e6048a829afa969353fd0ef8515282"
-  ],
-  "protocol/client-reference/offline/login-and-world.md": [
-    "4058:30e37d80d0d2fdc7a1ff1bb8286f5d77b6c48f72ebc89db82d5866934bbf3c59",
-    "4058:30e37d80d0d2fdc7a1ff1bb8286f5d77b6c48f72ebc89db82d5866934bbf3c59"
   ],
   "protocol/client-reference/offline/mobius-fields/README.md": [
     "1981:426cf05eca917e8ccd6334ee1130fcee222ad8ce9643666662393f23002233d7",

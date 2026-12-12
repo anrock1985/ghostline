@@ -1,6 +1,6 @@
 # 05. Статьи, справочники и инструменты
 
-<!-- sources: e56086e0989f1a9ac2bceb2887cbf77f5933ef0b12aad32ca1ea32719bbc5828 -->
+<!-- sources: 7ca95a1257035e0bba28ea1026fe5c9d5c4a832e46a02205d94e3c6528ba06e3 -->
 
 [Каталог источников](README.md) · Уникальных адресов — 138.
 
@@ -56,6 +56,12 @@
 |---|---|
 | [Тип TDateTime](https://docwiki.embarcadero.com/Libraries/Alexandria/en/System.TDateTime) | `Протокол/client-reference/24-l2phx.md` |
 
+## example.org
+
+| Источник | Где упоминается |
+|---|---|
+| [%67hostline](https://example.org/%67hostline) | `Ghostline/docs/sync/test_pair.py` |
+
 ## forummaxi.ru
 
 | Источник | Где упоминается |
@@ -67,14 +73,13 @@
 | Источник | Где упоминается |
 |---|---|
 | [Скачать Go](https://go.dev/dl/) | `Каталог/06-implementation-references.md` |
-| [Организация модулей Go](https://go.dev/doc/modules/layout) | `Протокол/guide/08-go-core.md` |
 
 ## habr.com
 
 | Источник | Где упоминается |
 |---|---|
-| [Хабр](https://habr.com/ru/articles/336842/) | `Каталог/02-resources.md`, `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/19-events.md`, `Протокол/eidolon/04-sources.md`, `Протокол/research/10-packet-resources.md` |
-| [maxeem, «Пишем бота-кликера на Python для Lineage 2» (2018)](https://habr.com/ru/articles/346258/) | `Каталог/02-resources.md`, `Протокол/guide/05-behavior.md` |
+| [Хабр](https://habr.com/ru/articles/336842/) | `Каталог/02-resources.md`, `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/19-events.md`, `Протокол/research/10-packet-resources.md` |
+| [maxeem, «Пишем бота-кликера на Python для Lineage 2» (2018)](https://habr.com/ru/articles/346258/) | `Каталог/02-resources.md` |
 | [Antharas, «Правильная архитектура MMO эмулятора» (2021)](https://habr.com/ru/articles/550424/) | `Каталог/02-resources.md`, `Протокол/guide/07-packet-integration.md` |
 | [MrStuff88, «Пишем бота-кликера на Kotlin для Lineage 2» (2023)](https://habr.com/ru/articles/711168/) | `Каталог/02-resources.md` |
 | [space2pacman, «Как я синхронизировал скорость персонажа на сервере в Lineage 2 на Node.js» (2024)](https://habr.com/ru/articles/814529/) | `Каталог/02-resources.md`, `Протокол/guide/07-packet-integration.md` |
@@ -220,8 +225,8 @@
 |---|---|
 | [Исторический каталог версий](https://npetrovski.github.io/l2js-client/guide/) | `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/14-other-clients.md`, `Протокол/client-reference/16-protocol-profiles.md` |
 | [Руководство публичного API](https://npetrovski.github.io/l2js-client/guide/api.html) | `Протокол/client-reference/offline/19-events.md` |
-| [Описание игрового соединения](https://npetrovski.github.io/l2js-client/guide/gameProtocol.html) | `Протокол/eidolon/04-sources.md`, `Протокол/guide/07-packet-integration.md` |
-| [Обзор протокола l2js-client](https://npetrovski.github.io/l2js-client/guide/protocolOverview.html) | `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/23-bidirectional-protocol.md`, `Протокол/eidolon/04-sources.md`, `Протокол/guide/03-wire.md`, `Протокол/guide/07-packet-integration.md` |
+| [Описание игрового соединения](https://npetrovski.github.io/l2js-client/guide/gameProtocol.html) | `Протокол/guide/07-packet-integration.md` |
+| [Обзор протокола l2js-client](https://npetrovski.github.io/l2js-client/guide/protocolOverview.html) | `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/23-bidirectional-protocol.md`, `Протокол/guide/03-wire.md`, `Протокол/guide/07-packet-integration.md` |
 
 ## packages.msys2.org
 
@@ -315,7 +320,7 @@
 
 | Источник | Где упоминается |
 |---|---|
-| [PVSM](https://www.pvsm.ru/zashhita-ot-botov/263063) | `Каталог/02-resources.md`, `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/19-events.md`, `Протокол/eidolon/04-sources.md`, `Протокол/research/10-packet-resources.md`, `Протокол/research/25-ig-bot-observations.md` |
+| [PVSM](https://www.pvsm.ru/zashhita-ot-botov/263063) | `Каталог/02-resources.md`, `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/19-events.md`, `Протокол/research/10-packet-resources.md`, `Протокол/research/25-ig-bot-observations.md` |
 
 ## www.python.org
 

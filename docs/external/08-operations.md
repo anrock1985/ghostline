@@ -171,13 +171,10 @@ Ghostline и `ghostline.ini` для трассы не нужны.
 ### Дамп расшифрованных игровых кадров
 
 С версии `0.1.239` дамп включается переменной окружения
-`GHOSTLINE_GAME_DUMP=1`. В Eidolon `0.2.31` и новее отдельная настройка
-не нужна: пункт меню `8` («Launch game and capture events while playing
-manually») сам передаёт эту переменную агенту. После строки
-`in_game … capture=ready dump=decrypted\session-<id>-<pid>.log` запись идёт
-в подкаталог `decrypted` каталога прогона `logs\stage1-capture-…`; оператор
-только играет вручную. При самостоятельном запуске агента без Eidolon
-переменная выставляется перед запуском:
+`GHOSTLINE_GAME_DUMP=1`. При связанном запуске параметр передаёт вызывающее приложение.
+После строки `in_game … capture=ready dump=decrypted\session-<id>-<pid>.log`
+запись идёт в подкаталог `decrypted` каталога прогона.
+При самостоятельном запуске агента переменную задают заранее.
 
 ```powershell
 $env:GHOSTLINE_GAME_DUMP = '1'

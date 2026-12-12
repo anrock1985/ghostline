@@ -1,8 +1,8 @@
 # 04. Репозитории и исходные файлы
 
-<!-- sources: e56086e0989f1a9ac2bceb2887cbf77f5933ef0b12aad32ca1ea32719bbc5828 -->
+<!-- sources: 7ca95a1257035e0bba28ea1026fe5c9d5c4a832e46a02205d94e3c6528ba06e3 -->
 
-[Каталог источников](README.md) · Уникальных адресов — 831.
+[Каталог источников](README.md) · Уникальных адресов — 803.
 
 Указатель создаёт `sync.py`. Исправляйте ссылки в указанных материалах. Префикс `Каталог/` обозначает этот раздел, `Протокол/` — [справочник](../protocol/README.md). Остальные пути начинаются с названия проекта.
 
@@ -100,7 +100,7 @@
 
 | Источник | Где упоминается |
 |---|---|
-| [Ariakan79/L2Bot](https://github.com/Ariakan79/L2Bot) | `Каталог/01-bots.md`, `Каталог/02-resources.md`, `Каталог/03-projects.md`, `Протокол/eidolon/04-sources.md`, `Протокол/research/10-packet-resources.md` |
+| [Ariakan79/L2Bot](https://github.com/Ariakan79/L2Bot) | `Каталог/01-bots.md`, `Каталог/02-resources.md`, `Каталог/03-projects.md`, `Протокол/research/10-packet-resources.md` |
 | [README Ariakan79/L2Bot #readme](https://github.com/Ariakan79/L2Bot#readme) | `Протокол/guide/07-packet-integration.md` |
 | [README изученной версии](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/README.md) | `Протокол/research/10-packet-resources.md` |
 | [конкретного профиля #L113-L128](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/README.md#L113-L128) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
@@ -110,10 +110,8 @@
 | [по оценке времени пути #L1058-L1072](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/bot/bot.js#L1058-L1072) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [Изменение состояния бота #L358-L409](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/bot/bot.js#L358-L409) | `Протокол/research/25-ig-bot-observations.md` |
 | [Модуль геодаты L2Bot](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/geo/geodata.js) | `Протокол/client-reference/13-high-five.md`, `Протокол/research/10-packet-resources.md` |
-| [Поиск и восстановление пути #L181-L254](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/geo/geodata.js#L181-L254) | `Протокол/eidolon/29-pathfinding.md` |
 | [Загрузчик OOG #L28-L77](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/geo/geodata.js#L28-L77) | `Протокол/client-reference/30-movement-and-geodata.md` |
 | [Чтение трёх типов блоков L2J #L40-L105](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/geo/geodata.js#L40-L105) | `Протокол/client-reference/30-movement-and-geodata.md` |
-| [Чтение слоёв #L78-L105](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/geo/geodata.js#L78-L105) | `Протокол/eidolon/29-pathfinding.md` |
 | [S→C 0x2F (MoveToLocation) и 0x47 (StopMove) #L146-L164](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/proto/gameClient.js#L146-L164) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [0x24 #L180-L194](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/proto/gameClient.js#L180-L194) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [игнорируется #L213-L219](https://github.com/Ariakan79/L2Bot/blob/b938934d5ad4d8a6260a012ae5e772a57e0d66b8/src/proto/gameClient.js#L213-L219) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
@@ -149,7 +147,6 @@
 |---|---|
 | [ciws/L2Bot](https://github.com/ciws/L2Bot) | `Каталог/01-bots.md`, `Каталог/03-projects.md` |
 | [Interlude-бот #-pathfinding--geodata](https://github.com/ciws/L2Bot#-pathfinding--geodata) | `Протокол/client-reference/30-movement-and-geodata.md` |
-| [регистрация зависимостей #L229-L245](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/App.xaml.cs#L229-L245) | `Протокол/eidolon/29-pathfinding.md` |
 | [Получение в панели #L124-L144](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Bot.cs#L124-L144) | `Протокол/research/26-ig-command-interface.md` |
 | [Передача в поток интерфейса #L124-L149](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Bot.cs#L124-L149) | `Протокол/research/27-ig-local-channel.md` |
 | [Приём в панели #L124-L154](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Bot.cs#L124-L154) | `Протокол/research/25-ig-bot-observations.md` |
@@ -164,13 +161,8 @@
 | [Обе стороны RawConverter #L14-L28](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Parsers/Converters/RawConverter.cs#L14-L28) | `Протокол/research/27-ig-local-channel.md` |
 | [Построитель C# #L15-L30](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Parsers/JsonOutgoingMessageBuilder.cs#L15-L30) | `Протокол/research/27-ig-local-channel.md` |
 | [Атрибут свойства #L11-L16](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Parsers/Objects/OutgoingMessage.cs#L11-L16) | `Протокол/research/27-ig-local-channel.md` |
-| [последовательное исполнение, отмена и тайм-ауты #L42-L125](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/AsyncPathMover.cs#L42-L125) | `Протокол/eidolon/29-pathfinding.md` |
 | [Маршрут #L62-L107](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/AsyncPathMover.cs#L62-L107) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
-| [пустой список как неуспех #L73-L79](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/AsyncPathMover.cs#L73-L79) | `Протокол/eidolon/29-pathfinding.md` |
-| [HandleApproachAsync #L183-L264](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/BotEngine.cs#L183-L264) | `Протокол/eidolon/29-pathfinding.md` |
 | [движок отдельно проверяет #L204-L263](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/BotEngine.cs#L204-L263) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
-| [сигнатура P/Invoke #L15-L18](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/L2jGeoDataPathfinder.cs#L15-L18) | `Протокол/eidolon/29-pathfinding.md` |
-| [преобразование клеток в сегменты #L26-L90](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Service/L2jGeoDataPathfinder.cs#L26-L90) | `Протокол/eidolon/29-pathfinding.md` |
 | [Проверка состояния #L105-L108](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L105-L108) | `Протокол/research/27-ig-local-channel.md` |
 | [Освобождение дескрипторов #L121-L138](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L121-L138) | `Протокол/research/27-ig-local-channel.md` |
 | [Сторона C# #L20-L56](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L20-L56) | `Протокол/research/27-ig-local-channel.md` |
@@ -180,7 +172,6 @@
 | [Чтение и очистка #L60-L86](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L60-L86) | `Протокол/research/27-ig-local-channel.md` |
 | [Цикл получения сообщения #L68-L85](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L68-L85) | `Протокол/research/27-ig-local-channel.md` |
 | [Условия отправки #L89-L103](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/Infrastructure/Transports/NamedPipeTransport.cs#L89-L103) | `Протокол/research/27-ig-local-channel.md` |
-| [настройки #L1-L15](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/Client/config.json#L1-L15) | `Протокол/eidolon/29-pathfinding.md` |
 | [Цель в хеше героя #L44-L65](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/L2BotCore/Domain/Entities/Hero.h#L44-L65) | `Протокол/research/26-ig-command-interface.md` |
 | [Поле при сериализации #L99-L106](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/L2BotCore/Domain/Entities/Hero.h#L99-L106) | `Протокол/research/26-ig-command-interface.md` |
 | [Контракт ciws](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/L2BotCore/Domain/Services/HeroServiceInterface.h) | `Каталог/06-implementation-references.md` |
@@ -218,7 +209,6 @@
 | [жизненный цикл ciws по описанию автора #L38-L43](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/README.md#L38-L43) | `Каталог/06-implementation-references.md` |
 | [Описание механизма автором #L93-L96](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/README.md#L93-L96) | `Каталог/06-implementation-references.md` |
 | [живая проверка Interlude ещё требуется #L23-L27](https://github.com/ciws/L2Bot/blob/1c761182949a4fca46fc004c981931963d1a02e0/docs/ru/release-notes/v2.1.4.md#L23-L27) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
-| [ciws/L2Bot @ 1c76118](https://github.com/ciws/L2Bot/tree/1c761182949a4fca46fc004c981931963d1a02e0) | `Протокол/eidolon/29-pathfinding.md` |
 
 ## github.com/CkimiHoK/Lineage2_Clicker_Bot
 
@@ -266,7 +256,7 @@
 | Источник | Где упоминается |
 |---|---|
 | [Репозиторий диссектора](https://github.com/eldarkg/lineage2wireshark) | `Протокол/research/10-packet-resources.md` |
-| [описание диссектора Wireshark #readme](https://github.com/eldarkg/lineage2wireshark#readme) | `Каталог/02-resources.md`, `Протокол/eidolon/04-sources.md`, `Протокол/guide/07-packet-integration.md` |
+| [описание диссектора Wireshark #readme](https://github.com/eldarkg/lineage2wireshark#readme) | `Каталог/02-resources.md`, `Протокол/guide/07-packet-integration.md` |
 | [GNU GPL v3](https://github.com/eldarkg/lineage2wireshark/blob/44762d9fa378b5f0b23d5346dfbd854fc5c5eb41/LICENSE) | `Протокол/client-reference/offline/historical/README.md` |
 | [Настройки диссектора и замечания автора](https://github.com/eldarkg/lineage2wireshark/blob/44762d9fa378b5f0b23d5346dfbd854fc5c5eb41/README.md) | `Протокол/research/10-packet-resources.md` |
 | [Attributes EN](https://github.com/eldarkg/lineage2wireshark/blob/44762d9fa378b5f0b23d5346dfbd854fc5c5eb41/content/game/en/AttributesId.ini) | `Протокол/client-reference/offline/historical/01-basic-dictionaries.md` |
@@ -308,7 +298,7 @@
 | Источник | Где упоминается |
 |---|---|
 | [gigabelka/l2py-highfive-client-l2jmobius](https://github.com/gigabelka/l2py-highfive-client-l2jmobius) | `Каталог/01-bots.md`, `Каталог/03-projects.md` |
-| [PROTOCOL.md l2py-highfive-client-l2jmobius](https://github.com/gigabelka/l2py-highfive-client-l2jmobius/blob/main/docs/PROTOCOL.md) | `Каталог/02-resources.md`, `Протокол/client-reference/13-high-five.md`, `Протокол/eidolon/04-sources.md`, `Протокол/guide/01-session.md`, `Протокол/guide/07-packet-integration.md` |
+| [PROTOCOL.md l2py-highfive-client-l2jmobius](https://github.com/gigabelka/l2py-highfive-client-l2jmobius/blob/main/docs/PROTOCOL.md) | `Каталог/02-resources.md`, `Протокол/client-reference/13-high-five.md`, `Протокол/guide/01-session.md`, `Протокол/guide/07-packet-integration.md` |
 
 ## github.com/ignaciochemes/L2ex
 
@@ -316,10 +306,9 @@
 |---|---|
 | [ignaciochemes/L2ex](https://github.com/ignaciochemes/L2ex) | `Каталог/01-bots.md`, `Каталог/02-resources.md`, `Каталог/03-projects.md` |
 | [README L2ex](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/README.md) | `Протокол/guide/06-workshop.md` |
-| [декодерам L2ex](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/client/packets.ex) | `Протокол/client-reference/12-interlude.md`, `Протокол/eidolon/interlude.md` |
-| [Декодер RequestItemList в L2ex, фиксированная ревизия](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/client/request_item_list.ex) | `Протокол/eidolon/04-sources.md` |
+| [декодерам L2ex](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/client/packets.ex) | `Протокол/client-reference/12-interlude.md` |
 | [Декодер запросов Interlude](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/decoder.ex) | `Протокол/guide/04-catalog.md` |
-| [L2E.Packet.Server.Attack.encode/1](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/server/packets.ex) | `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/interlude/05-l2ex-key-forms.md`, `Протокол/eidolon/interlude.md`, `Протокол/guide/04-catalog.md`, `Протокол/guide/07-packet-integration.md` |
+| [L2E.Packet.Server.Attack.encode/1](https://github.com/ignaciochemes/L2ex/blob/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007/lib/l2e/packet/server/packets.ex) | `Протокол/client-reference/12-interlude.md`, `Протокол/client-reference/offline/interlude/05-l2ex-key-forms.md`, `Протокол/guide/04-catalog.md`, `Протокол/guide/07-packet-integration.md` |
 | [c028da9c7e32d3b274c2fcff8caaa9b55dbe5007](https://github.com/ignaciochemes/L2ex/tree/c028da9c7e32d3b274c2fcff8caaa9b55dbe5007) | `Протокол/client-reference/offline/interlude/README.md` |
 
 ## github.com/infinitygamestudioaps/swarmhive
@@ -332,7 +321,7 @@
 
 | Источник | Где упоминается |
 |---|---|
-| [Исходники L2PHX](https://github.com/ixkor/l2ph) | `Протокол/client-reference/24-l2phx.md`, `Протокол/eidolon/04-sources.md` |
+| [Исходники L2PHX](https://github.com/ixkor/l2ph) | `Протокол/client-reference/24-l2phx.md` |
 | [Справка об открытии журнала пакетов](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Help/openplog.htm) | `Протокол/client-reference/24-l2phx.md` |
 | [Историческая справка о rawLog](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Help/rawlogsprocess.htm) | `Протокол/client-reference/24-l2phx.md` |
 | [Freya](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Source/Build/settings/PacketsFreya.ini) | `Протокол/client-reference/24-l2phx.md` |
@@ -365,7 +354,7 @@
 | [Поиск имени GetPacketName #L606-L836](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Source/units/uglobalfuncs.pas#L606-L836) | `Протокол/client-reference/24-l2phx.md` |
 | [Константы направлений #L6-L10](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Source/units/usharedstructs.pas#L6-L10) | `Протокол/client-reference/24-l2phx.md` |
 | [Представления TPacket #L67-L74](https://github.com/ixkor/l2ph/blob/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Source/units/usharedstructs.pas#L67-L74) | `Протокол/client-reference/24-l2phx.md` |
-| [снимок исходников L2PHX](https://github.com/ixkor/l2ph/tree/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a) | `Каталог/02-resources.md`, `Протокол/client-reference/24-l2phx.md`, `Протокол/eidolon/04-sources.md` |
+| [снимок исходников L2PHX](https://github.com/ixkor/l2ph/tree/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a) | `Каталог/02-resources.md`, `Протокол/client-reference/24-l2phx.md` |
 | [Каталог профилей](https://github.com/ixkor/l2ph/tree/9d6ceae4b8c649a5a18339cc6fddc726d5633d0a/Source/Build/settings) | `Протокол/client-reference/24-l2phx.md` |
 
 ## github.com/k0t9i/L2Bot2.0
@@ -394,20 +383,6 @@
 | Источник | Где упоминается |
 |---|---|
 | [поиск пути на геодате](https://github.com/k0t9i/L2jGeodataPathFinder) | `Каталог/02-resources.md` |
-| [размер клетки #L7-L15](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Constants.h#L7-L15) | `Протокол/eidolon/29-pathfinding.md` |
-| [стоимость и штраф окружения #L19-L31](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/LayerDecorator.h#L19-L31) | `Протокол/eidolon/29-pathfinding.md` |
-| [CanMoveTo #L38-L64](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/LayerDecorator.h#L38-L64) | `Протокол/eidolon/29-pathfinding.md` |
-| [расчёт штрафа #L67-L94](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/LayerDecorator.h#L67-L94) | `Протокол/eidolon/29-pathfinding.md` |
-| [выбор слоя и кэш #L22-L73](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/LayerDecoratorFactory.h#L22-L73) | `Протокол/eidolon/29-pathfinding.md` |
-| [HasLineOfSight #L127-L132](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L127-L132) | `Протокол/eidolon/29-pathfinding.md` |
-| [эвристика #L136-L152](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L136-L152) | `Протокол/eidolon/29-pathfinding.md` |
-| [соседи и лимит #L154-L173](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L154-L173) | `Протокол/eidolon/29-pathfinding.md` |
-| [сглаживание и дискретизация #L175-L260](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L175-L260) | `Протокол/eidolon/29-pathfinding.md` |
-| [быстрый прямой путь и A\* #L19-L125](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L19-L125) | `Протокол/eidolon/29-pathfinding.md` |
-| [FindPath #L19-L23](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/GeoData/Pathfinder.h#L19-L23) | `Протокол/eidolon/29-pathfinding.md` |
-| [экспорт HasLineOfSight #L26-L34](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/L2jGeodataPathFinder.cpp#L26-L34) | `Протокол/eidolon/29-pathfinding.md` |
-| [нативная сигнатура #L22-L24](https://github.com/k0t9i/L2jGeodataPathFinder/blob/eff1386019fc946d6146801f7f190f8fc66d29d2/L2jGeodataPathFinder/L2jGeodataPathFinder.h#L22-L24) | `Протокол/eidolon/29-pathfinding.md` |
-| [k0t9i/L2jGeodataPathFinder @ eff1386](https://github.com/k0t9i/L2jGeodataPathFinder/tree/eff1386019fc946d6146801f7f190f8fc66d29d2) | `Протокол/eidolon/29-pathfinding.md` |
 
 ## github.com/ko9ma7/L2_CV_Bot
 
@@ -500,7 +475,7 @@
 
 | Источник | Где упоминается |
 |---|---|
-| [npetrovski/l2js-client](https://github.com/npetrovski/l2js-client) | `Каталог/01-bots.md`, `Каталог/02-resources.md`, `Каталог/03-projects.md`, `Протокол/eidolon/04-sources.md` |
+| [npetrovski/l2js-client](https://github.com/npetrovski/l2js-client) | `Каталог/01-bots.md`, `Каталог/02-resources.md`, `Каталог/03-projects.md` |
 | [README версии 51f1cb1](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/README.md) | `Протокол/client-reference/13-high-five.md`, `Протокол/guide/01-session.md`, `Протокол/guide/04-catalog.md`, `Протокол/guide/06-workshop.md` |
 | [сама подключается к игровому серверу #L1-L13](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/README.md#L1-L13) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [список API в README #state](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/README.md#state) | `Протокол/client-reference/13-high-five.md` |
@@ -528,7 +503,7 @@
 | [TradeStart](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x14_TradeStart.ts) | `Протокол/client-reference/15-packet-index.md` |
 | [DropItem](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x16_DropItem.ts) | `Протокол/client-reference/15-packet-index.md` |
 | [GetItem](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x17_GetItem.ts) | `Протокол/client-reference/15-packet-index.md` |
-| [x18_StatusUpdate.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x18_StatusUpdate.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/15-packet-index.md`, `Протокол/guide/03-wire.md`, `Протокол/guide/05-behavior.md` |
+| [x18_StatusUpdate.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x18_StatusUpdate.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/15-packet-index.md`, `Протокол/guide/03-wire.md` |
 | [NpcHtmlMessage](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x19_NpcHtmlMessage.ts) | `Протокол/client-reference/15-packet-index.md` |
 | [TradeOwnAdd](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x1A_TradeOwnAdd.ts) | `Протокол/client-reference/15-packet-index.md` |
 | [TradeOtherAdd](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/x1B_TradeOtherAdd.ts) | `Протокол/client-reference/15-packet-index.md` |
@@ -615,14 +590,14 @@
 | [ExNevitAdventPointInfoPacket](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/game/xFE_xDF_ExNevitAdventPointInfoPacket.ts) | `Протокол/client-reference/13-high-five.md` |
 | [декодеру ServerList](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/incoming/login/x04_ServerList.ts) | `Протокол/client-reference/offline/login-and-world.md` |
 | [обработчик ActionFailed](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/ActionFailedMutator.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/client-reference/offline/19-events.md` |
-| [изменение модели](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/DeleteObjectMutator.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/eidolon/04-sources.md`, `Протокол/guide/03-wire.md` |
+| [изменение модели](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/DeleteObjectMutator.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/guide/03-wire.md` |
 | [InventoryUpdateMutator.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/InventoryUpdateMutator.ts) | `Протокол/client-reference/13-high-five.md` |
 | [ItemListMutator.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/ItemListMutator.ts) | `Протокол/client-reference/13-high-five.md` |
 | [Разбор начала применения в клиенте](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/MagicSkillUseMutator.ts) | `Протокол/client-reference/32-line-of-sight.md` |
 | [S→C 0x2F #L1-L22](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/MoveToLocationMutator.ts#L1-L22) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [Обработка полной очистки группы](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/PartySmallWindowDeleteAllMutator.ts) | `Протокол/client-reference/offline/19-events.md` |
 | [PartySpelledMutator.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/PartySpelledMutator.ts) | `Протокол/client-reference/13-high-five.md` |
-| [StatusUpdateMutator.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/StatusUpdateMutator.ts) | `Протокол/client-reference/13-high-five.md`, `Протокол/guide/05-behavior.md` |
+| [StatusUpdateMutator.ts](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/StatusUpdateMutator.ts) | `Протокол/client-reference/13-high-five.md` |
 | [отправляет при обработке собственного входящего 0x47 #L10-L24](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/StopMoveMutator.ts#L10-L24) | `Ghostline/docs/ghostline/08-movement-observations.md`, `Протокол/ghostline/08-movement-observations.md` |
 | [Разбор системного сообщения](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/SystemMessageMutator.ts) | `Протокол/client-reference/32-line-of-sight.md` |
 | [Данные уведомления H5](https://github.com/npetrovski/l2js-client/blob/51f1cb105bcff442d9cfb3d42d2ec733c6716655/src/network/mutators/game/TargetSelectedMutator.ts) | `Протокол/client-reference/21-l2j-server.md` |
@@ -685,14 +660,12 @@
 | Источник | Где упоминается |
 |---|---|
 | [rdga1afk/rdga1bot](https://github.com/rdga1afk/rdga1bot) | `Каталог/01-bots.md`, `Каталог/03-projects.md` |
-| [Обработка маршрута #L123-L176](https://github.com/rdga1afk/rdga1bot/blob/ee64a1755c410c5d779544f9f2a0fab32e786eb6/src/navmesh_builder.cpp#L123-L176) | `Протокол/eidolon/29-pathfinding.md` |
-| [Очередь запросов](https://github.com/rdga1afk/rdga1bot/blob/ee64a1755c410c5d779544f9f2a0fab32e786eb6/src/navmesh_worker.cpp) | `Протокол/eidolon/29-pathfinding.md` |
 
 ## github.com/recastnavigation/recastnavigation
 
 | Источник | Где упоминается |
 |---|---|
-| [Recast/Detour](https://github.com/recastnavigation/recastnavigation) | `Каталог/02-resources.md`, `Протокол/eidolon/29-pathfinding.md` |
+| [Recast/Detour](https://github.com/recastnavigation/recastnavigation) | `Каталог/02-resources.md` |
 
 ## github.com/rocoder/l2j-geodata
 
@@ -804,12 +777,6 @@
 |---|---|
 | [README эксперимента](https://github.com/unc1e/Packet-Hack-for-Lineage-2-High-Five) | `Протокол/research/10-packet-resources.md` |
 | [Изученная версия](https://github.com/unc1e/Packet-Hack-for-Lineage-2-High-Five/tree/52af1a499b5aafebe447a7f7728fe8662fd30e6d) | `Протокол/research/10-packet-resources.md` |
-
-## github.com/VerTox/l2go
-
-| Источник | Где упоминается |
-|---|---|
-| [Реальный проект VerTox/l2go](https://github.com/VerTox/l2go) | `Протокол/guide/08-go-core.md` |
 
 ## github.com/vytautasBrundza/L2Helper
 
@@ -1106,7 +1073,7 @@
 | [Action #L9](https://github.com/yv84/pyph/blob/494ae342aaf9aae5d5181efa75c074ee043f5605/src/l2/packets/packetsInterlude.ini#L9) | `Протокол/client-reference/15-packet-index.md` |
 | [RequestQuestList #L90](https://github.com/yv84/pyph/blob/494ae342aaf9aae5d5181efa75c074ee043f5605/src/l2/packets/packetsInterlude.ini#L90) | `Протокол/client-reference/15-packet-index.md` |
 | [RequestRestartPoint #L99](https://github.com/yv84/pyph/blob/494ae342aaf9aae5d5181efa75c074ee043f5605/src/l2/packets/packetsInterlude.ini#L99) | `Протокол/client-reference/15-packet-index.md` |
-| [Таблица Interlude](https://github.com/yv84/pyph/blob/HEAD/src/l2/packets/packetsInterlude.ini) | `Каталог/02-resources.md`, `Протокол/eidolon/04-sources.md` |
+| [Таблица Interlude](https://github.com/yv84/pyph/blob/HEAD/src/l2/packets/packetsInterlude.ini) | `Каталог/02-resources.md` |
 | [Оригинальная таблица Interlude](https://github.com/yv84/pyph/blob/master/src/l2/packets/packetsInterlude.ini) | `Протокол/research/10-packet-resources.md` |
 
 ## gitlab.com/Tryskell/acis_public
