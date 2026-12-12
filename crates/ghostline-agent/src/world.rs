@@ -41,6 +41,12 @@ pub struct World {
     pub own_name: String,
     pub target_id: u32,
     pub actors: BTreeMap<u32, Actor>,
+    /// Режим бега объектов, описание которых ещё не пришло.
+    ///
+    /// `MoveTypeChanged` при входе в мир может опережать `UserInfo` или
+    /// `NpcInfo`; такой кадр не должен теряться, иначе `running` в снимке
+    /// останется `false`, пока игрок не переключит режим.
+    pending_run_modes: BTreeMap<u32, bool>,
     pub items: BTreeMap<u32, Item>,
     pub entered_world: bool,
     pub last_event_ms: u64,
@@ -58,6 +64,7 @@ impl Default for World {
             own_name: String::new(),
             target_id: 0,
             actors: BTreeMap::new(),
+            pending_run_modes: BTreeMap::new(),
             items: BTreeMap::new(),
             entered_world: false,
             last_event_ms: 0,
@@ -81,10 +88,14 @@ impl World {
         self.own_id = object_id;
         self.own_name = name.to_owned();
         self.revision = self.revision.wrapping_add(1);
+        let pending_running = self.pending_run_modes.remove(&object_id);
         let actor = self
             .actors
             .entry(object_id)
             .or_insert_with(|| Actor::new(object_id, ActorKind::Player));
+        if let Some(running) = pending_running {
+            actor.running = running;
+        }
         if actor.name.is_empty() {
             actor.name = name.to_owned();
         }
@@ -97,6 +108,7 @@ impl World {
                 self.own_name.clear();
                 self.target_id = 0;
                 self.actors.clear();
+                self.pending_run_modes.clear();
                 self.items.clear();
                 self.npc_dialog = None;
                 self.entered_world = false;
@@ -245,6 +257,7 @@ impl World {
             }
             WorldEvent::Removed { object_id } => {
                 self.actors.remove(object_id);
+                self.pending_run_modes.remove(object_id);
                 self.items.remove(object_id);
                 if *object_id == self.own_id && self.entered_world {
                     self.entered_world = false;
@@ -283,8 +296,12 @@ impl World {
                 }
             }
             WorldEvent::MoveTypeChanged { object_id, running } => {
-                if let Some(actor) = self.actors.get_mut(object_id) {
-                    actor.running = *running;
+                match self.actors.get_mut(object_id) {
+                    Some(actor) => actor.running = *running,
+                    None => {
+                        // Кадр режима может прийти раньше описания объекта.
+                        self.pending_run_modes.insert(*object_id, *running);
+                    }
                 }
             }
             WorldEvent::OwnTargetSelected { target_id, .. } => {
@@ -379,6 +396,10 @@ impl World {
                 // Режим бега сохраняем: кадры появления его пока не декодируют.
             }
             None => {
+                let mut actor = actor;
+                if let Some(running) = self.pending_run_modes.remove(&actor.object_id) {
+                    actor.running = running;
+                }
                 self.actors.insert(actor.object_id, actor);
             }
         }
@@ -880,6 +901,44 @@ mod tests {
             5,
         );
         assert!(!world.snapshot(5).own.unwrap().running);
+    }
+
+    #[test]
+    fn run_mode_arriving_before_actor_is_applied_on_first_description() {
+        // Живой прогон: `MoveTypeChanged` своего объекта пришёл раньше
+        // `UserInfo`, когда объекта в модели ещё не было.
+        let mut world = World::default();
+        world.apply(
+            WorldEvent::MoveTypeChanged {
+                object_id: 7,
+                running: true,
+            },
+            1,
+        );
+        assert!(world.actors.is_empty());
+
+        world.apply(user_info(7), 2);
+
+        assert!(world.snapshot(2).own.unwrap().running);
+    }
+
+    #[test]
+    fn pending_run_mode_is_forgotten_with_removed_object() {
+        let mut world = World::default();
+        world.apply(
+            WorldEvent::MoveTypeChanged {
+                object_id: 9,
+                running: true,
+            },
+            1,
+        );
+        world.apply(WorldEvent::Removed { object_id: 9 }, 2);
+
+        let mut npc = Actor::new(9, ActorKind::Npc);
+        npc.name = "Wolf".to_owned();
+        world.apply(WorldEvent::NpcInfo { actor: npc }, 3);
+
+        assert!(!world.actors[&9].running);
     }
 
     #[test]

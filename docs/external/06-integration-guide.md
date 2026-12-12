@@ -777,7 +777,7 @@ while True:
 |---|---|
 | `TargetSelect { object_id }` | `OwnTargetSelected.target_id` или `TargetSelected` своего объекта с ожидаемой целью; при потере события проверьте `QueryWorld.target_id` |
 | `MoveTo { x, y, z }` | Свежее `Stopped` или `PositionValidated` своего объекта с позицией в ожидаемом радиусе. Если нужно подтвердить именно остановку, ждите `Stopped`. `Moved.destination` — назначение отдельного отрезка |
-| `SetRunning { running }` | `MoveTypeChanged` своего объекта с указанным режимом; снимок хранит его в `own.running` |
+| `SetRunning { running }` | `MoveTypeChanged` своего объекта с указанным режимом; снимок хранит его в `own.running`. Кадр режима, пришедший до описания объекта, применяется при его появлении |
 | `SetStanding { standing }` | `WaitTypeChanged` своего объекта. Из снимка пропущенное событие позы не восстановить |
 | `UseSkill { skill_id, ctrl, shift }` | Свежие события применения и запуска для своего объекта и указанного умения; `SkillCanceled` сообщает прерывание по объекту. Урон и эффекты проверяйте отдельно |
 | `DropItem` или `DestroyItem` | Изменение инвентаря своего персонажа по `InventoryUpdate` или свежему `ItemList`. Для выброса отдельно наблюдайте появление предмета на земле |
