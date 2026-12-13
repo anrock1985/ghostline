@@ -106,6 +106,22 @@ pub enum WorldEvent {
     Removed {
         object_id: u32,
     },
+    /// Сервер сообщил объект двери и её идентификатор геометрии (`0x4C`).
+    ///
+    /// Состояние в этом кадре не передаётся; до `DoorStatus` оно неизвестно.
+    DoorInfo {
+        object_id: u32,
+        door_id: u32,
+    },
+    /// Изменилось состояние двери (`0x4D`).
+    ///
+    /// Целевой профиль LS [x10] передаёт `0` для открытой двери и `1` для
+    /// закрытой.
+    DoorStatus {
+        object_id: u32,
+        door_id: u32,
+        open: bool,
+    },
     Status {
         object_id: u32,
         attributes: Vec<(u32, u32)>,
@@ -596,6 +612,34 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             name: reader.utf16()?,
             text: reader.utf16()?,
         }),
+        0x4C => Ok(WorldEvent::DoorInfo {
+            object_id: reader.u32()?,
+            door_id: reader.u32()?,
+        }),
+        0x4D => {
+            let object_id = reader.u32()?;
+            let state = reader.u32()?;
+            reader.skip(4)?; // повреждение
+            reader.skip(4)?; // враждебность
+            let door_id = reader.u32()?;
+            // В целевой сборке `0` — открыто, `1` — закрыто. Остальные
+            // значения не имеют подтверждённой трактовки и не должны
+            // выглядеть как известное состояние.
+            let open = match state {
+                0 => true,
+                1 => false,
+                other => {
+                    return Err(DecodeError::new(format!(
+                        "DoorStatusUpdate: неизвестное состояние {other}"
+                    )));
+                }
+            };
+            Ok(WorldEvent::DoorStatus {
+                object_id,
+                door_id,
+                open,
+            })
+        }
         0x64 => {
             let message_id = reader.u32()?;
             let count = reader.u32()?;
@@ -942,6 +986,48 @@ mod tests {
                 hit_time: 0x1077,
                 reuse_delay: 0x18b2,
                 position: Position::new(0x7008, 0x29f8, -0x1088),
+            }
+        );
+    }
+
+    #[test]
+    fn door_frames_report_identity_and_state() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1000_2001u32.to_le_bytes());
+        body.extend_from_slice(&17_220_008u32.to_le_bytes());
+        let frame = crate::frame(0x4C, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::DoorInfo {
+                object_id: 0x1000_2001,
+                door_id: 17_220_008,
+            }
+        );
+
+        // В записи LS [x10] поле состояния — `0` для открытой двери и `1`
+        // для закрытой; за ним идут повреждение, враждебность, номер
+        // геометрии и пара HP.
+        let mut body = Vec::new();
+        for value in [0x1000_2001u32, 1, 0, 0, 17_220_008, 1, 1] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let frame = crate::frame(0x4D, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::DoorStatus {
+                object_id: 0x1000_2001,
+                door_id: 17_220_008,
+                open: false,
+            }
+        );
+        body[4] = 0;
+        let frame = crate::frame(0x4D, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::DoorStatus {
+                object_id: 0x1000_2001,
+                door_id: 17_220_008,
+                open: true,
             }
         );
     }

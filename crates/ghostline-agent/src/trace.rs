@@ -310,6 +310,8 @@ pub(crate) fn world_name(event: &WorldEvent) -> &'static str {
         ItemAppeared { .. } => "ItemAppeared",
         NpcDialog { .. } => "NpcDialog",
         QuestList { .. } => "QuestList",
+        DoorInfo { .. } => "DoorInfo",
+        DoorStatus { .. } => "DoorStatus",
         Interlude(_) => "Interlude",
         Moved { .. } => "Moved",
         MovedToPawn { .. } => "MovedToPawn",
@@ -472,6 +474,26 @@ pub(crate) fn control_fields(message: &ControlMessage) -> String {
         ControlMessage::WorldSnapshot { snapshot, .. } => format!(
             " generation={} revision={} phase={}",
             snapshot.generation, snapshot.revision, snapshot.phase
+        ),
+        ControlMessage::DoorsAck {
+            status,
+            generation,
+            revision,
+            doors,
+            ..
+        } => format!(
+            " status={status} generation={generation} revision={revision} doors={}",
+            doors.len()
+        ),
+        ControlMessage::DoorEvent {
+            generation,
+            revision,
+            object_id,
+            door_id,
+            open,
+            ..
+        } => format!(
+            " generation={generation} revision={revision} object={object_id} door={door_id} open={open:?}"
         ),
         ControlMessage::Command {
             command_id,

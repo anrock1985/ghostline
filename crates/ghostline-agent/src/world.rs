@@ -4,7 +4,7 @@
 //! персонаж, где находятся объекты, что в инвентаре. Снимок мира отдаётся
 //! внешнему приложению по запросу и не требует повторного разбора пакетов.
 
-use ghostline_l2::{Actor, ActorKind, InventoryChange, Item, WorldEvent};
+use ghostline_l2::{Actor, ActorKind, Door, InventoryChange, Item, WorldEvent};
 use ghostline_proto::control::{Status, WorldSnapshot};
 use std::collections::BTreeMap;
 
@@ -48,6 +48,11 @@ pub struct World {
     /// останется `false`, пока игрок не переключит режим.
     pending_run_modes: BTreeMap<u32, bool>,
     pub items: BTreeMap<u32, Item>,
+    /// Двери и ворота, известные в этой сессии, по объектному ID.
+    ///
+    /// Состояние принадлежит только текущей сессии: при уходе из мира
+    /// записи очищаются, при новом входе сервер присылает их заново.
+    doors: BTreeMap<u32, Door>,
     pub entered_world: bool,
     pub last_event_ms: u64,
     pub forward_unknown: bool,
@@ -66,6 +71,7 @@ impl Default for World {
             actors: BTreeMap::new(),
             pending_run_modes: BTreeMap::new(),
             items: BTreeMap::new(),
+            doors: BTreeMap::new(),
             entered_world: false,
             last_event_ms: 0,
             forward_unknown: false,
@@ -110,6 +116,7 @@ impl World {
                 self.actors.clear();
                 self.pending_run_modes.clear();
                 self.items.clear();
+                self.doors.clear();
                 self.npc_dialog = None;
                 self.entered_world = false;
             }
@@ -259,6 +266,7 @@ impl World {
                 self.actors.remove(object_id);
                 self.pending_run_modes.remove(object_id);
                 self.items.remove(object_id);
+                self.doors.remove(object_id);
                 if *object_id == self.own_id && self.entered_world {
                     self.entered_world = false;
                     // Свой объект исчез из мира: клиент вернулся к выбору
@@ -268,6 +276,49 @@ impl World {
                     applied.left_world = true;
                 }
             }
+            WorldEvent::DoorInfo { object_id, door_id } => {
+                match self.doors.get_mut(object_id) {
+                    Some(door) if door.door_id == *door_id => {}
+                    Some(door) => {
+                        // Объект переиспользован для другой геометрии: прежнее
+                        // состояние к ней не относится.
+                        door.door_id = *door_id;
+                        door.open = None;
+                    }
+                    None => {
+                        self.doors.insert(
+                            *object_id,
+                            Door {
+                                object_id: *object_id,
+                                door_id: *door_id,
+                                open: None,
+                            },
+                        );
+                    }
+                }
+            }
+            WorldEvent::DoorStatus {
+                object_id,
+                door_id,
+                open,
+            } => match self.doors.get_mut(object_id) {
+                Some(door) => {
+                    if door.door_id != *door_id {
+                        door.door_id = *door_id;
+                    }
+                    door.open = Some(*open);
+                }
+                None => {
+                    self.doors.insert(
+                        *object_id,
+                        Door {
+                            object_id: *object_id,
+                            door_id: *door_id,
+                            open: Some(*open),
+                        },
+                    );
+                }
+            },
             WorldEvent::Status {
                 object_id,
                 attributes,
@@ -403,6 +454,11 @@ impl World {
                 self.actors.insert(actor.object_id, actor);
             }
         }
+    }
+
+    /// Известные двери сессии в устойчивом порядке объектного ID.
+    pub fn door_list(&self) -> Vec<Door> {
+        self.doors.values().copied().collect()
     }
 
     /// Снимок текущего мира.
@@ -939,6 +995,61 @@ mod tests {
         world.apply(WorldEvent::NpcInfo { actor: npc }, 3);
 
         assert!(!world.actors[&9].running);
+    }
+
+    #[test]
+    fn door_identity_and_state_are_session_scoped() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+
+        world.apply(
+            WorldEvent::DoorInfo {
+                object_id: 11,
+                door_id: 17_220_008,
+            },
+            2,
+        );
+        let known = world.door_list();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].door_id, 17_220_008);
+        assert_eq!(known[0].open, None, "без статуса состояние неизвестно");
+
+        world.apply(
+            WorldEvent::DoorStatus {
+                object_id: 11,
+                door_id: 17_220_008,
+                open: false,
+            },
+            3,
+        );
+        assert_eq!(world.door_list()[0].open, Some(false));
+
+        // Повторный `DoorInfo` не сбрасывает уже полученное состояние.
+        world.apply(
+            WorldEvent::DoorInfo {
+                object_id: 11,
+                door_id: 17_220_008,
+            },
+            4,
+        );
+        assert_eq!(world.door_list()[0].open, Some(false));
+
+        world.apply(WorldEvent::Removed { object_id: 11 }, 5);
+        assert!(world.door_list().is_empty());
+
+        // При уходе из мира состояния не переносятся в следующий вход.
+        world.apply(
+            WorldEvent::DoorStatus {
+                object_id: 12,
+                door_id: 17_220_007,
+                open: false,
+            },
+            6,
+        );
+        assert_eq!(world.door_list().len(), 1);
+        world.set_phase(2);
+        assert!(world.door_list().is_empty());
+        assert!(world.snapshot(7).actors.is_empty());
     }
 
     #[test]

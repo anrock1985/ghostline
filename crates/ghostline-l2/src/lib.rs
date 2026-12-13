@@ -130,6 +130,19 @@ impl InventoryChange {
     }
 }
 
+/// Известная дверь или ворота мира.
+///
+/// `object_id` — объект в текущей сессии, `door_id` — идентификатор
+/// геометрии из статического справочника. Состояние `None` означает, что
+/// сервер ещё не сообщил его для этого объекта; открытие по умолчанию не
+/// подставляется.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Door {
+    pub object_id: u32,
+    pub door_id: u32,
+    pub open: Option<bool>,
+}
+
 /// Изменение одной ячейки инвентаря.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryEntry {

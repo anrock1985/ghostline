@@ -15,8 +15,8 @@ use ghostline_l2::interlude_events::{
     SkillReuse,
 };
 use ghostline_l2::{
-    Actor, ActorKind, AttackHit, CharTemplate, InventoryChange, InventoryEntry, Item, Position,
-    ServerInfo, WorldEvent,
+    Actor, ActorKind, AttackHit, CharTemplate, Door, InventoryChange, InventoryEntry, Item,
+    Position, ServerInfo, WorldEvent,
 };
 use std::fmt;
 
@@ -41,6 +41,13 @@ pub const AGENT_CAP_CHARACTER_STATE: u32 = 0x0080;
 pub const AGENT_CAP_SERVER_LIST: u32 = 0x0100;
 /// Отметки исходящего движения и координаты, сообщённые игровым клиентом.
 pub const AGENT_CAP_CLIENT_MOVEMENT: u32 = 0x0200;
+/// Снимок известных дверей (`QueryDoors`) и события `DoorEvent`.
+pub const AGENT_CAP_DOORS: u32 = 0x0400;
+
+/// Бит `client_flags` в `Hello`: приложение принимает `DoorEvent`.
+///
+/// Старые приложения передают `0` и не получают новые события дверей.
+pub const CLIENT_FLAG_DOOR_EVENTS: u32 = 0x0001;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +155,11 @@ pub enum ControlKind {
     /// Актуальный список персонажей сессии и результат последнего создания.
     QueryCharacters = 0x0054,
     CharactersAck = 0x0055,
+    /// Снимок известных дверей сессии.
+    QueryDoors = 0x0056,
+    DoorsAck = 0x0057,
+    /// Изменение двери; приходит только по запросу `CLIENT_FLAG_DOOR_EVENTS`.
+    DoorEvent = 0x0058,
 }
 
 impl ControlKind {
@@ -173,6 +185,9 @@ impl ControlKind {
             0x0053 => Ok(Self::WorldSnapshot),
             0x0054 => Ok(Self::QueryCharacters),
             0x0055 => Ok(Self::CharactersAck),
+            0x0056 => Ok(Self::QueryDoors),
+            0x0057 => Ok(Self::DoorsAck),
+            0x0058 => Ok(Self::DoorEvent),
             other => Err(ControlError::UnsupportedKind(other)),
         }
     }
@@ -211,6 +226,26 @@ impl fmt::Display for ControlError {
 }
 
 impl std::error::Error for ControlError {}
+
+/// Код состояния двери в управляющем канале.
+fn door_state(open: Option<bool>) -> u8 {
+    match open {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }
+}
+
+fn read_door_state(raw: u8) -> Result<Option<bool>, ControlError> {
+    match raw {
+        0 => Ok(None),
+        1 => Ok(Some(true)),
+        2 => Ok(Some(false)),
+        other => Err(ControlError::InvalidPayload(format!(
+            "неизвестное состояние двери {other}"
+        ))),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlHeader {
@@ -739,6 +774,34 @@ pub enum ControlMessage {
         state: CharacterState,
         message: String,
     },
+    /// Запрос известных дверей сессии.
+    ///
+    /// Состояние дверей не входит в `WorldSnapshot`: старые приложения
+    /// разбирают снимок по прежним полям.
+    QueryDoors {
+        session_id: u32,
+    },
+    DoorsAck {
+        session_id: u32,
+        status: u32,
+        generation: u32,
+        revision: u32,
+        doors: Vec<Door>,
+        message: String,
+    },
+    /// Изменение двери в сессии.
+    ///
+    /// `open = None` — сервер сообщил только объект и номер геометрии
+    /// (`DoorInfo`). Кадр доставляется лишь приложению с
+    /// [`CLIENT_FLAG_DOOR_EVENTS`].
+    DoorEvent {
+        session_id: u32,
+        generation: u32,
+        revision: u32,
+        object_id: u32,
+        door_id: u32,
+        open: Option<bool>,
+    },
 }
 
 impl ControlMessage {
@@ -764,6 +827,9 @@ impl ControlMessage {
             Self::WorldSnapshot { .. } => ControlKind::WorldSnapshot,
             Self::QueryCharacters { .. } => ControlKind::QueryCharacters,
             Self::CharactersAck { .. } => ControlKind::CharactersAck,
+            Self::QueryDoors { .. } => ControlKind::QueryDoors,
+            Self::DoorsAck { .. } => ControlKind::DoorsAck,
+            Self::DoorEvent { .. } => ControlKind::DoorEvent,
         }
     }
 
@@ -786,7 +852,10 @@ impl ControlMessage {
             | Self::Relogin { session_id, .. }
             | Self::Command { session_id, .. }
             | Self::QueryWorld { session_id }
-            | Self::QueryCharacters { session_id } => *session_id,
+            | Self::QueryCharacters { session_id }
+            | Self::QueryDoors { session_id }
+            | Self::DoorsAck { session_id, .. }
+            | Self::DoorEvent { session_id, .. } => *session_id,
             Self::Hello { .. }
             | Self::HelloAck { .. }
             | Self::Error { .. }
@@ -821,6 +890,9 @@ impl ControlMessage {
                 status, message, ..
             }
             | Self::CharactersAck {
+                status, message, ..
+            }
+            | Self::DoorsAck {
                 status, message, ..
             } => (*status, message.as_str()),
             Self::SessionEvent {
@@ -918,6 +990,21 @@ impl ControlMessage {
                 session_id,
                 status,
                 state,
+                message: describe(status, &message),
+            },
+            Self::DoorsAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                doors,
+                message,
+            } => Self::DoorsAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                doors,
                 message: describe(status, &message),
             },
             Self::SessionEvent {
@@ -1105,6 +1192,44 @@ impl ControlMessage {
                 writer.character_state(state)?;
                 writer.string(message)?;
             }
+            Self::QueryDoors { session_id } => writer.u32(*session_id),
+            Self::DoorsAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                doors,
+                message,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*status);
+                writer.u32(*generation);
+                writer.u32(*revision);
+                writer.u16(u16::try_from(doors.len()).map_err(|_| {
+                    ControlError::InvalidPayload("слишком много дверей".to_owned())
+                })?);
+                for door in doors {
+                    writer.u32(door.object_id);
+                    writer.u32(door.door_id);
+                    writer.u8(door_state(door.open));
+                }
+                writer.string(message)?;
+            }
+            Self::DoorEvent {
+                session_id,
+                generation,
+                revision,
+                object_id,
+                door_id,
+                open,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*generation);
+                writer.u32(*revision);
+                writer.u32(*object_id);
+                writer.u32(*door_id);
+                writer.u8(door_state(*open));
+            }
         }
         Ok(writer.bytes)
     }
@@ -1225,6 +1350,40 @@ impl ControlMessage {
                 status: reader.u32()?,
                 state: reader.character_state()?,
                 message: reader.string()?,
+            },
+            ControlKind::QueryDoors => Self::QueryDoors {
+                session_id: reader.u32()?,
+            },
+            ControlKind::DoorsAck => {
+                let session_id = reader.u32()?;
+                let status = reader.u32()?;
+                let generation = reader.u32()?;
+                let revision = reader.u32()?;
+                let count = usize::from(reader.u16()?);
+                let mut doors = Vec::with_capacity(count);
+                for _ in 0..count {
+                    doors.push(Door {
+                        object_id: reader.u32()?,
+                        door_id: reader.u32()?,
+                        open: read_door_state(reader.u8()?)?,
+                    });
+                }
+                Self::DoorsAck {
+                    session_id,
+                    status,
+                    generation,
+                    revision,
+                    doors,
+                    message: reader.string()?,
+                }
+            }
+            ControlKind::DoorEvent => Self::DoorEvent {
+                session_id: reader.u32()?,
+                generation: reader.u32()?,
+                revision: reader.u32()?,
+                object_id: reader.u32()?,
+                door_id: reader.u32()?,
+                open: read_door_state(reader.u8()?)?,
             },
         };
         if !reader.is_empty() {
@@ -1913,6 +2072,24 @@ impl Writer {
             WorldEvent::Interlude(event) => {
                 self.u16(34);
                 self.interlude_event(event)?;
+            }
+            // Агент сообщает о дверях кадром `DoorEvent`, а не событием мира:
+            // старые приложения отвергают неизвестный вид `WorldEvent`.
+            // Ветки нужны для полноты кодека и проверки кругового обмена.
+            WorldEvent::DoorInfo { object_id, door_id } => {
+                self.u16(35);
+                self.u32(*object_id);
+                self.u32(*door_id);
+            }
+            WorldEvent::DoorStatus {
+                object_id,
+                door_id,
+                open,
+            } => {
+                self.u16(36);
+                self.u32(*object_id);
+                self.u32(*door_id);
+                self.u8(door_state(Some(*open)));
             }
         }
         Ok(())
@@ -2675,6 +2852,22 @@ impl<'a> Reader<'a> {
                 WorldEvent::QuestList { quests }
             }
             34 => WorldEvent::Interlude(self.interlude_event()?),
+            35 => WorldEvent::DoorInfo {
+                object_id: self.u32()?,
+                door_id: self.u32()?,
+            },
+            36 => WorldEvent::DoorStatus {
+                object_id: self.u32()?,
+                door_id: self.u32()?,
+                open: match read_door_state(self.u8()?)? {
+                    Some(open) => open,
+                    None => {
+                        return Err(ControlError::InvalidPayload(
+                            "DoorStatus: состояние двери не задано".to_owned(),
+                        ));
+                    }
+                },
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие мира {other}"
@@ -3365,6 +3558,57 @@ mod tests {
     }
 
     #[test]
+    fn door_snapshot_and_changes_roundtrip() {
+        roundtrip(ControlMessage::QueryDoors { session_id: 1 });
+        roundtrip(ControlMessage::DoorsAck {
+            session_id: 1,
+            status: Status::Ok as u32,
+            generation: 7,
+            revision: 42,
+            doors: vec![
+                Door {
+                    object_id: 11,
+                    door_id: 17_220_008,
+                    open: None,
+                },
+                Door {
+                    object_id: 12,
+                    door_id: 17_220_007,
+                    open: Some(false),
+                },
+            ],
+            message: String::new(),
+        });
+        roundtrip(ControlMessage::DoorEvent {
+            session_id: 1,
+            generation: 7,
+            revision: 43,
+            object_id: 12,
+            door_id: 17_220_007,
+            open: Some(true),
+        });
+        // Закрытый кодек события мира нужен для кругового обмена, но агент
+        // отправляет двери кадром `DoorEvent`, а не через `SessionEvent`.
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 44,
+            event: SessionEvent::World(WorldEvent::DoorInfo {
+                object_id: 11,
+                door_id: 17_220_008,
+            }),
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 45,
+            event: SessionEvent::World(WorldEvent::DoorStatus {
+                object_id: 12,
+                door_id: 17_220_007,
+                open: false,
+            }),
+        });
+    }
+
+    #[test]
     fn wrong_magic_and_truncation_are_errors() {
         let frame = ControlMessage::ListSessions
             .encode_frame(0, 1)
@@ -3412,8 +3656,9 @@ mod tests {
             | AGENT_CAP_CREATE_CHARACTER
             | AGENT_CAP_CHARACTER_STATE
             | AGENT_CAP_SERVER_LIST
-            | AGENT_CAP_CLIENT_MOVEMENT;
-        assert_eq!(all.count_ones(), 10);
+            | AGENT_CAP_CLIENT_MOVEMENT
+            | AGENT_CAP_DOORS;
+        assert_eq!(all.count_ones(), 11);
     }
 
     #[test]

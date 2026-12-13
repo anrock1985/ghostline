@@ -15,10 +15,10 @@ use crate::tools::Tools;
 use crate::trace::{self, Trace};
 use ghostline_proto::control::{
     AGENT_CAP_CHARACTER_STATE, AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS,
-    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN,
-    AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_WORLD_EVENTS, CharacterState,
-    ControlHeader, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, SessionSummary,
-    Status,
+    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN,
+    AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_WORLD_EVENTS,
+    CharacterState, ControlHeader, ControlMessage, LaunchSettings, LoginRequest, SessionEvent,
+    SessionSummary, Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -53,6 +53,7 @@ impl AgentConfig {
             | AGENT_CAP_CHARACTER_STATE
             | AGENT_CAP_SERVER_LIST
             | AGENT_CAP_CLIENT_MOVEMENT
+            | AGENT_CAP_DOORS
     }
 }
 
@@ -314,6 +315,40 @@ impl Agent {
         };
         if tx
             .send(SessionRequest::QueryWorld { subscriber, seq })
+            .is_err()
+        {
+            return Some(ControlMessage::Error {
+                code: Status::NotReady as u32,
+                related_seq: seq,
+                message: "поток сессии завершился".to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Ставит запрос дверей в очередь сессии.
+    ///
+    /// Ответ идёт шиной в том же порядке, что и события, поэтому `revision`
+    /// снимка не обгоняет изменения и не отстаёт от них.
+    pub fn query_doors(
+        &self,
+        session_id: u32,
+        subscriber: u64,
+        seq: u32,
+    ) -> Option<ControlMessage> {
+        let entry = {
+            let sessions = self.sessions.lock().expect("сессии");
+            sessions.get(&session_id).map(|entry| entry.tx.clone())
+        };
+        let Some(tx) = entry else {
+            return Some(ControlMessage::Error {
+                code: Status::UnknownSession as u32,
+                related_seq: seq,
+                message: format!("сессия {session_id} не найдена"),
+            });
+        };
+        if tx
+            .send(SessionRequest::QueryDoors { subscriber, seq })
             .is_err()
         {
             return Some(ControlMessage::Error {
@@ -693,7 +728,9 @@ fn dispatch(
 ) -> Option<ControlMessage> {
     Some(match message {
         ControlMessage::Hello {
-            client_protocol, ..
+            client_protocol,
+            client_flags,
+            ..
         } => {
             let capabilities = AgentConfig::capabilities();
             if client_protocol != CONTROL_VERSION {
@@ -706,6 +743,10 @@ fn dispatch(
                     ),
                 });
             }
+            // Новые виды событий (двери) выдаются только тем приложениям,
+            // которые явно объявили поддержку: старый декодер отвергает
+            // неизвестный вид кадра.
+            agent.bus.set_flags(subscriber, client_flags);
             ControlMessage::HelloAck {
                 protocol: CONTROL_VERSION,
                 abi: ghostline_proto::ABI_VERSION,
@@ -737,6 +778,9 @@ fn dispatch(
         ControlMessage::ListSessions => agent.list(),
         ControlMessage::QueryWorld { session_id } => {
             return agent.query_world(session_id, subscriber, seq);
+        }
+        ControlMessage::QueryDoors { session_id } => {
+            return agent.query_doors(session_id, subscriber, seq);
         }
         ControlMessage::QueryCharacters { session_id } => agent.query_characters(session_id),
         other => {

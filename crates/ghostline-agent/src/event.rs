@@ -17,10 +17,17 @@ use std::sync::mpsc::{self, Receiver, Sender};
 /// нулю, у снимка — `seq` запроса `QueryWorld`, чтобы приложение связало ответ.
 pub type BusMessage = (u32, ControlMessage);
 
+struct Sink {
+    id: u64,
+    /// Флаги, объявленные приложением в `Hello`.
+    flags: u32,
+    sender: Sender<BusMessage>,
+}
+
 #[derive(Default)]
 pub struct EventBus {
     next_subscriber: AtomicU64,
-    sinks: Mutex<Vec<(u64, Sender<BusMessage>)>>,
+    sinks: Mutex<Vec<Sink>>,
 }
 
 impl EventBus {
@@ -36,21 +43,54 @@ impl EventBus {
         let (sender, receiver) = mpsc::channel();
         let subscriber = self.next_subscriber.fetch_add(1, Ordering::Relaxed) + 1;
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.push((subscriber, sender));
+        sinks.push(Sink {
+            id: subscriber,
+            flags: 0,
+            sender,
+        });
         (subscriber, receiver)
+    }
+
+    /// Запоминает флаги соединения. Новые виды событий выдаются только тем,
+    /// кто их явно запросил; неизвестный вид старый декодер отвергает.
+    pub fn set_flags(&self, subscriber: u64, flags: u32) {
+        let mut sinks = self.sinks.lock().expect("шина событий");
+        if let Some(sink) = sinks.iter_mut().find(|sink| sink.id == subscriber) {
+            sink.flags = flags;
+        }
     }
 
     /// Рассылает событие всем живым подписчикам.
     pub fn publish(&self, message: &ControlMessage) -> usize {
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.retain(|(_, sink)| sink.send((0, message.clone())).is_ok());
+        sinks.retain(|sink| sink.sender.send((0, message.clone())).is_ok());
         sinks.len()
+    }
+
+    /// Рассылает событие только подписчикам, объявившим все биты `mask`.
+    pub fn publish_flagged(&self, message: &ControlMessage, mask: u32) -> usize {
+        let mut sinks = self.sinks.lock().expect("шина событий");
+        let mut delivered = 0;
+        sinks.retain(|sink| {
+            if sink.flags & mask != mask {
+                return true;
+            }
+            if sink.sender.send((0, message.clone())).is_ok() {
+                delivered += 1;
+                true
+            } else {
+                false
+            }
+        });
+        delivered
     }
 
     /// Отправляет кадр одному подписчику: ответ на его запрос.
     pub fn publish_to(&self, subscriber: u64, seq: u32, message: &ControlMessage) {
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.retain(|(id, sink)| *id != subscriber || sink.send((seq, message.clone())).is_ok());
+        sinks.retain(|sink| {
+            sink.id != subscriber || sink.sender.send((seq, message.clone())).is_ok()
+        });
     }
 
     pub fn subscriber_count(&self) -> usize {
@@ -59,7 +99,7 @@ impl EventBus {
 
     pub(crate) fn unsubscribe(&self, subscriber: u64) {
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.retain(|(id, _)| *id != subscriber);
+        sinks.retain(|sink| sink.id != subscriber);
     }
 }
 
@@ -77,6 +117,31 @@ mod tests {
                 message: String::new(),
             },
         }
+    }
+
+    #[test]
+    fn flagged_events_reach_only_subscribers_that_asked() {
+        let bus = EventBus::new();
+        let (_, plain) = bus.subscribe();
+        let (flagged_id, flagged) = bus.subscribe();
+        bus.set_flags(
+            flagged_id,
+            ghostline_proto::control::CLIENT_FLAG_DOOR_EVENTS,
+        );
+        let message = ControlMessage::DoorEvent {
+            session_id: 1,
+            generation: 1,
+            revision: 2,
+            object_id: 3,
+            door_id: 4,
+            open: Some(false),
+        };
+        assert_eq!(
+            bus.publish_flagged(&message, ghostline_proto::control::CLIENT_FLAG_DOOR_EVENTS),
+            1
+        );
+        assert!(flagged.try_recv().is_ok());
+        assert!(plain.try_recv().is_err());
     }
 
     #[test]

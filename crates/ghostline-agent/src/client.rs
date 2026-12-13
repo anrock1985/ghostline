@@ -16,12 +16,12 @@ use crate::trace::{self, Trace};
 use crate::world::World;
 use ghostline_l2::client;
 use ghostline_l2::server::{decode_game, decode_login};
-use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent};
+use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent, WorldEvent};
 use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
-    CharacterCreationResult, CharacterEntry, CharacterState, CharacterTemplate, Command,
-    ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status,
+    CLIENT_FLAG_DOOR_EVENTS, CharacterCreationResult, CharacterEntry, CharacterState,
+    CharacterTemplate, Command, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status,
 };
 use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
@@ -186,6 +186,10 @@ pub enum SessionRequest {
         /// Подписчик, которому сессия отправит снимок через шину.
         subscriber: u64,
         /// `seq` запроса: ответ должен нести его же.
+        seq: u32,
+    },
+    QueryDoors {
+        subscriber: u64,
         seq: u32,
     },
     QueryCharacters {
@@ -740,14 +744,42 @@ impl Runtime {
                     self.publish_phase(SessionPhase::CharSelect, 0);
                 }
                 let filtered = applied.forward.is_none();
-                let subscribers = if let Some(forward) = applied.forward {
-                    self.bus.publish(&ControlMessage::SessionEvent {
+                // Двери идут отдельным кадром `DoorEvent`: старые приложения
+                // отвергают неизвестный вид `SessionEvent::World`, поэтому
+                // событие получают только те, кто объявил флаг в `Hello`.
+                let subscribers = match applied.forward {
+                    Some(WorldEvent::DoorInfo { object_id, door_id }) => self.bus.publish_flagged(
+                        &ControlMessage::DoorEvent {
+                            session_id: self.session_id,
+                            generation: self.world.generation,
+                            revision: self.world.revision,
+                            object_id,
+                            door_id,
+                            open: None,
+                        },
+                        CLIENT_FLAG_DOOR_EVENTS,
+                    ),
+                    Some(WorldEvent::DoorStatus {
+                        object_id,
+                        door_id,
+                        open,
+                    }) => self.bus.publish_flagged(
+                        &ControlMessage::DoorEvent {
+                            session_id: self.session_id,
+                            generation: self.world.generation,
+                            revision: self.world.revision,
+                            object_id,
+                            door_id,
+                            open: Some(open),
+                        },
+                        CLIENT_FLAG_DOOR_EVENTS,
+                    ),
+                    Some(forward) => self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
                         revision: self.world.revision,
                         event: SessionEvent::World(forward),
-                    })
-                } else {
-                    0
+                    }),
+                    None => 0,
                 };
                 self.trace.record(format_args!(
                     "event=world_applied session={} adapter_seq={adapter_seq} generation={} revision={} own_id={} world_event={event_name} queued={} subscribers={subscribers} filtered={filtered}{details}",
@@ -1054,6 +1086,31 @@ impl Runtime {
                     &ControlMessage::WorldSnapshot {
                         session_id: self.session_id,
                         snapshot,
+                    },
+                );
+                false
+            }
+            SessionRequest::QueryDoors { subscriber, seq } => {
+                // Снимок дверей не входит в `WorldSnapshot`: старые
+                // приложения разбирают его по прежним полям.
+                let doors = self.world.door_list();
+                self.trace.record(format_args!(
+                    "event=doors_snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors={}",
+                    self.session_id,
+                    self.world.generation,
+                    self.world.revision,
+                    doors.len()
+                ));
+                self.bus.publish_to(
+                    subscriber,
+                    seq,
+                    &ControlMessage::DoorsAck {
+                        session_id: self.session_id,
+                        status: Status::Ok as u32,
+                        generation: self.world.generation,
+                        revision: self.world.revision,
+                        doors,
+                        message: String::new(),
                     },
                 );
                 false
