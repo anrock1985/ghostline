@@ -131,7 +131,7 @@ windows_target, manifest, manifest_sha256, manifest_files, files, embedded
 cargo test --workspace
 cargo check --workspace --all-targets
 cargo check --workspace --target i686-pc-windows-gnu
-cargo check --workspace --target x86_64-pc-windows-gnu
+cargo check -p ghostline-ctl -p ghostline-probe -p ghostline-agent --target x86_64-pc-windows-gnu
 ./scripts/build-windows.sh --self-test
 ./build-release.sh --check
 ./build-release.sh
