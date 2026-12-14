@@ -147,6 +147,107 @@ class DeliveryTests(unittest.TestCase):
             requirements.mkdir()
             shutil.copyfile(original / "docs/requirements/sync.py", requirements / "sync.py")
             (requirements / "checksums.json").write_bytes(pair.encode({"other.md": "untouched"}))
+            local = "EID" if project == self.consumer else "GL"
+            for folder, prefix in (("project", local), ("integration", "INT"), ("infrastructure", "INFRA")):
+                directory = requirements / folder
+                directory.mkdir()
+                (directory / "README.md").write_text(f"### REQUIREMENT-{prefix}-CHECK-01\n", encoding="utf-8")
+
+    def local(self, root, *args, draft=None, expected=0):
+        result = subprocess.run(
+            [sys.executable, "-B", "docs/requirements/sync.py", *args],
+            cwd=root, input=draft, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        return result.stdout + result.stderr
+
+    def test_auto_from_registration_through_return_and_acceptance(self):
+        for author, recipient, key in (
+            (self.consumer, self.provider, "TASK-EID-0001"),
+            (self.provider, self.consumer, "TASK-GL-0001"),
+        ):
+            path = self.card(author, key, f"Вопрос {key}")
+            draft = path.read_text(encoding="utf-8").replace(key, "NEW", 1)
+            path.unlink()
+            review = self.local(author, "--review-task", draft=draft)
+            token = review.split("review=")[-1].strip()
+            self.local(author, "--create-task", token, "--pair", str(self.script), draft=draft)
+            other = recipient / "docs/exchange" / path.name
+            self.assertTrue(other.is_file())
+            for source, target, state in (
+                (other, path, "В работе"), (other, path, "На проверке"),
+                (path, other, "В работе"), (other, path, "На проверке"), (path, other, "Закрыта"),
+            ):
+                body = source.read_text(encoding="utf-8")
+                old = next(line for line in body.splitlines() if line.startswith("Статус:"))
+                body = body.replace(old, f"Статус: {state}")
+                if state == "На проверке" and "Ответ получателя." not in body:
+                    body = body.replace("Ожидается.", "Ответ получателя.", 1).replace("Ожидаются.", "- Проверить.")
+                if state == "Закрыта":
+                    body = body.replace("Ожидается.", "Подтверждено.")
+                source.write_text(body, encoding="utf-8")
+                self.local(source.parents[2], "--sync", "--task", key, "--pair", str(self.script))
+                self.assertIn(f"Статус: {state}", target.read_text(encoding="utf-8"))
+            self.local(author, "--check")
+            self.local(recipient, "--check")
+            self.invoke("--check")
+
+    def test_inbox_rejects_duplicate_from_other_queue_without_partial_delivery(self):
+        key = "TASK-EID-0001"
+        out = self.card(self.consumer, key, "Один вопрос")
+        self.local(self.consumer, "--sync", "--task", key)
+        other = self.card(self.provider, "TASK-GL-0001", "Один вопрос")
+        body = other.read_text(encoding="utf-8").replace("Проверка TASK-GL-0001", f"Проверка {key}")
+        other.write_text(body, encoding="utf-8")
+        before = self.state.read_bytes()
+        conflict = self.local(self.provider, "--sync", "--task", "TASK-GL-0001", expected=2)
+        self.assertIn("совпадают тема", conflict)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse((out.parent / other.name).exists())
+        self.assertFalse((other.parent / out.name).exists())
+
+    def test_inbox_retries_offline_and_ignores_general_sync(self):
+        key = "TASK-EID-0001"
+        path = self.card(self.consumer, key, "Запрос")
+        target = self.provider / "docs/exchange" / path.name
+        self.local(self.consumer, "--sync")
+        self.local(self.provider, "--inbox", expected=2)
+        self.assertFalse(target.exists())
+        self.assertIn("ожидает", self.local(self.consumer, "--sync", "--task", key))
+        self.local(self.consumer, "--sync")
+        self.local(self.consumer, "--check")
+        self.assertFalse(target.exists())
+        body = path.read_bytes()
+        path.write_bytes(body + b"\n")
+        self.assertIn("изменилась", self.local(self.provider, "--inbox", expected=2))
+        self.assertFalse(target.exists())
+        path.write_bytes(body)
+        self.local(self.provider, "--inbox")
+        self.assertTrue(target.exists())
+        before = self.state.read_bytes()
+        self.local(self.provider, "--inbox")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.invoke("--check")
+
+    def test_auto_refuses_conflicts_and_private_details(self):
+        key = "TASK-EID-0001"
+        path = self.card(self.consumer, key, "Вопрос")
+        self.deliver()
+        other = self.provider / "docs/exchange" / path.name
+        before = self.state.read_bytes()
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original.replace("Вопрос", "См. src/private.rs"), encoding="utf-8")
+        self.local(self.consumer, "--sync", "--task", key, "--pair", str(self.script), expected=2)
+        self.assertNotIn("private.rs", other.read_text(encoding="utf-8"))
+        path.write_text(original.replace("Вопрос", "Правка автора"), encoding="utf-8")
+        self.local(self.consumer, "--sync", "--task", key)
+        reply = other.read_text(encoding="utf-8").replace("Вопрос", "Встречная правка")
+        other.write_text(reply, encoding="utf-8")
+        result = self.local(self.provider, "--sync", "--task", key, expected=2)
+        self.assertIn("конфликт", result)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(other.read_text(encoding="utf-8"), reply)
+        self.assertIn("Правка автора", path.read_text(encoding="utf-8"))
 
     def invoke(self, *args, expected=0):
         result = subprocess.run(

@@ -63,6 +63,16 @@ impl EventBus {
         }
     }
 
+    /// Возвращает флаги соединения для выбора расширенного формата кадра.
+    pub fn flags(&self, subscriber: u64) -> u32 {
+        let sinks = self.sinks.lock().expect("шина событий");
+        sinks
+            .iter()
+            .find(|sink| sink.id == subscriber)
+            .map(|sink| sink.flags)
+            .unwrap_or(0)
+    }
+
     /// Рассылает событие всем живым подписчикам.
     pub fn publish(&self, message: &ControlMessage) -> usize {
         let mut sinks = self.sinks.lock().expect("шина событий");
@@ -150,6 +160,8 @@ mod tests {
             object_id: 3,
             door_id: 4,
             open: Some(false),
+            present: true,
+            doors_revision: 0,
         };
         assert_eq!(
             bus.publish_flagged(&message, ghostline_proto::control::CLIENT_FLAG_DOOR_EVENTS),
@@ -189,6 +201,7 @@ mod tests {
         let snapshot = ControlMessage::WorldSnapshot {
             session_id: 1,
             snapshot: WorldSnapshot::default(),
+            doors_revision: 0,
         };
 
         bus.publish(&event(1));

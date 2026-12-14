@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -283,7 +284,7 @@ def queue_lock():
             os.close(descriptor)
 
 
-def prepare(local, draft=None, reviewed=None, exchange_only=False):
+def prepare(local, draft=None, reviewed=None, exchange_only=False, approved=()):
     key = None
     if exchange_only:
         files = {name: data for name, data in local.items() if name.startswith("exchange/")}
@@ -307,7 +308,17 @@ def prepare(local, draft=None, reviewed=None, exchange_only=False):
     if INDEX in files and files[INDEX] != index and digest(files[INDEX]) != baseline.get(INDEX):
         raise ValueError("Не редактируйте INDEX.md напрямую. Перенесите изменения в карточки.")
     files[INDEX] = index
-    hashes = dict(baseline) if exchange_only else {}
+    # Согласие отправителя относится только к прочитанной редакции карточки.
+    # Обычный пересчёт контрольных сумм не даёт разрешения на передачу.
+    if exchange_only:
+        hashes = {name: value for name, value in baseline.items() if not name.startswith("outbox/")}
+    else:
+        hashes = {name: value for name, value in baseline.items() if name.startswith("outbox/")}
+        for task in ([key] if key else approved):
+            name = f"exchange/{task}.md"
+            if not TASK.fullmatch(task) or name not in files:
+                raise ValueError(f"Неизвестная задача {task}")
+            hashes[f"outbox/{task}"] = digest(files[name])
     hashes.update({name: digest(data) for name, data in files.items()})
     files[MANIFEST] = (json.dumps(hashes, indent=2, sort_keys=True) + "\n").encode()
     changes = {
@@ -318,9 +329,9 @@ def prepare(local, draft=None, reviewed=None, exchange_only=False):
     return changes, key
 
 
-def synchronize(check, draft=None, reviewed=None):
+def synchronize(check, draft=None, reviewed=None, approved=()):
     local = read_documents(ROOT)
-    changes, key = prepare(local, draft, reviewed)
+    changes, key = prepare(local, draft, reviewed, approved=approved)
     if check and changes:
         for path in changes:
             print(f"Требуется синхронизация {path}", file=sys.stderr)
@@ -347,6 +358,26 @@ def synchronize(check, draft=None, reviewed=None):
     return 0
 
 
+def deliver(coordinator, inbox):
+    # Вызываем только после освобождения местной блокировки. Обе очереди
+    # блокирует оператор обмена в одном и том же порядке с любой стороны.
+    root = ROOT.parent
+    if coordinator is None:
+        coordinator = root / "docs/sync/pair.py"
+    script = Path(os.path.abspath(coordinator))
+    if script.resolve() != script or script.parts[-3:] != ("docs", "sync", "pair.py"):
+        raise ValueError("Недопустимый путь оператора обмена")
+    owner = script.parents[2]
+    if owner.parent != root.parent or root not in (owner, owner.parent / "eidolon"):
+        raise ValueError("Оператор обмена должен обслуживать текущую пару проектов")
+    if not script.is_file() or not (owner.parent / "eidolon/.git").exists():
+        print("Очередь локальная. Доставка ожидает доступности обеих копий.", file=sys.stderr)
+        return 2 if inbox else 0
+    return subprocess.run(
+        [sys.executable, "-B", str(script), "--exchange", "--auto"], cwd=owner, check=False
+    ).returncode
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -354,10 +385,22 @@ if __name__ == "__main__":
     mode.add_argument("--sync", action="store_true", help="обновить контрольные суммы и собрать очередь")
     mode.add_argument("--review-task", action="store_true", help="сверить черновик из stdin без записи")
     mode.add_argument("--create-task", metavar="TOKEN", help="зарегистрировать проверенный черновик из stdin")
+    mode.add_argument("--inbox", action="store_true", help="доставить проверенные редакции перед разбором входящих")
+    parser.add_argument("--task", action="append", default=[], metavar="ID", help="сохранить проверенную правку карточки")
+    parser.add_argument("--pair", type=Path, help="путь к доверенному локальному оператору обмена")
     args = parser.parse_args()
+    if args.task and not args.sync:
+        parser.error("--task применяется с --sync")
+    if args.pair and not (args.inbox or args.task or args.create_task):
+        parser.error("--pair требует операции с карточками")
     try:
+        if args.inbox:
+            sys.exit(deliver(args.pair, True))
         draft = sys.stdin.read() if args.review_task or args.create_task is not None else None
         with queue_lock():
-            sys.exit(synchronize(args.check, draft, args.create_task))
+            result = synchronize(args.check, draft, args.create_task, args.task)
+        if not result and (args.create_task or args.task):
+            result = deliver(args.pair, False)
+        sys.exit(result)
     except (OSError, ValueError) as error:
         sys.exit(f"REQ01 — {error}")

@@ -471,18 +471,23 @@ pub(crate) fn control_fields(message: &ControlMessage) -> String {
             format!(" revision={revision} status={code}")
         }
         ControlMessage::SessionEvent { revision, .. } => format!(" revision={revision}"),
-        ControlMessage::WorldSnapshot { snapshot, .. } => format!(
-            " generation={} revision={} phase={}",
+        ControlMessage::WorldSnapshot {
+            snapshot,
+            doors_revision,
+            ..
+        } => format!(
+            " generation={} revision={} phase={} doors_revision={doors_revision}",
             snapshot.generation, snapshot.revision, snapshot.phase
         ),
         ControlMessage::DoorsAck {
             status,
             generation,
             revision,
+            doors_revision,
             doors,
             ..
         } => format!(
-            " status={status} generation={generation} revision={revision} doors={}",
+            " status={status} generation={generation} revision={revision} doors_revision={doors_revision} doors={}",
             doors.len()
         ),
         ControlMessage::DoorEvent {
@@ -491,9 +496,11 @@ pub(crate) fn control_fields(message: &ControlMessage) -> String {
             object_id,
             door_id,
             open,
+            present,
+            doors_revision,
             ..
         } => format!(
-            " generation={generation} revision={revision} object={object_id} door={door_id} open={open:?}"
+            " generation={generation} revision={revision} doors_revision={doors_revision} object={object_id} door={door_id} open={open:?} present={present}"
         ),
         ControlMessage::Command {
             command_id,

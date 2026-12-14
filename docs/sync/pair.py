@@ -133,7 +133,7 @@ class Pair:
         for tree, text in zip(self.documents, versions):
             tree[name] = text
 
-    def cards(self, name, validate=None):
+    def cards(self, name, validate=None, approvals=None):
         versions = self.files(name)
         if None in versions and any(key.startswith(name + "#") for key in self.baseline):
             raise ValueError(f"{name}: пропала карточка")
@@ -157,6 +157,11 @@ class Pair:
             if None in values and None not in versions:
                 raise ValueError(f"{name}: согласуйте структуру раздела {field}")
             key = name + "#" + field
+            if approvals is not None:
+                previous = self.baseline.get(key, (None, None))
+                for side, value in enumerate(values):
+                    if value is not None and stamp(value) != previous[side] and name not in approvals[side]:
+                        raise ValueError(f"{name}: редакция не подтверждена отправителем, проверьте --sync --task")
             merged = self.transfer(key, values)
             if validate:
                 for old, new in zip(values, merged):
@@ -216,7 +221,7 @@ class Pair:
             provider[RULE] = provider[RULE].replace(parts[1], parts[0])
         self.record(key, [parts[0], parts[0]])
 
-    def reconcile(self, validate_task=None):
+    def reconcile(self, validate_task=None, approvals=None):
         exchange_only = validate_task is not None
         self.result.update({
             key: value for key, value in self.baseline.items()
@@ -225,7 +230,7 @@ class Pair:
         if exchange_only:
             for name in sorted(self.documents[0].keys() | self.documents[1].keys()):
                 if name.startswith("exchange/") and name not in {"exchange/INDEX.md", "exchange/README.md"}:
-                    self.cards(name, validate_task)
+                    self.cards(name, validate_task, approvals)
         else:
             self.articles()
         if self.reconciled:
@@ -315,7 +320,22 @@ def include_shared(documents, baseline, names):
         baseline[name] = [stamp(value) for value in values]
 
 
-def plan(projects, include=(), reconciled=()):
+def approved_cards(files):
+    hashes = json.loads(files["requirements/checksums.json"])
+    if not isinstance(hashes, dict):
+        raise ValueError("Повреждены контрольные суммы очереди")
+    approved = set()
+    for key, expected in hashes.items():
+        if not key.startswith("outbox/"):
+            continue
+        name = f"exchange/{key.removeprefix('outbox/')}.md"
+        if name not in files or digest(files[name]) != expected:
+            raise ValueError(f"{name}: редакция изменилась после проверки отправителем")
+        approved.add(name)
+    return approved
+
+
+def plan(projects, include=(), reconciled=(), automatic=False):
     if STATE.resolve() != STATE:
         raise ValueError("Недопустимая ссылка на состояние обмена")
     state = STATE.read_bytes()
@@ -336,7 +356,8 @@ def plan(projects, include=(), reconciled=()):
     validator = None
     if "protocol" not in projects[1][1]:
         validator = projects[1][1]["requirements"]["validate_public_task"]
-    updated = encode(Pair(documents, baseline, reconciled).reconcile(validator))
+    approvals = [approved_cards(files) for files in originals] if automatic else None
+    updated = encode(Pair(documents, baseline, reconciled).reconcile(validator, approvals))
     changes = {}
     transfers = set()
     for (root, scripts), files, edits in zip(projects, originals, documents):
@@ -407,11 +428,14 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--sync", action="store_true")
+    mode.add_argument("--auto", action="store_true", help="доставить только проверенные отправителями редакции")
     parser.add_argument("--exchange", action="store_true", help="передать только публичные карточки")
     parser.add_argument("--reviewed", metavar="TOKEN")
     parser.add_argument("--include", action="append", default=[], metavar="KEY")
     parser.add_argument("--reconciled", action="append", default=[], metavar="KEY")
     args = parser.parse_args()
+    if args.auto and (not args.exchange or args.reviewed is not None or args.reconciled):
+        parser.error("--auto допускается только для --exchange без ручной сверки")
     if args.exchange and args.include:
         parser.error("--include применим только к справочникам")
     if args.check and args.reviewed:
@@ -420,8 +444,21 @@ def main():
         projects = [(root, modules(root, args.exchange)) for root in (CONSUMER, PROVIDER)]
         for _, scripts in projects:
             locks.enter_context(scripts["requirements"]["queue_lock"]())
-        changes, transfers = plan(projects, args.include, args.reconciled)
+        changes, transfers = plan(projects, args.include, args.reconciled, automatic=args.auto)
         print(f"Переносов: {len(transfers)}, всего файлов к обновлению: {len(changes)}")
+        if args.auto:
+            # Проверенная редакция привязана к SHA-256 у отправителя. Перед
+            # записью повторно сверяем источники, включая неизменяемые файлы.
+            if changes:
+                if plan(projects, automatic=True) != (changes, transfers):
+                    raise ValueError("Очередь изменилась во время передачи")
+                apply(changes, transfers, review_token(changes))
+                if plan(projects, automatic=True)[0]:
+                    raise ValueError("После передачи очередь изменилась, повторите сверку")
+            for path in sorted(transfers):
+                print(f"{path.stem}: доставлена в {path.parents[2].name}")
+            print("Очереди согласованы")
+            return 0
         if args.check:
             for key in args.reconciled:
                 print(f"Местные редакции после ручной сверки: {key}")

@@ -790,6 +790,55 @@ fn read_frame(reader: &mut impl Read, frame: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+/// Накопленные потери ограниченной очереди одного соединения.
+///
+/// Потери нельзя скрывать: приложение должно узнать, что модель мира устарела,
+/// и обновить её запросом. Счётчик хранится до следующей успешной постановки
+/// кадра, потому что предупреждение тоже может не поместиться.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ForwardState {
+    dropped: BTreeMap<u32, (u64, u32)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ForwardState {
+    /// Учитывает отброшенное событие и возвращает данные для трассы, если это
+    /// `SessionEvent`. Снимок не отбрасывается: он ждёт места.
+    fn note_dropped(&mut self, message: &ControlMessage) -> Option<(u32, u32)> {
+        let ControlMessage::SessionEvent {
+            session_id,
+            revision,
+            ..
+        } = message
+        else {
+            return None;
+        };
+        let entry = self.dropped.entry(*session_id).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.max(*revision);
+        Some((*session_id, *revision))
+    }
+
+    /// Забирает предупреждения `BUSY` по накопленным потерям.
+    fn take_warnings(&mut self) -> Vec<ControlMessage> {
+        std::mem::take(&mut self.dropped)
+            .into_iter()
+            .map(|(session_id, (count, revision))| ControlMessage::SessionEvent {
+                session_id,
+                revision,
+                event: SessionEvent::Error {
+                    code: Status::Busy as u32,
+                    message: format!(
+                        "приложение не читало канал: потеряно событий {count}; \
+                         обновите мир через QueryWorld"
+                    ),
+                },
+            })
+            .collect()
+    }
+}
+
 /// Обслуживает одно управляющее соединение.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
@@ -809,6 +858,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     let (subscriber, events) = agent.subscribe();
     let writer_alive = alive.clone();
     let writer_trace = agent.trace.clone();
+    let writer_bus = agent.bus.clone();
     let mut writer_pipe = match ControlPipeWriter::new(pipe) {
         Ok(writer) => writer,
         Err(_) => return,
@@ -818,17 +868,19 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             let session_id = message.session_id();
             let kind = message.kind();
             let details = trace::control_fields(&message);
+            // Формат расширенных кадров зависит от флагов этого соединения.
+            let client_flags = writer_bus.flags(subscriber);
             // Сообщение лежит в `Arc`: при одном подписчике кадр кодируется
             // без копирования, при нескольких копия нужна только для кадра с
             // подставляемым кодом ошибки.
             let encoded = match Arc::try_unwrap(message) {
-                Ok(owned) => owned.with_error_code().encode_frame(0, seq),
+                Ok(owned) => owned.with_error_code().encode_frame_with_flags(0, seq, client_flags),
                 Err(shared) if shared.error_details().is_some() => shared
                     .as_ref()
                     .clone()
                     .with_error_code()
-                    .encode_frame(0, seq),
-                Err(shared) => shared.encode_frame(0, seq),
+                    .encode_frame_with_flags(0, seq, client_flags),
+                Err(shared) => shared.encode_frame_with_flags(0, seq, client_flags),
             };
             let Ok(frame) = encoded else {
                 writer_trace.record(format_args!(
@@ -859,9 +911,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     let forward_log = agent.config().log_dir.clone();
     let forward_trace = agent.trace.clone();
     std::thread::spawn(move || {
-        // Потерянные при переполнении события нельзя скрывать: приложение
-        // должно узнать, что модель мира устарела, и обновить её запросом.
-        let mut dropped: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
+        let mut state = ForwardState::default();
         while forward_alive.load(Ordering::Relaxed) {
             match events.recv_timeout(Duration::from_millis(100)) {
                 Ok((seq, message)) => {
@@ -876,15 +926,9 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                                     break;
                                 }
                             } else {
-                                if let ControlMessage::SessionEvent {
-                                    session_id,
-                                    revision,
-                                    ..
-                                } = &*message
+                                if let Some((session_id, revision)) =
+                                    state.note_dropped(&message)
                                 {
-                                    let entry = dropped.entry(*session_id).or_insert((0, 0));
-                                    entry.0 += 1;
-                                    entry.1 = entry.1.max(*revision);
                                     forward_trace.record(format_args!(
                                         "event=control_drop connection={subscriber} session={session_id} revision={revision} reason=queue_full"
                                     ));
@@ -894,19 +938,8 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                         }
                         Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
-                    for (session_id, (count, revision)) in std::mem::take(&mut dropped) {
-                        let warning = ControlMessage::SessionEvent {
-                            session_id,
-                            revision,
-                            event: SessionEvent::Error {
-                                code: Status::Busy as u32,
-                                message: format!(
-                                    "приложение не читало канал: потеряно событий {count}; \
-                                     обновите мир через QueryWorld"
-                                ),
-                            },
-                        };
-                        diag::log_message(&forward_log, session_id, &warning);
+                    for warning in state.take_warnings() {
+                        diag::log_message(&forward_log, warning.session_id(), &warning);
                         let _ = forward_tx.try_send((0, Arc::new(warning)));
                     }
                 }
@@ -1306,5 +1339,77 @@ mod tests {
         assert!(log.contains(code), "в журнале нет {code}: {log}");
         assert!(log.contains("session=5"), "в журнале нет сессии: {log}");
         let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    /// `TASK-EID-0001`: при переполнении ограниченной очереди последнее
+    /// событие перед тишиной теряется, счётчик потерь сохраняется до
+    /// следующей постановки, а предупреждение `BUSY` может снова не поместиться.
+    #[test]
+    fn overflow_keeps_losses_and_warning_reports_busy() {
+        let (sender, receiver) = mpsc::sync_channel::<BusMessage>(1);
+        sender
+            .send((0, Arc::new(ControlMessage::ListSessions)))
+            .expect("занять очередь");
+
+        let event = |revision| ControlMessage::SessionEvent {
+            session_id: 5,
+            revision,
+            event: SessionEvent::Error {
+                code: 1,
+                message: String::new(),
+            },
+        };
+        let mut state = ForwardState::default();
+
+        // Последнее событие перед периодом тишины уже не помещается: оно
+        // теряется, но ревизия и число потерь остаются в состоянии.
+        let last = Arc::new(event(11));
+        assert!(matches!(
+            sender.try_send((0, Arc::clone(&last))),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        assert_eq!(state.note_dropped(&last), Some((5, 11)));
+        assert_eq!(state.note_dropped(&Arc::new(event(13))), Some((5, 13)));
+
+        // Снимок не относится к потерянным событиям.
+        assert_eq!(
+            state.note_dropped(&ControlMessage::WorldSnapshot {
+                session_id: 5,
+                snapshot: ghostline_proto::control::WorldSnapshot::default(),
+                doors_revision: 0,
+            }),
+            None
+        );
+
+        // После освобождения места цикл сначала ставит следующее событие, и
+        // предупреждение снова не помещается — повторное переполнение может
+        // оставить приложение без `BUSY`.
+        receiver.recv().expect("освободить очередь");
+        sender
+            .try_send((0, Arc::new(event(14))))
+            .expect("следующее событие");
+        let warnings = state.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        let ControlMessage::SessionEvent {
+            session_id,
+            revision,
+            event:
+                SessionEvent::Error {
+                    code,
+                    message,
+                },
+        } = &warnings[0]
+        else {
+            panic!("ожидалось предупреждение BUSY");
+        };
+        assert_eq!(*session_id, 5);
+        assert_eq!(*revision, 13);
+        assert_eq!(*code, Status::Busy as u32);
+        assert!(message.contains("потеряно событий 2"), "{message}");
+        assert!(matches!(
+            sender.try_send((0, Arc::new(warnings[0].clone()))),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        assert!(state.take_warnings().is_empty());
     }
 }

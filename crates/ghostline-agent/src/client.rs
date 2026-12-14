@@ -20,7 +20,8 @@ use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent, WorldEvent};
 use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
-    CLIENT_FLAG_DOOR_EVENTS, CharacterCreationResult, CharacterEntry, CharacterState,
+    CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CharacterCreationResult, CharacterEntry,
+    CharacterState,
     CharacterTemplate, Command, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status,
 };
 use ghostline_proto::{
@@ -713,6 +714,12 @@ impl Runtime {
                 let own_position = confirms_position(&event, previous_own_id);
                 let own_teleported = matches!(&event, ghostline_l2::WorldEvent::Teleported { object_id, .. }
                     if *object_id == previous_own_id);
+                // Удаление двери нужно передать расширенным клиентам отдельным
+                // уведомлением: обычный `Removed` не несёт `door_id`.
+                let removed_door = match &event {
+                    WorldEvent::Removed { object_id } => self.world.door(*object_id),
+                    _ => None,
+                };
                 let applied = self.world.apply(event, tick_ms());
                 if self.world.entered_world
                     && (applied.entered_world
@@ -756,6 +763,8 @@ impl Runtime {
                             object_id,
                             door_id,
                             open: None,
+                            present: true,
+                            doors_revision: self.world.doors_revision,
                         },
                         CLIENT_FLAG_DOOR_EVENTS,
                     ),
@@ -771,6 +780,8 @@ impl Runtime {
                             object_id,
                             door_id,
                             open: Some(open),
+                            present: true,
+                            doors_revision: self.world.doors_revision,
                         },
                         CLIENT_FLAG_DOOR_EVENTS,
                     ),
@@ -781,6 +792,29 @@ impl Runtime {
                     }),
                     None => 0,
                 };
+                if let Some(door) = removed_door {
+                    let removed_subscribers = self.bus.publish_flagged(
+                        &ControlMessage::DoorEvent {
+                            session_id: self.session_id,
+                            generation: self.world.generation,
+                            revision: self.world.revision,
+                            object_id: door.object_id,
+                            door_id: door.door_id,
+                            open: None,
+                            present: false,
+                            doors_revision: self.world.doors_revision,
+                        },
+                        CLIENT_FLAG_DOOR_EVENTS | CLIENT_FLAG_DOORS_REVISION,
+                    );
+                    self.trace.record(format_args!(
+                        "event=door_removed session={} object={} door={} revision={} doors_revision={} subscribers={removed_subscribers}",
+                        self.session_id,
+                        door.object_id,
+                        door.door_id,
+                        self.world.revision,
+                        self.world.doors_revision
+                    ));
+                }
                 self.trace.record(format_args!(
                     "event=world_applied session={} adapter_seq={adapter_seq} generation={} revision={} own_id={} world_event={event_name} queued={} subscribers={subscribers} filtered={filtered}{details}",
                     self.session_id, self.world.generation, self.world.revision, self.world.own_id, subscribers > 0
@@ -1076,8 +1110,8 @@ impl Runtime {
                 if let Some(own) = &snapshot.own {
                     let at = trace::position(own.position);
                     self.trace.record(format_args!(
-                        "event=snapshot session={} connection={subscriber} seq={seq} generation={} revision={} own_id={} position={at} target={}",
-                        self.session_id, snapshot.generation, snapshot.revision, own.object_id, snapshot.target_id
+                        "event=snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} own_id={} position={at} target={}",
+                        self.session_id, snapshot.generation, snapshot.revision, self.world.doors_revision, own.object_id, snapshot.target_id
                     ));
                 }
                 self.bus.publish_to(
@@ -1086,6 +1120,7 @@ impl Runtime {
                     &ControlMessage::WorldSnapshot {
                         session_id: self.session_id,
                         snapshot,
+                        doors_revision: self.world.doors_revision,
                     },
                 );
                 false
@@ -1095,10 +1130,11 @@ impl Runtime {
                 // приложения разбирают его по прежним полям.
                 let doors = self.world.door_list();
                 self.trace.record(format_args!(
-                    "event=doors_snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors={}",
+                    "event=doors_snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} doors={}",
                     self.session_id,
                     self.world.generation,
                     self.world.revision,
+                    self.world.doors_revision,
                     doors.len()
                 ));
                 self.bus.publish_to(
@@ -1109,6 +1145,7 @@ impl Runtime {
                         status: Status::Ok as u32,
                         generation: self.world.generation,
                         revision: self.world.revision,
+                        doors_revision: self.world.doors_revision,
                         doors,
                         message: String::new(),
                     },

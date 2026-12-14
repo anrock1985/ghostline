@@ -43,11 +43,16 @@ pub const AGENT_CAP_SERVER_LIST: u32 = 0x0100;
 pub const AGENT_CAP_CLIENT_MOVEMENT: u32 = 0x0200;
 /// Снимок известных дверей (`QueryDoors`) и события `DoorEvent`.
 pub const AGENT_CAP_DOORS: u32 = 0x0400;
+/// Расширение снимков и уведомлений полем `doors_revision`.
+pub const AGENT_CAP_DOORS_REVISION: u32 = 0x0800;
 
 /// Бит `client_flags` в `Hello`: приложение принимает `DoorEvent`.
 ///
 /// Старые приложения передают `0` и не получают новые события дверей.
 pub const CLIENT_FLAG_DOOR_EVENTS: u32 = 0x0001;
+/// Бит `client_flags` в `Hello`: приложение принимает расширенные кадры
+/// с `doors_revision` и удалением двери.
+pub const CLIENT_FLAG_DOORS_REVISION: u32 = 0x0002;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,6 +768,9 @@ pub enum ControlMessage {
     WorldSnapshot {
         session_id: u32,
         snapshot: WorldSnapshot,
+        /// Ревизия набора дверей; кодируется только для соединения с
+        /// [`CLIENT_FLAG_DOORS_REVISION`].
+        doors_revision: u32,
     },
     /// Запрос восстановимого состояния списка персонажей.
     QueryCharacters {
@@ -786,14 +794,16 @@ pub enum ControlMessage {
         status: u32,
         generation: u32,
         revision: u32,
+        doors_revision: u32,
         doors: Vec<Door>,
         message: String,
     },
     /// Изменение двери в сессии.
     ///
     /// `open = None` — сервер сообщил только объект и номер геометрии
-    /// (`DoorInfo`). Кадр доставляется лишь приложению с
-    /// [`CLIENT_FLAG_DOOR_EVENTS`].
+    /// (`DoorInfo`). `present = false` — дверь удалена; такое уведомление
+    /// получают только соединения с [`CLIENT_FLAG_DOORS_REVISION`].
+    /// Кадр доставляется лишь приложению с [`CLIENT_FLAG_DOOR_EVENTS`].
     DoorEvent {
         session_id: u32,
         generation: u32,
@@ -801,6 +811,8 @@ pub enum ControlMessage {
         object_id: u32,
         door_id: u32,
         open: Option<bool>,
+        present: bool,
+        doors_revision: u32,
     },
 }
 
@@ -997,6 +1009,7 @@ impl ControlMessage {
                 status,
                 generation,
                 revision,
+                doors_revision,
                 doors,
                 message,
             } => Self::DoorsAck {
@@ -1004,6 +1017,7 @@ impl ControlMessage {
                 status,
                 generation,
                 revision,
+                doors_revision,
                 doors,
                 message: describe(status, &message),
             },
@@ -1031,7 +1045,21 @@ impl ControlMessage {
 
     /// Кодирует сообщение целиком: заголовок и полезная нагрузка.
     pub fn encode_frame(&self, flags: u16, seq: u32) -> Result<Vec<u8>, ControlError> {
-        let payload = self.encode_payload()?;
+        self.encode_frame_with_flags(flags, seq, 0)
+    }
+
+    /// Кодирует кадр с учётом флагов соединения.
+    ///
+    /// Расширенные поля добавляются только в конец нагрузки и только для
+    /// соединения, объявившего соответствующий бит в `Hello`. Старый декодер
+    /// получает прежний формат.
+    pub fn encode_frame_with_flags(
+        &self,
+        flags: u16,
+        seq: u32,
+        client_flags: u32,
+    ) -> Result<Vec<u8>, ControlError> {
+        let payload = self.encode_payload(client_flags)?;
         let header = ControlHeader::new(self.kind(), flags, seq, payload.len())?;
         let mut frame = Vec::with_capacity(CONTROL_HEADER_LEN + payload.len());
         frame.extend_from_slice(&header.to_bytes());
@@ -1039,7 +1067,7 @@ impl ControlMessage {
         Ok(frame)
     }
 
-    fn encode_payload(&self) -> Result<Vec<u8>, ControlError> {
+    fn encode_payload(&self, client_flags: u32) -> Result<Vec<u8>, ControlError> {
         let mut writer = Writer::default();
         match self {
             Self::Hello {
@@ -1176,9 +1204,13 @@ impl ControlMessage {
             Self::WorldSnapshot {
                 session_id,
                 snapshot,
+                doors_revision,
             } => {
                 writer.u32(*session_id);
                 writer.snapshot(snapshot)?;
+                if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    writer.u32(*doors_revision);
+                }
             }
             Self::QueryCharacters { session_id } => writer.u32(*session_id),
             Self::CharactersAck {
@@ -1198,6 +1230,7 @@ impl ControlMessage {
                 status,
                 generation,
                 revision,
+                doors_revision,
                 doors,
                 message,
             } => {
@@ -1214,6 +1247,9 @@ impl ControlMessage {
                     writer.u8(door_state(door.open));
                 }
                 writer.string(message)?;
+                if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    writer.u32(*doors_revision);
+                }
             }
             Self::DoorEvent {
                 session_id,
@@ -1222,6 +1258,8 @@ impl ControlMessage {
                 object_id,
                 door_id,
                 open,
+                present,
+                doors_revision,
             } => {
                 writer.u32(*session_id);
                 writer.u32(*generation);
@@ -1229,6 +1267,10 @@ impl ControlMessage {
                 writer.u32(*object_id);
                 writer.u32(*door_id);
                 writer.u8(door_state(*open));
+                if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    writer.u8(u8::from(*present));
+                    writer.u32(*doors_revision);
+                }
             }
         }
         Ok(writer.bytes)
@@ -1236,6 +1278,18 @@ impl ControlMessage {
 
     /// Декодирует кадр целиком и сверяет заявленную длину с фактической.
     pub fn decode_frame(bytes: &[u8]) -> Result<(ControlHeader, Self), ControlError> {
+        Self::decode_frame_with_flags(bytes, 0)
+    }
+
+    /// Декодирует кадр с учётом флагов соединения.
+    ///
+    /// Расширенные поля читаются только для соединения с
+    /// [`CLIENT_FLAG_DOORS_REVISION`]; старый формат возвращает нулевую
+    /// ревизию дверей.
+    pub fn decode_frame_with_flags(
+        bytes: &[u8],
+        client_flags: u32,
+    ) -> Result<(ControlHeader, Self), ControlError> {
         let header = ControlHeader::from_bytes(bytes)?;
         let payload_len = header.payload_len as usize;
         let expected = CONTROL_HEADER_LEN
@@ -1338,10 +1392,20 @@ impl ControlMessage {
             ControlKind::QueryWorld => Self::QueryWorld {
                 session_id: reader.u32()?,
             },
-            ControlKind::WorldSnapshot => Self::WorldSnapshot {
-                session_id: reader.u32()?,
-                snapshot: reader.snapshot()?,
-            },
+            ControlKind::WorldSnapshot => {
+                let session_id = reader.u32()?;
+                let snapshot = reader.snapshot()?;
+                let doors_revision = if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    reader.u32()?
+                } else {
+                    0
+                };
+                Self::WorldSnapshot {
+                    session_id,
+                    snapshot,
+                    doors_revision,
+                }
+            }
             ControlKind::QueryCharacters => Self::QueryCharacters {
                 session_id: reader.u32()?,
             },
@@ -1368,23 +1432,46 @@ impl ControlMessage {
                         open: read_door_state(reader.u8()?)?,
                     });
                 }
+                let message = reader.string()?;
+                let doors_revision = if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    reader.u32()?
+                } else {
+                    0
+                };
                 Self::DoorsAck {
                     session_id,
                     status,
                     generation,
                     revision,
+                    doors_revision,
                     doors,
-                    message: reader.string()?,
+                    message,
                 }
             }
-            ControlKind::DoorEvent => Self::DoorEvent {
-                session_id: reader.u32()?,
-                generation: reader.u32()?,
-                revision: reader.u32()?,
-                object_id: reader.u32()?,
-                door_id: reader.u32()?,
-                open: read_door_state(reader.u8()?)?,
-            },
+            ControlKind::DoorEvent => {
+                let session_id = reader.u32()?;
+                let generation = reader.u32()?;
+                let revision = reader.u32()?;
+                let object_id = reader.u32()?;
+                let door_id = reader.u32()?;
+                let open = read_door_state(reader.u8()?)?;
+                let (present, doors_revision) =
+                    if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                        (reader.u8()? != 0, reader.u32()?)
+                    } else {
+                        (true, 0)
+                    };
+                Self::DoorEvent {
+                    session_id,
+                    generation,
+                    revision,
+                    object_id,
+                    door_id,
+                    open,
+                    present,
+                    doors_revision,
+                }
+            }
         };
         if !reader.is_empty() {
             return Err(ControlError::InvalidPayload(format!(
@@ -3554,6 +3641,7 @@ mod tests {
                 actors: vec![sample_actor()],
                 items: vec![sample_item()],
             },
+            doors_revision: 0,
         });
     }
 
@@ -3565,6 +3653,7 @@ mod tests {
             status: Status::Ok as u32,
             generation: 7,
             revision: 42,
+            doors_revision: 0,
             doors: vec![
                 Door {
                     object_id: 11,
@@ -3586,6 +3675,8 @@ mod tests {
             object_id: 12,
             door_id: 17_220_007,
             open: Some(true),
+            present: true,
+            doors_revision: 0,
         });
         // Закрытый кодек события мира нужен для кругового обмена, но агент
         // отправляет двери кадром `DoorEvent`, а не через `SessionEvent`.
@@ -3606,6 +3697,100 @@ mod tests {
                 open: false,
             }),
         });
+    }
+
+    #[test]
+    fn doors_revision_extension_is_gated_by_client_flag() {
+        let event = ControlMessage::DoorEvent {
+            session_id: 1,
+            generation: 7,
+            revision: 43,
+            object_id: 12,
+            door_id: 17_220_007,
+            open: Some(true),
+            present: true,
+            doors_revision: 5,
+        };
+        let old = event.encode_frame(0, 1).expect("старый кадр");
+        let (_, decoded) = ControlMessage::decode_frame(&old).expect("старый декодер");
+        assert!(matches!(
+            decoded,
+            ControlMessage::DoorEvent {
+                present: true,
+                doors_revision: 0,
+                ..
+            }
+        ));
+
+        let extended = event
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_DOORS_REVISION)
+            .expect("расширенный кадр");
+        assert_eq!(extended.len(), old.len() + 5);
+        let (_, decoded) =
+            ControlMessage::decode_frame_with_flags(&extended, CLIENT_FLAG_DOORS_REVISION)
+                .expect("расширенный декодер");
+        assert_eq!(decoded, event);
+
+        let snapshot = ControlMessage::WorldSnapshot {
+            session_id: 1,
+            snapshot: WorldSnapshot::default(),
+            doors_revision: 9,
+        };
+        let frame = snapshot
+            .encode_frame_with_flags(0, 2, CLIENT_FLAG_DOORS_REVISION)
+            .expect("снимок");
+        let extended_snapshot_len = frame.len();
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&frame, CLIENT_FLAG_DOORS_REVISION)
+                .expect("снимок прочитан")
+                .1,
+            snapshot
+        );
+
+        let ack = ControlMessage::DoorsAck {
+            session_id: 1,
+            status: Status::Ok as u32,
+            generation: 7,
+            revision: 42,
+            doors_revision: 9,
+            doors: Vec::new(),
+            message: String::new(),
+        };
+        let frame = ack
+            .encode_frame_with_flags(0, 3, CLIENT_FLAG_DOORS_REVISION)
+            .expect("ответ дверей");
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&frame, CLIENT_FLAG_DOORS_REVISION)
+                .expect("ответ прочитан")
+                .1,
+            ack
+        );
+
+        // Прежнее соединение получает исходный формат: расширение не попадает
+        // в кадр, а декодер старого вида возвращает нули.
+        let plain_ack = ack.encode_frame(0, 4).expect("прежний ответ дверей");
+        assert_eq!(plain_ack.len(), frame.len() - 4);
+        let (_, decoded) = ControlMessage::decode_frame(&plain_ack).expect("прежний декодер");
+        assert!(matches!(
+            decoded,
+            ControlMessage::DoorsAck {
+                doors_revision: 0,
+                ref doors,
+                ..
+            } if doors.is_empty()
+        ));
+
+        let plain_snapshot = snapshot.encode_frame(0, 5).expect("прежний снимок");
+        assert_eq!(plain_snapshot.len(), extended_snapshot_len - 4);
+        let (_, decoded) =
+            ControlMessage::decode_frame(&plain_snapshot).expect("прежний снимок прочитан");
+        assert!(matches!(
+            decoded,
+            ControlMessage::WorldSnapshot {
+                doors_revision: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3657,8 +3842,9 @@ mod tests {
             | AGENT_CAP_CHARACTER_STATE
             | AGENT_CAP_SERVER_LIST
             | AGENT_CAP_CLIENT_MOVEMENT
-            | AGENT_CAP_DOORS;
-        assert_eq!(all.count_ones(), 11);
+            | AGENT_CAP_DOORS
+            | AGENT_CAP_DOORS_REVISION;
+        assert_eq!(all.count_ones(), 12);
     }
 
     #[test]
@@ -3750,6 +3936,7 @@ mod tests {
             ControlMessage::WorldSnapshot {
                 session_id: 6,
                 snapshot: WorldSnapshot::default(),
+                doors_revision: 0,
             }
             .session_id(),
             6

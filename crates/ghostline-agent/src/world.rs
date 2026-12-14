@@ -35,6 +35,12 @@ pub struct World {
     /// не попавшие в наружу из-за фильтров. Приращение не обязано быть
     /// единичным: одно серверное событие может менять несколько полей.
     pub revision: u32,
+    /// Ревизия набора дверей в пределах текущего поколения.
+    ///
+    /// Начинается с нуля при смене поколения, растёт только при добавлении,
+    /// удалении, изменении состояния или геометрии двери. Движение персонажей
+    /// и повтор неизменного состояния её не меняют.
+    pub doors_revision: u32,
     pub own_id: u32,
     /// Имя выбранного персонажа: устойчивый признак, если сервер выдаёт
     /// в мире другой объектный идентификатор.
@@ -65,6 +71,7 @@ impl Default for World {
             phase: 0,
             generation: 0,
             revision: 0,
+            doors_revision: 0,
             own_id: 0,
             own_name: String::new(),
             target_id: 0,
@@ -123,6 +130,8 @@ impl World {
             self.phase = phase;
             self.generation = self.generation.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
+            // Каждое поколение начинает набор дверей заново.
+            self.doors_revision = 0;
         }
     }
 
@@ -266,7 +275,9 @@ impl World {
                 self.actors.remove(object_id);
                 self.pending_run_modes.remove(object_id);
                 self.items.remove(object_id);
-                self.doors.remove(object_id);
+                if self.doors.remove(object_id).is_some() {
+                    self.doors_revision = self.doors_revision.wrapping_add(1);
+                }
                 if *object_id == self.own_id && self.entered_world {
                     self.entered_world = false;
                     // Свой объект исчез из мира: клиент вернулся к выбору
@@ -277,13 +288,14 @@ impl World {
                 }
             }
             WorldEvent::DoorInfo { object_id, door_id } => {
-                match self.doors.get_mut(object_id) {
-                    Some(door) if door.door_id == *door_id => {}
+                let changed = match self.doors.get_mut(object_id) {
+                    Some(door) if door.door_id == *door_id => false,
                     Some(door) => {
                         // Объект переиспользован для другой геометрии: прежнее
                         // состояние к ней не относится.
                         door.door_id = *door_id;
                         door.open = None;
+                        true
                     }
                     None => {
                         self.doors.insert(
@@ -294,31 +306,47 @@ impl World {
                                 open: None,
                             },
                         );
+                        true
                     }
+                };
+                if changed {
+                    self.doors_revision = self.doors_revision.wrapping_add(1);
                 }
             }
             WorldEvent::DoorStatus {
                 object_id,
                 door_id,
                 open,
-            } => match self.doors.get_mut(object_id) {
-                Some(door) => {
-                    if door.door_id != *door_id {
-                        door.door_id = *door_id;
+            } => {
+                let changed = match self.doors.get_mut(object_id) {
+                    Some(door) => {
+                        let mut changed = false;
+                        if door.door_id != *door_id {
+                            door.door_id = *door_id;
+                            changed = true;
+                        }
+                        if door.open != Some(*open) {
+                            door.open = Some(*open);
+                            changed = true;
+                        }
+                        changed
                     }
-                    door.open = Some(*open);
+                    None => {
+                        self.doors.insert(
+                            *object_id,
+                            Door {
+                                object_id: *object_id,
+                                door_id: *door_id,
+                                open: Some(*open),
+                            },
+                        );
+                        true
+                    }
+                };
+                if changed {
+                    self.doors_revision = self.doors_revision.wrapping_add(1);
                 }
-                None => {
-                    self.doors.insert(
-                        *object_id,
-                        Door {
-                            object_id: *object_id,
-                            door_id: *door_id,
-                            open: Some(*open),
-                        },
-                    );
-                }
-            },
+            }
             WorldEvent::Status {
                 object_id,
                 attributes,
@@ -459,6 +487,11 @@ impl World {
     /// Известные двери сессии в устойчивом порядке объектного ID.
     pub fn door_list(&self) -> Vec<Door> {
         self.doors.values().copied().collect()
+    }
+
+    /// Известная дверь по объектному ID.
+    pub fn door(&self, object_id: u32) -> Option<Door> {
+        self.doors.get(&object_id).copied()
     }
 
     /// Снимок текущего мира.
@@ -1050,6 +1083,101 @@ mod tests {
         world.set_phase(2);
         assert!(world.door_list().is_empty());
         assert!(world.snapshot(7).actors.is_empty());
+    }
+
+    #[test]
+    fn doors_revision_changes_only_with_the_door_set() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        assert_eq!(world.doors_revision, 0);
+
+        // Движение и появление объектов набор дверей не меняют.
+        world.apply(
+            WorldEvent::Moved {
+                object_id: 7,
+                destination: Position::new(10, 20, 30),
+            },
+            2,
+        );
+        world.apply(
+            WorldEvent::NpcInfo {
+                actor: Actor::new(20, ActorKind::Npc),
+            },
+            3,
+        );
+        assert_eq!(world.doors_revision, 0);
+
+        world.apply(
+            WorldEvent::DoorInfo {
+                object_id: 11,
+                door_id: 17_220_008,
+            },
+            4,
+        );
+        assert_eq!(world.doors_revision, 1);
+
+        // Повтор той же геометрии — не изменение.
+        world.apply(
+            WorldEvent::DoorInfo {
+                object_id: 11,
+                door_id: 17_220_008,
+            },
+            5,
+        );
+        assert_eq!(world.doors_revision, 1);
+
+        world.apply(
+            WorldEvent::DoorStatus {
+                object_id: 11,
+                door_id: 17_220_008,
+                open: false,
+            },
+            6,
+        );
+        assert_eq!(world.doors_revision, 2);
+
+        // Повтор неизменного состояния — не изменение.
+        world.apply(
+            WorldEvent::DoorStatus {
+                object_id: 11,
+                door_id: 17_220_008,
+                open: false,
+            },
+            7,
+        );
+        assert_eq!(world.doors_revision, 2);
+
+        // Смена геометрии у того же объекта — изменение.
+        world.apply(
+            WorldEvent::DoorStatus {
+                object_id: 11,
+                door_id: 17_220_007,
+                open: false,
+            },
+            8,
+        );
+        assert_eq!(world.doors_revision, 3);
+
+        world.apply(WorldEvent::Removed { object_id: 11 }, 9);
+        assert_eq!(world.doors_revision, 4);
+        // Пустой набор после удаления последней двери отличается от отказа и
+        // доступен отдельным списком.
+        assert!(world.door_list().is_empty());
+        assert!(world.door(11).is_none());
+        // Повторное удаление уже отсутствующей двери — не изменение.
+        world.apply(WorldEvent::Removed { object_id: 11 }, 10);
+        assert_eq!(world.doors_revision, 4);
+
+        world.apply(
+            WorldEvent::DoorInfo {
+                object_id: 12,
+                door_id: 17_220_006,
+            },
+            11,
+        );
+        assert_eq!(world.doors_revision, 5);
+        world.set_phase(2);
+        assert_eq!(world.doors_revision, 0);
     }
 
     #[test]
