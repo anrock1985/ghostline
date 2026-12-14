@@ -15,10 +15,10 @@ use crate::tools::Tools;
 use crate::trace::{self, Trace};
 use ghostline_proto::control::{
     AGENT_CAP_CHARACTER_STATE, AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS,
-    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN,
-    AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_WORLD_EVENTS,
-    CharacterState, ControlHeader, ControlMessage, LaunchSettings, LoginRequest, SessionEvent,
-    SessionSummary, Status,
+    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS, AGENT_CAP_DOORS_REVISION, AGENT_CAP_LAUNCH,
+    AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
+    AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage, LaunchSettings,
+    LoginRequest, SessionEvent, SessionSummary, Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -56,6 +56,7 @@ impl AgentConfig {
             | AGENT_CAP_SERVER_LIST
             | AGENT_CAP_CLIENT_MOVEMENT
             | AGENT_CAP_DOORS
+            | AGENT_CAP_DOORS_REVISION
     }
 }
 
@@ -1234,6 +1235,38 @@ mod tests {
 
         let mut truncated = std::io::Cursor::new(frame[..frame.len() - 1].to_vec());
         assert!(read_frame(&mut truncated, &mut buffer).is_err());
+    }
+
+    /// `TASK-EID-0017`: возможность ревизии дверей объявляется в первом
+    /// `HelloAck` ещё до того, как приложение установит свой флаг.
+    #[test]
+    fn first_hello_ack_announces_door_revision() {
+        let config = AgentConfig {
+            version: "test".to_owned(),
+            tools: Tools::from_dir(std::env::temp_dir()),
+            log_dir: std::env::temp_dir(),
+            backend: 0,
+            pipe_name: r"\\.\pipe\ghostline-test".to_owned(),
+            create_mode: CreateMode::Client,
+        };
+        let agent = Agent::new(config);
+        let reply = dispatch(
+            &agent,
+            1,
+            1,
+            ControlMessage::Hello {
+                client_protocol: CONTROL_VERSION,
+                client_abi: 1,
+                client_flags: 0,
+            },
+        );
+        match reply {
+            Some(ControlMessage::HelloAck { capabilities, .. }) => {
+                assert_ne!(capabilities & AGENT_CAP_DOORS, 0);
+                assert_ne!(capabilities & AGENT_CAP_DOORS_REVISION, 0);
+            }
+            other => panic!("ожидался HelloAck, получено {other:?}"),
+        }
     }
 
     #[test]
