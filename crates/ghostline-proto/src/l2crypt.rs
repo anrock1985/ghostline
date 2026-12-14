@@ -206,28 +206,108 @@ pub fn recover_stream_state(bodies: &[Vec<u8>], known_plain: &[u8]) -> Option<Ga
         passed_bytes = passed_bytes.wrapping_add(body.len() as u64);
     }
 
-    let mut best: Option<(f64, GameCrypt)> = None;
+    // Вывод состояния по 16 байтам дёшев; дорогая часть — проверка всего
+    // потока. Собираем попадания заранее и оцениваем их отдельно.
+    let mut candidates: Vec<(usize, [u8; 16])> = Vec::new();
     for (index, body) in bodies.iter().enumerate() {
         let Some(last_offset) = body.len().checked_sub(known_plain.len()) else {
             continue;
         };
         for offset in 0..=last_offset {
-            let Some(key) = recover_key_at_offset(body, known_plain, offset) else {
-                continue;
-            };
-            let mut state = GameCrypt::from_effective_key(&key);
-            // Найденное тело лежит после `cumulative_body_bytes[index]` байт
-            // потока: чтобы получить состояние начала потока, отматываем.
-            state.rewind(cumulative_body_bytes[index] as usize);
-
-            let score = score_stream(state, bodies);
-            let improves = best.as_ref().is_none_or(|(best_score, _)| score > *best_score);
-            if score > 0.6 && improves {
-                best = Some((score, state));
+            if let Some(key) = recover_key_at_offset(body, known_plain, offset) {
+                candidates.push((index, key));
             }
         }
     }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let best = if threads > 1 && candidates.len() >= PARALLEL_CANDIDATE_THRESHOLD {
+        best_candidate_parallel(bodies, &cumulative_body_bytes, &candidates, threads)
+    } else {
+        best_candidate_serial(bodies, &cumulative_body_bytes, &candidates)
+    };
     best.map(|(_, state)| state)
+}
+
+/// Лучший кандидат при одном потоке: первый по порядку с наибольшей оценкой.
+fn best_candidate_serial(
+    bodies: &[Vec<u8>],
+    cumulative: &[u64],
+    candidates: &[(usize, [u8; 16])],
+) -> Option<(f64, GameCrypt)> {
+    let mut scratch = Vec::new();
+    let mut best: Option<(f64, GameCrypt)> = None;
+    for &(index, key) in candidates {
+        let state = candidate_state(key, cumulative[index]);
+        let score = score_candidate(state, bodies, &mut scratch);
+        if score
+            > best
+                .as_ref()
+                .map_or(CANDIDATE_SCORE_FLOOR, |(best, _)| *best)
+        {
+            best = Some((score, state));
+        }
+    }
+    best
+}
+
+/// Лучший кандидат при переборе в несколько потоков.
+///
+/// Кандидаты делятся на непрерывные части; части объединяются по порядку со
+/// строгим сравнением, поэтому результат совпадает с однопоточным.
+fn best_candidate_parallel(
+    bodies: &[Vec<u8>],
+    cumulative: &[u64],
+    candidates: &[(usize, [u8; 16])],
+    threads: usize,
+) -> Option<(f64, GameCrypt)> {
+    let chunk = candidates.len().div_ceil(threads);
+    let mut results: Vec<Option<(f64, GameCrypt)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut scratch = Vec::new();
+                    let mut local: Option<(f64, GameCrypt)> = None;
+                    for &(index, key) in part {
+                        let state = candidate_state(key, cumulative[index]);
+                        let score = score_candidate(state, bodies, &mut scratch);
+                        if score
+                            > local
+                                .as_ref()
+                                .map_or(CANDIDATE_SCORE_FLOOR, |(best, _)| *best)
+                        {
+                            local = Some((score, state));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            results.push(handle.join().unwrap_or(None));
+        }
+    });
+    let mut best: Option<(f64, GameCrypt)> = None;
+    for local in results.into_iter().flatten() {
+        if best.as_ref().is_none_or(|(score, _)| local.0 > *score) {
+            best = Some(local);
+        }
+    }
+    best
+}
+
+/// Состояние потока для кандидата: отматывает счётчик на байты до тела.
+fn candidate_state(key: [u8; 16], passed_bytes: u64) -> GameCrypt {
+    let mut state = GameCrypt::from_effective_key(&key);
+    state.rewind(passed_bytes as usize);
+    state
 }
 
 /// Выводит 16-байтное состояние из известного plaintext, лежащего в `body` по
@@ -253,21 +333,38 @@ fn recover_key_at_offset(body: &[u8], known_plain: &[u8], offset: usize) -> Opti
     seen.iter().all(|&value| value).then_some(key)
 }
 
+/// Порог, после которого перебор кандидатов распараллеливается: на малом
+/// числе попаданий накладные расходы на потоки больше выигрыша.
+const PARALLEL_CANDIDATE_THRESHOLD: usize = 8;
+
+/// Нижняя граница оценки: кандидат ниже неё не проходит отбор.
+const CANDIDATE_SCORE_FLOOR: f64 = 0.6;
+
 /// Доля тел, которые после дешифровки начинаются с правдоподобного опкода.
-fn score_stream(state: GameCrypt, bodies: &[Vec<u8>]) -> f64 {
+///
+/// Расшифровка идёт в переиспользуемый буфер `scratch`, поэтому проверка не
+/// аллоцирует. Если даже все оставшиеся тела не поднимут оценку выше
+/// [`CANDIDATE_SCORE_FLOOR`], возвращается `0.0`.
+fn score_candidate(state: GameCrypt, bodies: &[Vec<u8>], scratch: &mut Vec<u8>) -> f64 {
     if bodies.is_empty() {
         return 0.0;
     }
+    let total = bodies.len();
     let mut stream = state;
     let mut plausible = 0_u64;
-    for body in bodies {
-        let mut plain = body.clone();
-        stream.decrypt_in_place(&mut plain);
-        if looks_like_plaintext_body(&plain) {
+    for (index, body) in bodies.iter().enumerate() {
+        scratch.clear();
+        scratch.extend_from_slice(body);
+        stream.decrypt_in_place(scratch);
+        if looks_like_plaintext_body(scratch) {
             plausible += 1;
         }
+        let remaining = total - index - 1;
+        if (plausible + remaining as u64) as f64 <= CANDIDATE_SCORE_FLOOR * total as f64 {
+            return 0.0;
+        }
     }
-    plausible as f64 / bodies.len() as f64
+    plausible as f64 / total as f64
 }
 
 /// Похоже ли тело пакета на расшифрованный L2-пакет: первый байт — известный
@@ -446,6 +543,26 @@ mod tests {
             decoded.push(plain);
         }
         assert_eq!(decoded, plaintexts);
+    }
+
+    #[test]
+    fn recover_stream_state_parallel_path_matches_expected_key() {
+        // Много попаданий известного текста переводит перебор кандидатов на
+        // несколько потоков; результат должен совпасть с однопоточным.
+        let static_key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut tx = GameCrypt::new(static_key, 0);
+        let known = b"known chat text 0123456789";
+        let mut bodies = Vec::new();
+        for _ in 0..12 {
+            let mut plain = vec![0x38];
+            plain.extend_from_slice(known);
+            plain.extend_from_slice(b"tail");
+            tx.encrypt_in_place(&mut plain);
+            bodies.push(plain);
+        }
+        let state = recover_stream_state(&bodies, known).expect("ключ должен найтись");
+        assert_eq!(state.static_key, static_key);
+        assert_eq!(state.counter, 0);
     }
 
     #[test]

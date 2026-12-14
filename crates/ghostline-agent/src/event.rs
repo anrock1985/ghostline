@@ -9,13 +9,16 @@
 //! между состоянием и изменениями.
 
 use ghostline_proto::control::ControlMessage;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 /// Кадр шины: номер запроса (для ответа) и сообщение. У событий номер равен
 /// нулю, у снимка — `seq` запроса `QueryWorld`, чтобы приложение связало ответ.
-pub type BusMessage = (u32, ControlMessage);
+///
+/// Сообщение лежит в [`Arc`]: одна рассылка не копирует крупное событие мира
+/// для каждого подписчика.
+pub type BusMessage = (u32, Arc<ControlMessage>);
 
 struct Sink {
     id: u64,
@@ -63,19 +66,27 @@ impl EventBus {
     /// Рассылает событие всем живым подписчикам.
     pub fn publish(&self, message: &ControlMessage) -> usize {
         let mut sinks = self.sinks.lock().expect("шина событий");
-        sinks.retain(|sink| sink.sender.send((0, message.clone())).is_ok());
+        if sinks.is_empty() {
+            return 0;
+        }
+        let shared = Arc::new(message.clone());
+        sinks.retain(|sink| sink.sender.send((0, Arc::clone(&shared))).is_ok());
         sinks.len()
     }
 
     /// Рассылает событие только подписчикам, объявившим все биты `mask`.
     pub fn publish_flagged(&self, message: &ControlMessage, mask: u32) -> usize {
         let mut sinks = self.sinks.lock().expect("шина событий");
+        if !sinks.iter().any(|sink| sink.flags & mask == mask) {
+            return 0;
+        }
+        let shared = Arc::new(message.clone());
         let mut delivered = 0;
         sinks.retain(|sink| {
             if sink.flags & mask != mask {
                 return true;
             }
-            if sink.sender.send((0, message.clone())).is_ok() {
+            if sink.sender.send((0, Arc::clone(&shared))).is_ok() {
                 delivered += 1;
                 true
             } else {
@@ -88,8 +99,12 @@ impl EventBus {
     /// Отправляет кадр одному подписчику: ответ на его запрос.
     pub fn publish_to(&self, subscriber: u64, seq: u32, message: &ControlMessage) {
         let mut sinks = self.sinks.lock().expect("шина событий");
+        if !sinks.iter().any(|sink| sink.id == subscriber) {
+            return;
+        }
+        let shared = Arc::new(message.clone());
         sinks.retain(|sink| {
-            sink.id != subscriber || sink.sender.send((seq, message.clone())).is_ok()
+            sink.id != subscriber || sink.sender.send((seq, Arc::clone(&shared))).is_ok()
         });
     }
 
@@ -152,11 +167,11 @@ mod tests {
         assert_eq!(bus.publish(&ControlMessage::ListSessions), 2);
         assert!(matches!(
             first.try_recv(),
-            Ok((0, ControlMessage::ListSessions))
+            Ok((0, message)) if matches!(*message, ControlMessage::ListSessions)
         ));
         assert!(matches!(
             second.try_recv(),
-            Ok((0, ControlMessage::ListSessions))
+            Ok((0, message)) if matches!(*message, ControlMessage::ListSessions)
         ));
         drop(second);
         assert_eq!(bus.publish(&ControlMessage::ListSessions), 1);
@@ -183,7 +198,7 @@ mod tests {
         assert_eq!(first.try_recv().expect("событие до снимка").0, 0);
         let (seq, message) = first.try_recv().expect("снимок");
         assert_eq!(seq, 7);
-        assert!(matches!(message, ControlMessage::WorldSnapshot { .. }));
+        assert!(matches!(*message, ControlMessage::WorldSnapshot { .. }));
         assert_eq!(first.try_recv().expect("событие после снимка").0, 0);
 
         // Второй подписчик получает только события, но не чужой снимок.

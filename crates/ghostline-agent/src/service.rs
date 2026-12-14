@@ -542,19 +542,19 @@ impl Read for ControlPipeReader {
     }
 }
 
-/// Читает один управляющий кадр из байтового канала.
+/// Читает один управляющий кадр из байтового канала в переиспользуемый буфер.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+fn read_frame(reader: &mut impl Read, frame: &mut Vec<u8>) -> io::Result<()> {
+    frame.clear();
     let mut header_bytes = [0_u8; CONTROL_HEADER_LEN];
     reader.read_exact(&mut header_bytes)?;
     let header = ControlHeader::from_bytes(&header_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    let mut frame = header.to_bytes().to_vec();
+    frame.extend_from_slice(&header.to_bytes());
     let payload_len = header.payload_len as usize;
-    let mut payload = vec![0_u8; payload_len];
-    reader.read_exact(&mut payload)?;
-    frame.extend_from_slice(&payload);
-    Ok(frame)
+    frame.resize(CONTROL_HEADER_LEN + payload_len, 0);
+    reader.read_exact(&mut frame[CONTROL_HEADER_LEN..])?;
+    Ok(())
 }
 
 /// Обслуживает одно управляющее соединение.
@@ -566,7 +566,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     // читать: ответы ждут места (обратное давление), а события при переполнении
     // отбрасываются — состояние всегда можно получить через `QueryWorld`.
     const OUT_QUEUE: usize = 4096;
-    let (out_tx, out_rx) = mpsc::sync_channel::<(u32, ControlMessage)>(OUT_QUEUE);
+    let (out_tx, out_rx) = mpsc::sync_channel::<BusMessage>(OUT_QUEUE);
     let alive = Arc::new(AtomicBool::new(true));
     let mut reader = match pipe.try_clone() {
         Ok(pipe) => ControlPipeReader { pipe },
@@ -582,7 +582,19 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             let session_id = message.session_id();
             let kind = message.kind();
             let details = trace::control_fields(&message);
-            let Ok(frame) = message.with_error_code().encode_frame(0, seq) else {
+            // Сообщение лежит в `Arc`: при одном подписчике кадр кодируется
+            // без копирования, при нескольких копия нужна только для кадра с
+            // подставляемым кодом ошибки.
+            let encoded = match Arc::try_unwrap(message) {
+                Ok(owned) => owned.with_error_code().encode_frame(0, seq),
+                Err(shared) if shared.error_details().is_some() => shared
+                    .as_ref()
+                    .clone()
+                    .with_error_code()
+                    .encode_frame(0, seq),
+                Err(shared) => shared.encode_frame(0, seq),
+            };
+            let Ok(frame) = encoded else {
                 writer_trace.record(format_args!(
                     "event=control_write result=encode_error connection={subscriber} session={session_id} seq={seq} kind={kind:?}{details}"
                 ));
@@ -619,7 +631,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                     match forward_tx.try_send((seq, message)) {
                         Ok(()) => {}
                         Err(mpsc::TrySendError::Full((seq, message))) => {
-                            if matches!(message, ControlMessage::WorldSnapshot { .. }) {
+                            if matches!(&*message, ControlMessage::WorldSnapshot { .. }) {
                                 if forward_tx.send((seq, message)).is_err() {
                                     break;
                                 }
@@ -628,7 +640,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                                     session_id,
                                     revision,
                                     ..
-                                } = &message
+                                } = &*message
                                 {
                                     let entry = dropped.entry(*session_id).or_insert((0, 0));
                                     entry.0 += 1;
@@ -655,7 +667,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                             },
                         };
                         diag::log_message(&forward_log, session_id, &warning);
-                        let _ = forward_tx.try_send((0, warning));
+                        let _ = forward_tx.try_send((0, Arc::new(warning)));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -664,21 +676,21 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
         }
     });
 
+    let mut frame = Vec::new();
     loop {
-        let frame = match read_frame(&mut reader) {
-            Ok(frame) => frame,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => {
-                let reply = ControlMessage::Error {
-                    code: Status::InvalidRequest as u32,
-                    related_seq: 0,
-                    message: format!("кадр управления не прочитан: {error}"),
-                };
-                diag::log_message(&agent.config().log_dir, reply.session_id(), &reply);
-                let _ = out_tx.send((0, reply));
+        if let Err(error) = read_frame(&mut reader, &mut frame) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
                 break;
             }
-        };
+            let reply = ControlMessage::Error {
+                code: Status::InvalidRequest as u32,
+                related_seq: 0,
+                message: format!("кадр управления не прочитан: {error}"),
+            };
+            diag::log_message(&agent.config().log_dir, reply.session_id(), &reply);
+            let _ = out_tx.send((0, Arc::new(reply)));
+            break;
+        }
         let (header, message) = match ControlMessage::decode_frame(&frame) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -688,7 +700,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                     message: error.to_string(),
                 };
                 diag::log_message(&agent.config().log_dir, reply.session_id(), &reply);
-                let _ = out_tx.send((0, reply));
+                let _ = out_tx.send((0, Arc::new(reply)));
                 continue;
             }
         };
@@ -706,7 +718,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                 session_id => session_id,
             };
             diag::log_message(&agent.config().log_dir, scope, &reply);
-            if out_tx.send((header.seq, reply)).is_err() {
+            if out_tx.send((header.seq, Arc::new(reply))).is_err() {
                 break;
             }
         }
@@ -891,12 +903,13 @@ mod tests {
             client_flags: 0,
         };
         let frame = message.encode_frame(0, 3).expect("кадр");
+        let mut buffer = Vec::new();
         let mut reader = std::io::Cursor::new(frame.clone());
-        let parsed = read_frame(&mut reader).expect("кадр прочитан");
-        assert_eq!(parsed, frame);
+        read_frame(&mut reader, &mut buffer).expect("кадр прочитан");
+        assert_eq!(buffer, frame);
 
         let mut truncated = std::io::Cursor::new(frame[..frame.len() - 1].to_vec());
-        assert!(read_frame(&mut truncated).is_err());
+        assert!(read_frame(&mut truncated, &mut buffer).is_err());
     }
 
     #[test]

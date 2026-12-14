@@ -52,7 +52,7 @@ use ghostline_proto::{PKT_DECRYPTED, StreamKind};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 // ============================================================================
 // Lock-free ring buffer for OUT packet capture from body probes
@@ -141,6 +141,38 @@ fn out_packet_ring() -> &'static OutPacketRing {
 /// Background thread handle for OUT packet publishing.
 static OUT_PUBLISHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
+/// Мьютекс и условная переменная ожидания публикатора `OUT`.
+///
+/// Детур кладёт кадр в кольцо и под этим же мьютексом будит публикатор, а сам
+/// публикатор проверяет кольцо и засыпает под мьютексом. Общий порядок
+/// исключает потерянное пробуждение без активного ожидания: в простое поток
+/// спит, пока не появится кадр или не истечёт окно перепроверки заморозки.
+static OUT_WAKE_LOCK: Mutex<()> = Mutex::new(());
+static OUT_WAKE: Condvar = Condvar::new();
+
+/// Будит публикатор после постановки кадра в `OUT`-кольцо.
+fn notify_out_packet() {
+    // Poison не должен останавливать сессию: важнее доставить наблюдение.
+    let _guard = OUT_WAKE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    OUT_WAKE.notify_one();
+}
+
+/// Проверяет кадр и публикует его в направление `OUT`.
+fn publish_out_meta(meta: OutPacketMeta) {
+    if meta.buf_ptr.is_null() || meta.len < 2 || meta.len > 0xFFFF {
+        return;
+    }
+    let declared_len =
+        unsafe { u16::from_le_bytes([*meta.buf_ptr, *meta.buf_ptr.add(1)]) as usize };
+    if declared_len != meta.len as usize {
+        return;
+    }
+    let chunk = unsafe { std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize) };
+    publish_socket_chunk(Direction::Out, chunk, 0);
+}
+
 /// Потоки адаптера, которые [`ThreadFreezer`] обязан **не** усыплять.
 ///
 /// Заморозка патчей останавливает все прочие потоки `l2.exe`. Собственные
@@ -186,12 +218,25 @@ fn is_own_thread(tid: u32) -> bool {
 /// [`wait_while_frozen`] и пережидают окно патча.
 static FREEZE_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
+/// Сигнал снятия заморозки.
+///
+/// Собственные фоновые потоки ждут событие вместо спина 200 мкс: под
+/// заморозкой они не трогают кучу, а возобновляются сразу после снятия флага.
+static FREEZE_WAKE_LOCK: Mutex<()> = Mutex::new(());
+static FREEZE_WAKE: Condvar = Condvar::new();
+
 /// Пережидает окно заморозки потоков, не трогая кучу.
 ///
 /// Вызывать в начале каждой итерации собственного фонового цикла адаптера.
 pub fn wait_while_frozen() {
+    let mut guard = FREEZE_WAKE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     while FREEZE_ACTIVE.load(Ordering::SeqCst) != 0 {
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        let (next_guard, _) = FREEZE_WAKE
+            .wait_timeout(guard, std::time::Duration::from_millis(10))
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard = next_guard;
     }
 }
 
@@ -204,33 +249,24 @@ fn start_out_publisher() {
     let handle = std::thread::spawn(|| {
         register_own_thread();
         let ring = out_packet_ring();
-        let mut last_wake = std::time::Instant::now();
         loop {
             // Окно патча: не трогаем кучу, пока игровые потоки остановлены.
             wait_while_frozen();
-            // Drain available packets
+            // Опустошаем кольцо, пока есть кадры: детур только сигналит.
             while let Some(meta) = ring.pop() {
-                if !meta.buf_ptr.is_null() && meta.len > 0 && meta.len <= 0xFFFF {
-                    // Validate L2 packet
-                    if meta.len >= 2 {
-                        let declared_len = unsafe {
-                            u16::from_le_bytes([*meta.buf_ptr, *meta.buf_ptr.add(1)]) as usize
-                        };
-                        if declared_len == meta.len as usize {
-                            let chunk = unsafe {
-                                std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize)
-                            };
-                            publish_socket_chunk(Direction::Out, chunk, 0);
-                        }
-                    }
-                }
+                publish_out_meta(meta);
             }
-            // Sleep briefly to avoid busy-wait
-            std::thread::sleep(std::time::Duration::from_micros(200));
-            // Optional: wake up main thread periodically
-            if last_wake.elapsed() > std::time::Duration::from_millis(100) {
-                last_wake = std::time::Instant::now();
+            // Ожидание события вместо спина: детур будит нас при появлении
+            // кадра, тайм-аут перепроверяет окно заморозки.
+            let guard = OUT_WAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(meta) = ring.pop() {
+                drop(guard);
+                publish_out_meta(meta);
+                continue;
             }
+            let _ = OUT_WAKE.wait_timeout(guard, std::time::Duration::from_millis(100));
         }
     });
     *guard = Some(handle);
@@ -642,7 +678,9 @@ extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
                         tick_ms: crate::hook::debug_logger::now_ms(),
                     };
                     // Lock-free push (drop if full - acceptable for observation)
-                    out_packet_ring().try_push(meta);
+                    if out_packet_ring().try_push(meta) {
+                        notify_out_packet();
+                    }
                 }
             }
         }
@@ -6787,7 +6825,7 @@ fn read_bytes_at_addr(addr: u32, len: usize) -> Option<Vec<u8>> {
 /// хуков надо брать из исполняемой копии, а не из IAT.
 fn find_engine_images() -> Vec<u32> {
     let mut images = Vec::new();
-    let mut checked: Vec<usize> = Vec::new();
+    let mut checked: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut address = 0_usize;
     while address < USER_SPACE_END {
         let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
@@ -6807,8 +6845,7 @@ fn find_engine_images() -> Vec<u32> {
         // исполняемом регионе. `PAGE_*EXECUTE*` — это биты 0x10/0x20/0x40/0x80.
         let executable = info.state == MEM_COMMIT && (info.protect & 0xF0) != 0;
         let allocation_base = info.allocation_base;
-        if executable && !checked.contains(&allocation_base) {
-            checked.push(allocation_base);
+        if executable && checked.insert(allocation_base) {
             if image_size_at(allocation_base as u32) == Some(ENGINE_IMAGE_SIZE) {
                 images.push(allocation_base as u32);
             }
@@ -6831,7 +6868,7 @@ fn find_engine_images() -> Vec<u32> {
 /// регионов; для каждой проверяется PE32 и наличие маркера.
 fn find_engine_image_by_export(marker: &str) -> Option<u32> {
     let mut address = 0_usize;
-    let mut checked: Vec<usize> = Vec::new();
+    let mut checked: std::collections::HashSet<usize> = std::collections::HashSet::new();
     while address < USER_SPACE_END {
         let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
         let written = unsafe {
@@ -6847,8 +6884,7 @@ fn find_engine_image_by_export(marker: &str) -> Option<u32> {
         let size = info.region_size.max(0x1000);
         let executable = info.state == MEM_COMMIT && (info.protect & 0xF0) != 0;
         let allocation_base = info.allocation_base;
-        if executable && !checked.contains(&allocation_base) {
-            checked.push(allocation_base);
+        if executable && checked.insert(allocation_base) {
             let base = allocation_base as u32;
             if image_size_at(base).is_some() {
                 let image = ProcessImage { base };
@@ -8641,6 +8677,12 @@ impl Drop for ThreadFreezer {
         }
         // Потоки снова исполняются — снимаем флаг и только теперь логируем.
         FREEZE_ACTIVE.store(0, Ordering::SeqCst);
+        {
+            let _guard = FREEZE_WAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            FREEZE_WAKE.notify_all();
+        }
         if !self.errors.is_empty() {
             let lines = std::mem::take(&mut self.errors);
             for line in &lines {
