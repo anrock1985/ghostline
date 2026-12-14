@@ -1159,7 +1159,17 @@ fn run_decrypt_report(dump_path: &Path, logs_dir: &Path, logger: &mut Logger) {
                 known.len()
             ));
             for (label, bodies) in [("IN", &bodies_in), ("OUT", &bodies_out)] {
-                match ghostline_proto::l2crypt::recover_stream_state(bodies, &known) {
+                let started = Instant::now();
+                let recovered = ghostline_proto::l2crypt::recover_stream_state(bodies, &known);
+                let elapsed_ms = started.elapsed().as_millis();
+                logger.info(&format!(
+                    "  {label}: перебор завершён за {elapsed_ms} мс (тел {}, параллельных потоков {})",
+                    bodies.len(),
+                    std::thread::available_parallelism()
+                        .map(|count| count.get())
+                        .unwrap_or(1)
+                ));
+                match recovered {
                     Some(state) => {
                         logger.info(&format!(
                             "  {label}: состояние найдено; статический ключ={}, счётчик на начале потока={}",

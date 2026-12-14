@@ -157,18 +157,22 @@ fn notify_out_packet() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     OUT_WAKE.notify_one();
+    debug().record_out_signal();
 }
 
 /// Проверяет кадр и публикует его в направление `OUT`.
 fn publish_out_meta(meta: OutPacketMeta) {
     if meta.buf_ptr.is_null() || meta.len < 2 || meta.len > 0xFFFF {
+        debug().record_out_publish(false);
         return;
     }
     let declared_len =
         unsafe { u16::from_le_bytes([*meta.buf_ptr, *meta.buf_ptr.add(1)]) as usize };
     if declared_len != meta.len as usize {
+        debug().record_out_publish(false);
         return;
     }
+    debug().record_out_publish(true);
     let chunk = unsafe { std::slice::from_raw_parts(meta.buf_ptr, meta.len as usize) };
     publish_socket_chunk(Direction::Out, chunk, 0);
 }
@@ -232,6 +236,9 @@ pub fn wait_while_frozen() {
     let mut guard = FREEZE_WAKE_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
+    if FREEZE_ACTIVE.load(Ordering::SeqCst) != 0 {
+        debug().record_freeze_wait();
+    }
     while FREEZE_ACTIVE.load(Ordering::SeqCst) != 0 {
         let (next_guard, _) = FREEZE_WAKE
             .wait_timeout(guard, std::time::Duration::from_millis(10))
@@ -254,19 +261,25 @@ fn start_out_publisher() {
             wait_while_frozen();
             // Опустошаем кольцо, пока есть кадры: детур только сигналит.
             while let Some(meta) = ring.pop() {
+                debug().record_out_drain();
                 publish_out_meta(meta);
             }
             // Ожидание события вместо спина: детур будит нас при появлении
-            // кадра, тайм-аут перепроверяет окно заморозки.
+            // кадра. Сигнал под общим мьютексом не теряется; заморозку
+            // проверяет следующая итерация после пробуждения.
             let guard = OUT_WAKE_LOCK
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if let Some(meta) = ring.pop() {
+                debug().record_out_drain();
                 drop(guard);
                 publish_out_meta(meta);
                 continue;
             }
-            let _ = OUT_WAKE.wait_timeout(guard, std::time::Duration::from_millis(100));
+            debug().record_out_idle_wait();
+            let _guard = OUT_WAKE
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
         }
     });
     *guard = Some(handle);
@@ -678,7 +691,9 @@ extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
                         tick_ms: crate::hook::debug_logger::now_ms(),
                     };
                     // Lock-free push (drop if full - acceptable for observation)
-                    if out_packet_ring().try_push(meta) {
+                    let pushed = out_packet_ring().try_push(meta);
+                    debug().record_out_push(pushed);
+                    if pushed {
                         notify_out_packet();
                     }
                 }

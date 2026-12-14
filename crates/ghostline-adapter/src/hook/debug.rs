@@ -187,6 +187,20 @@ pub struct Counters {
     pub send_published: AtomicU64,
     /// Сколько исходящих наблюдений потеряно.
     pub send_lost: AtomicU64,
+    /// Публикатор `OUT`: успешные постановки в кольцо и отказы при заполнении.
+    pub out_pushed: AtomicU64,
+    pub out_ring_full: AtomicU64,
+    /// Сколько раз детур сигналил публикатору о новом кадре.
+    pub out_signals: AtomicU64,
+    /// Сколько записей публикатор извлёк из кольца.
+    pub out_drained: AtomicU64,
+    /// Сколько записей опубликовано и сколько отброшено как некорректные.
+    pub out_published: AtomicU64,
+    pub out_invalid: AtomicU64,
+    /// Сколько раз публикатор ушёл в ожидание события (простой без спина).
+    pub out_idle_waits: AtomicU64,
+    /// Сколько раз фоновый поток пережидал окно заморозки потоков.
+    pub freeze_waits: AtomicU64,
     /// Сколько раз сработал GameCrypt-дешифр (открытые IN-пакеты).
     pub gamecrypt_decrypt_hits: AtomicU64,
     /// Сколько раз сработал GameCrypt-шифр (открытые OUT-пакеты).
@@ -547,6 +561,44 @@ impl DebugState {
         };
     }
 
+    /// Учитывает постановку кадра в кольцо публикатора `OUT`.
+    pub fn record_out_push(&self, pushed: bool) {
+        if pushed {
+            self.counters.out_pushed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.out_ring_full.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Учитывает сигнал публикатору `OUT`.
+    pub fn record_out_signal(&self) {
+        self.counters.out_signals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает извлечение записи публикатором `OUT`.
+    pub fn record_out_drain(&self) {
+        self.counters.out_drained.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает публикацию записи `OUT` и отбраковку некорректной.
+    pub fn record_out_publish(&self, valid: bool) {
+        if valid {
+            self.counters.out_published.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.out_invalid.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Учитывает уход публикатора `OUT` в ожидание события.
+    pub fn record_out_idle_wait(&self) {
+        self.counters.out_idle_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает ожидание снятия заморозки потоков.
+    pub fn record_freeze_wait(&self) {
+        self.counters.freeze_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Учитывает результат нарезки потока: сколько целых пакетов и была ли
     /// рассинхронизация.
     pub fn record_assembled(&self, packets: usize, resynced: bool) {
@@ -858,6 +910,19 @@ impl DebugState {
         out.push_str(&format!(
             "published: IN={recv_published} lost={recv_lost} OUT={send_published} lost={send_lost}\n"
         ));
+        let out_pushed = self.counters.out_pushed.load(Ordering::Relaxed);
+        let out_ring_full = self.counters.out_ring_full.load(Ordering::Relaxed);
+        let out_signals = self.counters.out_signals.load(Ordering::Relaxed);
+        let out_drained = self.counters.out_drained.load(Ordering::Relaxed);
+        let out_published = self.counters.out_published.load(Ordering::Relaxed);
+        let out_invalid = self.counters.out_invalid.load(Ordering::Relaxed);
+        let out_idle_waits = self.counters.out_idle_waits.load(Ordering::Relaxed);
+        let freeze_waits = self.counters.freeze_waits.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "out publisher: pushed={out_pushed} ring_full={out_ring_full} signals={out_signals} \
+             drained={out_drained} published={out_published} invalid={out_invalid} \
+             idle_waits={out_idle_waits} freeze_waits={freeze_waits}\n"
+        ));
         let gc_dec = self.counters.gamecrypt_decrypt_hits.load(Ordering::Relaxed);
         let gc_enc = self.counters.gamecrypt_encrypt_hits.load(Ordering::Relaxed);
         out.push_str(&format!(
@@ -1154,6 +1219,28 @@ mod tests {
         assert!(
             replaced.contains("+7c -> ДРУГОЙ адрес: живая таблица подменена"),
             "чужой адрес должен распознаваться: {replaced}"
+        );
+    }
+
+    #[test]
+    fn out_publisher_counters_appear_in_snapshot() {
+        let state = DebugState::new();
+        state.record_out_push(true);
+        state.record_out_push(false);
+        state.record_out_signal();
+        state.record_out_drain();
+        state.record_out_publish(true);
+        state.record_out_publish(false);
+        state.record_out_idle_wait();
+        state.record_freeze_wait();
+
+        let snapshot = state.snapshot();
+        assert!(
+            snapshot.contains(
+                "out publisher: pushed=1 ring_full=1 signals=1 drained=1 published=1 \
+                 invalid=1 idle_waits=1 freeze_waits=1"
+            ),
+            "счётчики публикатора: {snapshot}"
         );
     }
 

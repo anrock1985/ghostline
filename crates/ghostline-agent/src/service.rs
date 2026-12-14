@@ -22,7 +22,9 @@ use ghostline_proto::control::{
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+#[cfg(not(windows))]
+use std::io::Write;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -475,21 +477,89 @@ impl Agent {
 
 /// Пауза между проверками доступных байтов канала.
 ///
-/// Синхронные чтение и запись одного файлового объекта в Windows
-/// сериализуются: `ReadFile`, ожидающий следующий запрос, блокирует
-/// `WriteFile` с ответом. Поэтому читатель не держит ожидающее чтение, а
-/// спрашивает, сколько байтов уже пришло. Задержка ограничивает отзывчивость
-/// ответа и не влияет на корректность.
+/// Флаг асинхронного ввода-вывода именованного канала.
 #[cfg(windows)]
-const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0;
+#[cfg(windows)]
+const ERROR_IO_PENDING: i32 = 997;
+#[cfg(windows)]
+const ERROR_OPERATION_ABORTED: i32 = 995;
+#[cfg(windows)]
+const ERROR_PIPE_CONNECTED: i32 = 535;
+#[cfg(windows)]
+const ERROR_BROKEN_PIPE: i32 = 109;
+#[cfg(windows)]
+const ERROR_NO_DATA: i32 = 232;
+#[cfg(windows)]
+const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
 
-/// Читающее представление управляющего канала без ожидающего чтения.
+/// Канал закрыт или ещё не подключён: для читателя это конец потока.
+#[cfg(windows)]
+fn pipe_closed(error: i32) -> bool {
+    matches!(
+        error,
+        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED | ERROR_OPERATION_ABORTED
+    )
+}
+
+/// Читающее представление управляющего канала.
 ///
-/// На Windows [`Read`] сначала проверяет `PeekNamedPipe` и читает только
-/// доступные байты. На остальных платформах управляющий канал недоступен, и
-/// поведение остаётся обычным.
+/// Канал открыт с `FILE_FLAG_OVERLAPPED`: чтение ждёт событие завершения, а не
+/// опрашивает `PeekNamedPipe`. Ожидающее чтение больше не блокирует запись
+/// ответа, поэтому пауза 5 мс и опрос не нужны.
 struct ControlPipeReader {
     pipe: std::fs::File,
+    #[cfg(windows)]
+    event: winapi::um::winnt::HANDLE,
+    /// Счётчики для диагностики асинхронного пути.
+    reads: u64,
+    waits: u64,
+    bytes: u64,
+    errors: u64,
+}
+
+impl ControlPipeReader {
+    fn new(pipe: std::fs::File) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use winapi::um::synchapi::CreateEventW;
+            let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                pipe,
+                event,
+                reads: 0,
+                waits: 0,
+                bytes: 0,
+                errors: 0,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                pipe,
+                reads: 0,
+                waits: 0,
+                bytes: 0,
+                errors: 0,
+            })
+        }
+    }
+
+    fn stats(&self) -> (u64, u64, u64, u64) {
+        (self.reads, self.waits, self.bytes, self.errors)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ControlPipeReader {
+    fn drop(&mut self) {
+        unsafe { winapi::um::handleapi::CloseHandle(self.event) };
+    }
 }
 
 impl Read for ControlPipeReader {
@@ -499,46 +569,209 @@ impl Read for ControlPipeReader {
         }
         #[cfg(not(windows))]
         {
-            return self.pipe.read(buffer);
+            self.pipe.read(buffer)
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
-            use winapi::um::namedpipeapi::PeekNamedPipe;
+            use winapi::um::errhandlingapi::GetLastError;
+            use winapi::um::fileapi::ReadFile;
+            use winapi::um::ioapiset::GetOverlappedResult;
+            use winapi::um::minwinbase::OVERLAPPED;
+            use winapi::um::synchapi::{ResetEvent, WaitForSingleObject};
+            use winapi::um::winbase::INFINITE;
             use winapi::um::winnt::HANDLE;
 
-            /// Канал закрыт или ещё не подключён: для читателя это конец.
-            const ERROR_BROKEN_PIPE: i32 = 109;
-            const ERROR_NO_DATA: i32 = 232;
-            const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+            let handle = self.pipe.as_raw_handle() as HANDLE;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = self.event;
+            unsafe { ResetEvent(self.event) };
+            let mut transferred = 0_u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buffer.as_mut_ptr() as *mut winapi::ctypes::c_void,
+                    buffer.len().min(u32::MAX as usize) as u32,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                self.reads += 1;
+                self.bytes += u64::from(transferred);
+                return Ok(transferred as usize);
+            }
+            let error = unsafe { GetLastError() } as i32;
+            if pipe_closed(error) {
+                return Ok(0);
+            }
+            if error != ERROR_IO_PENDING {
+                self.errors += 1;
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            self.waits += 1;
+            let wait = unsafe { WaitForSingleObject(self.event, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                self.errors += 1;
+                return Err(io::Error::last_os_error());
+            }
+            let done = unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) };
+            if done == 0 {
+                let error = unsafe { GetLastError() } as i32;
+                if pipe_closed(error) {
+                    return Ok(0);
+                }
+                self.errors += 1;
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            self.reads += 1;
+            self.bytes += u64::from(transferred);
+            Ok(transferred as usize)
+        }
+    }
+}
 
-            loop {
-                let mut available = 0_u32;
+/// Пишущее представление управляющего канала.
+///
+/// На Windows каждая запись тоже идёт через `OVERLAPPED` и собственное событие:
+/// синхронный `WriteFile` на handle с `FILE_FLAG_OVERLAPPED` недопустим.
+struct ControlPipeWriter {
+    pipe: std::fs::File,
+    #[cfg(windows)]
+    event: winapi::um::winnt::HANDLE,
+    writes: u64,
+    waits: u64,
+    bytes: u64,
+    errors: u64,
+}
+
+// Событие и handle принадлежат потоку записи; передача структуры в этот поток
+// безопасна.
+#[cfg(windows)]
+unsafe impl Send for ControlPipeWriter {}
+
+impl ControlPipeWriter {
+    fn new(pipe: std::fs::File) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use winapi::um::synchapi::CreateEventW;
+            let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                pipe,
+                event,
+                writes: 0,
+                waits: 0,
+                bytes: 0,
+                errors: 0,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                pipe,
+                writes: 0,
+                waits: 0,
+                bytes: 0,
+                errors: 0,
+            })
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            self.pipe.write_all(bytes)?;
+            self.writes += 1;
+            self.bytes += bytes.len() as u64;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use winapi::um::errhandlingapi::GetLastError;
+            use winapi::um::fileapi::WriteFile;
+            use winapi::um::ioapiset::GetOverlappedResult;
+            use winapi::um::minwinbase::OVERLAPPED;
+            use winapi::um::synchapi::{ResetEvent, WaitForSingleObject};
+            use winapi::um::winbase::INFINITE;
+            use winapi::um::winnt::HANDLE;
+
+            let handle = self.pipe.as_raw_handle() as HANDLE;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let len = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+                let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+                overlapped.hEvent = self.event;
+                unsafe { ResetEvent(self.event) };
+                let mut written = 0_u32;
                 let ok = unsafe {
-                    PeekNamedPipe(
-                        self.pipe.as_raw_handle() as HANDLE,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                        &mut available,
-                        std::ptr::null_mut(),
+                    WriteFile(
+                        handle,
+                        bytes.as_ptr().add(offset) as *const winapi::ctypes::c_void,
+                        len,
+                        &mut written,
+                        &mut overlapped,
                     )
                 };
                 if ok == 0 {
-                    let error = io::Error::last_os_error();
-                    let closed = matches!(
-                        error.raw_os_error(),
-                        Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
-                    );
-                    return if closed { Ok(0) } else { Err(error) };
+                    let error = unsafe { GetLastError() } as i32;
+                    if error != ERROR_IO_PENDING {
+                        self.errors += 1;
+                        return Err(io::Error::from_raw_os_error(error));
+                    }
+                    self.waits += 1;
+                    let wait = unsafe { WaitForSingleObject(self.event, INFINITE) };
+                    if wait != WAIT_OBJECT_0 {
+                        self.errors += 1;
+                        return Err(io::Error::last_os_error());
+                    }
+                    let done =
+                        unsafe { GetOverlappedResult(handle, &mut overlapped, &mut written, 0) };
+                    if done == 0 {
+                        self.errors += 1;
+                        return Err(io::Error::last_os_error());
+                    }
                 }
-                if available > 0 {
-                    let want = buffer.len().min(available as usize);
-                    return self.pipe.read(&mut buffer[..want]);
+                if written == 0 {
+                    self.errors += 1;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "канал не принял ни байта",
+                    ));
                 }
-                std::thread::sleep(PIPE_POLL_INTERVAL);
+                offset += written as usize;
+                self.writes += 1;
+                self.bytes += u64::from(written);
             }
+            Ok(())
         }
+    }
+
+    fn stats(&self) -> (u64, u64, u64, u64) {
+        (self.writes, self.waits, self.bytes, self.errors)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            self.pipe.flush()
+        }
+        #[cfg(windows)]
+        {
+            // Перекрытая запись завершается до возврата из `write_all`; буфер
+            // ОС отдельного сброса не требует.
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ControlPipeWriter {
+    fn drop(&mut self) {
+        unsafe { winapi::um::handleapi::CloseHandle(self.event) };
     }
 }
 
@@ -568,15 +801,18 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
     const OUT_QUEUE: usize = 4096;
     let (out_tx, out_rx) = mpsc::sync_channel::<BusMessage>(OUT_QUEUE);
     let alive = Arc::new(AtomicBool::new(true));
-    let mut reader = match pipe.try_clone() {
-        Ok(pipe) => ControlPipeReader { pipe },
+    let mut reader = match pipe.try_clone().and_then(ControlPipeReader::new) {
+        Ok(reader) => reader,
         Err(_) => return,
     };
 
     let (subscriber, events) = agent.subscribe();
     let writer_alive = alive.clone();
     let writer_trace = agent.trace.clone();
-    let mut writer_pipe = pipe;
+    let mut writer_pipe = match ControlPipeWriter::new(pipe) {
+        Ok(writer) => writer,
+        Err(_) => return,
+    };
     std::thread::spawn(move || {
         while let Ok((seq, message)) = out_rx.recv() {
             let session_id = message.session_id();
@@ -611,6 +847,10 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             ));
             let _ = writer_pipe.flush();
         }
+        let (writes, waits, bytes, errors) = writer_pipe.stats();
+        writer_trace.record(format_args!(
+            "event=control_pipe_write_summary connection={subscriber} writes={writes} waits={waits} bytes={bytes} errors={errors}"
+        ));
         writer_alive.store(false, Ordering::Relaxed);
     });
 
@@ -724,6 +964,10 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
         }
     }
 
+    let (reads, waits, bytes, errors) = reader.stats();
+    agent.trace.record(format_args!(
+        "event=control_pipe_read_summary connection={subscriber} reads={reads} waits={waits} bytes={bytes} errors={errors}"
+    ));
     agent.bus.unsubscribe(subscriber);
     agent.trace.record(format_args!(
         "event=control_disconnected connection={subscriber}"
@@ -810,22 +1054,69 @@ fn dispatch(
 /// Запускает управляющий сервер и не возвращает управление.
 #[cfg(windows)]
 pub fn serve(agent: Arc<Agent>) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use winapi::um::namedpipeapi::ConnectNamedPipe;
-    const ERROR_PIPE_CONNECTED: u32 = 535;
-
     loop {
         let pipe = create_control_pipe(&agent.config().pipe_name)?;
-        let connected =
-            unsafe { ConnectNamedPipe(pipe.as_raw_handle() as _, std::ptr::null_mut()) };
-        if connected == 0
-            && unsafe { winapi::um::errhandlingapi::GetLastError() } != ERROR_PIPE_CONNECTED
-        {
+        if let Err(_error) = connect_control_pipe(&pipe) {
+            // Отказ подключения не фатален: канал закрывается и создаётся
+            // заново. Пауза исключает активный цикл при постоянной ошибке.
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         let agent = agent.clone();
         std::thread::spawn(move || handle_connection(agent, pipe));
     }
+}
+
+/// Ожидает подключение к каналу через `OVERLAPPED`.
+///
+/// Соединение серверного конца должно быть асинхронным: канал создан с
+/// `FILE_FLAG_OVERLAPPED`, а блокирующий вызов на таком handle запрещён.
+#[cfg(windows)]
+fn connect_control_pipe(pipe: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::ioapiset::GetOverlappedResult;
+    use winapi::um::minwinbase::OVERLAPPED;
+    use winapi::um::namedpipeapi::ConnectNamedPipe;
+    use winapi::um::synchapi::{CreateEventW, WaitForSingleObject};
+    use winapi::um::winbase::INFINITE;
+    use winapi::um::winnt::HANDLE;
+
+    let handle = pipe.as_raw_handle() as HANDLE;
+    let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event;
+    let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
+    let result = if ok != 0 {
+        Ok(())
+    } else {
+        let error = unsafe { GetLastError() } as i32;
+        if error == ERROR_PIPE_CONNECTED {
+            Ok(())
+        } else if error == ERROR_IO_PENDING {
+            let wait = unsafe { WaitForSingleObject(event, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                Err(io::Error::last_os_error())
+            } else {
+                let mut transferred = 0_u32;
+                let done =
+                    unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) };
+                if done != 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+        } else {
+            Err(io::Error::from_raw_os_error(error))
+        }
+    };
+    unsafe { CloseHandle(event) };
+    result
 }
 
 #[cfg(not(windows))]
@@ -875,7 +1166,7 @@ fn create_control_pipe(name: &str) -> io::Result<std::fs::File> {
     let handle = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,

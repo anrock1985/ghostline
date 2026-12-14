@@ -28,7 +28,48 @@ mod win {
     const PIPE_WAIT: u32 = 0;
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
-    const ERROR_NO_DATA: u32 = 232;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_IO_PENDING: u32 = 997;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    /// `OVERLAPPED` в раскладке Win32: одинакова для x86 и x64.
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PIPE_READS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_READ_WAITS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_READ_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_WRITES: AtomicU64 = AtomicU64::new(0);
+    static PIPE_WRITE_WAITS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+    static PIPE_CONNECT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+    fn pipe_snapshot() -> String {
+        format!(
+            "reads={} read_waits={} timeouts={} read_errors={} writes={} write_waits={} \
+             write_errors={} connect_waits={}",
+            PIPE_READS.load(Ordering::Relaxed),
+            PIPE_READ_WAITS.load(Ordering::Relaxed),
+            PIPE_READ_TIMEOUTS.load(Ordering::Relaxed),
+            PIPE_READ_ERRORS.load(Ordering::Relaxed),
+            PIPE_WRITES.load(Ordering::Relaxed),
+            PIPE_WRITE_WAITS.load(Ordering::Relaxed),
+            PIPE_WRITE_ERRORS.load(Ordering::Relaxed),
+            PIPE_CONNECT_WAITS.load(Ordering::Relaxed)
+        )
+    }
 
     // Security constants
     const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
@@ -61,14 +102,21 @@ mod win {
             bytes_read: *mut u32,
             overlapped: *mut c_void,
         ) -> i32;
-        fn PeekNamedPipe(
-            pipe: isize,
-            buffer: *mut c_void,
-            buffer_size: u32,
-            bytes_read: *mut u32,
-            total_bytes_available: *mut u32,
-            bytes_left_this_message: *mut u32,
+        fn CreateEventW(
+            event_attributes: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> isize;
+        fn ResetEvent(event: isize) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn GetOverlappedResult(
+            file: isize,
+            overlapped: *mut Overlapped,
+            transferred: *mut u32,
+            wait: i32,
         ) -> i32;
+        fn CancelIoEx(file: isize, overlapped: *mut Overlapped) -> i32;
         fn WriteFile(
             file: isize,
             buffer: *const u8,
@@ -257,17 +305,115 @@ mod win {
         let Ok(bytes) = msg.encode_frame(0, seq) else {
             return false;
         };
+        write_all_overlapped(pipe, &bytes)
+    }
+
+    /// Пишет весь буфер через `OVERLAPPED` и собственное событие.
+    ///
+    /// Канал создан с `FILE_FLAG_OVERLAPPED`, поэтому синхронный `WriteFile`
+    /// на нём недопустим. Запись идёт из потока канала, а не из детура, и не
+    /// блокирует игровые потоки; ожидающее чтение при этом остаётся активным.
+    fn write_all_overlapped(pipe: isize, bytes: &[u8]) -> bool {
+        let event = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        if event == 0 {
+            PIPE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+        overlapped.h_event = event;
+        unsafe { ResetEvent(event) };
         let mut written = 0_u32;
-        let ok = unsafe {
+        let rc = unsafe {
             WriteFile(
                 pipe,
                 bytes.as_ptr(),
-                bytes.len() as u32,
+                bytes.len().min(u32::MAX as usize) as u32,
                 &mut written,
-                null_mut(),
+                &mut overlapped as *mut Overlapped as *mut c_void,
             )
         };
-        ok != 0 && written as usize == bytes.len()
+        let mut ok = rc != 0;
+        if !ok {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                PIPE_WRITE_WAITS.fetch_add(1, Ordering::Relaxed);
+                if unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                    ok =
+                        unsafe { GetOverlappedResult(pipe, &mut overlapped, &mut written, 0) } != 0;
+                }
+            }
+        }
+        unsafe { CloseHandle(event) };
+        // Канал в режиме сообщений: частичная запись разорвала бы кадр,
+        // поэтому успех — только полная длина.
+        if ok && written as usize == bytes.len() {
+            PIPE_WRITES.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            PIPE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Ожидает подключение к каналу через `OVERLAPPED`.
+    fn connect_pipe(pipe: isize) -> bool {
+        let event = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        if event == 0 {
+            return false;
+        }
+        let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+        overlapped.h_event = event;
+        let rc =
+            unsafe { ConnectNamedPipe(pipe, &mut overlapped as *mut Overlapped as *mut c_void) };
+        let mut ok = rc != 0;
+        if !ok {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_CONNECTED {
+                ok = true;
+            } else if err == ERROR_IO_PENDING {
+                PIPE_CONNECT_WAITS.fetch_add(1, Ordering::Relaxed);
+                if unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                    let mut transferred = 0_u32;
+                    ok = unsafe { GetOverlappedResult(pipe, &mut overlapped, &mut transferred, 0) }
+                        != 0;
+                }
+            }
+        }
+        unsafe { CloseHandle(event) };
+        ok
+    }
+
+    enum ReadStart {
+        Pending,
+        Ready(u32),
+        Failed(u32),
+    }
+
+    /// Ставит асинхронное чтение очередного кадра.
+    fn post_read(pipe: isize, buf: &mut [u8], overlapped: &mut Overlapped) -> ReadStart {
+        unsafe { ResetEvent(overlapped.h_event) };
+        let mut read = 0_u32;
+        let rc = unsafe {
+            ReadFile(
+                pipe,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                overlapped as *mut Overlapped as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            PIPE_READS.fetch_add(1, Ordering::Relaxed);
+            return ReadStart::Ready(read);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            PIPE_READ_WAITS.fetch_add(1, Ordering::Relaxed);
+            ReadStart::Pending
+        } else {
+            PIPE_READ_ERRORS.fetch_add(1, Ordering::Relaxed);
+            ReadStart::Failed(err)
+        }
     }
 
     struct SessionState {
@@ -326,7 +472,7 @@ mod win {
         let pipe = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 1,
                 MAX_FRAME_LEN as u32,
@@ -425,6 +571,17 @@ mod win {
 
             let mut connected = false;
             let mut buf = vec![0_u8; MAX_FRAME_LEN];
+            // Событие завершения асинхронного чтения. Канал создан с
+            // `FILE_FLAG_OVERLAPPED`, поэтому читатель не опрашивает
+            // `PeekNamedPipe` и не блокирует запись ответа.
+            let read_event = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+            if read_event == 0 {
+                log_line("serve: CreateEventW failed; channel loop stopped");
+                return;
+            }
+            let mut read_overlapped: Overlapped = unsafe { std::mem::zeroed() };
+            read_overlapped.h_event = read_event;
+            let mut read_pending = false;
 
             loop {
                 // Окно патча хуков: собственный поток адаптера не должен
@@ -438,6 +595,7 @@ mod win {
                 if state.stop_requested {
                     log_line("stop: completing current session and shutting down");
                     if connected {
+                        cancel_pending_read(pipe, &mut read_overlapped, &mut read_pending);
                         end_session(&mut state, "stop_requested");
                         unsafe { DisconnectNamedPipe(pipe) };
                         connected = false;
@@ -459,11 +617,9 @@ mod win {
                 }
 
                 if !connected {
-                    let rc = unsafe { ConnectNamedPipe(pipe, null_mut()) };
-                    let err = unsafe { GetLastError() };
-                    log_line(&format!("ConnectNamedPipe rc={} err={}", rc, err));
-                    if rc != 0 || err == ERROR_PIPE_CONNECTED {
+                    if connect_pipe(pipe) {
                         connected = true;
+                        read_pending = false;
                         state.generation = state.generation.wrapping_add(1);
                         let tick = unsafe { GetTickCount64() } as u32;
                         state.session_id = (pid.rotate_left(7) ^ tick ^ state.generation).max(1);
@@ -487,8 +643,43 @@ mod win {
                     } else {
                         // Не подключено или ошибка ожидания — короткая пауза и повтор.
                         thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
-                    continue;
+                }
+
+                // Асинхронное чтение: один кадр на операцию. Пока запрос не
+                // пришёл, поток публикует наблюдения и ждёт событие чтения.
+                if !read_pending {
+                    match post_read(pipe, &mut buf, &mut read_overlapped) {
+                        ReadStart::Pending => read_pending = true,
+                        ReadStart::Ready(0) => {
+                            end_session(&mut state, "read_eof");
+                            unsafe { DisconnectNamedPipe(pipe) };
+                            connected = false;
+                            continue;
+                        }
+                        ReadStart::Ready(read) => {
+                            if !handle_read_frame(
+                                pipe,
+                                pid,
+                                hwnd,
+                                &mut state,
+                                &buf[..read as usize],
+                            ) {
+                                end_session(&mut state, "write_failed");
+                                cancel_pending_read(pipe, &mut read_overlapped, &mut read_pending);
+                                unsafe { DisconnectNamedPipe(pipe) };
+                                connected = false;
+                            }
+                            continue;
+                        }
+                        ReadStart::Failed(err) => {
+                            end_session(&mut state, &format!("read_err={err}"));
+                            unsafe { DisconnectNamedPipe(pipe) };
+                            connected = false;
+                            continue;
+                        }
+                    }
                 }
 
                 // Publish window state changes on the active connection.
@@ -505,6 +696,7 @@ mod win {
                     };
                     if !write_frame(pipe, &evt, state.event_seq) {
                         end_session(&mut state, "write_failed");
+                        cancel_pending_read(pipe, &mut read_overlapped, &mut read_pending);
                         unsafe { DisconnectNamedPipe(pipe) };
                         connected = false;
                         continue;
@@ -514,94 +706,111 @@ mod win {
                 // Публикация накопленных наблюдений движка (PacketIn/PacketOut).
                 if !publish_observed(pipe, &mut state) {
                     end_session(&mut state, "write_failed");
+                    cancel_pending_read(pipe, &mut read_overlapped, &mut read_pending);
                     unsafe { DisconnectNamedPipe(pipe) };
                     connected = false;
                     continue;
                 }
 
-                // Non-blocking read of incoming request frames.
-                //
-                // Канал открыт в `PIPE_WAIT`: `ReadFile` блокируется до
-                // сообщения потребителя, и накопленные наблюдения ждали бы
-                // ближайшего `Ping` (до 1 с). Сначала проверяем наличие данных,
-                // поэтому цикл публикует кадры каждые 5 мс и не зависит от
-                // частоты сообщений потребителя.
-                let mut available = 0_u32;
-                let peeked = unsafe {
-                    PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut available, null_mut())
-                };
-                if peeked == 0 {
-                    let err = unsafe { GetLastError() };
-                    end_session(&mut state, &format!("peek_err={err}"));
-                    unsafe { DisconnectNamedPipe(pipe) };
-                    connected = false;
-                    continue;
-                }
-                if available == 0 {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                let mut read = 0_u32;
-                let ok = unsafe {
-                    ReadFile(
-                        pipe,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut read,
-                        null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_NO_DATA {
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    // EOF или ошибка чтения — единое завершение сеанса. Причину
-                    // фиксирует probe; адаптер называет только транспортный исход
-                    // (шаг 5.1 плана 12), без прежней безусловной приписки.
-                    end_session(&mut state, &format!("read_err={err}"));
-                    unsafe { DisconnectNamedPipe(pipe) };
-                    connected = false;
-                    continue;
-                }
-
-                let frame_slice = &buf[..read as usize];
-                match Message::decode_frame(frame_slice) {
-                    Ok((header, msg)) => {
-                        // Кадр `Hello` открывает сессию потребителя: сразу после
-                        // `HelloAck` сообщаем текущую стадию, чтобы потребитель
-                        // не ждал первого пакета (`S2-IF-03`). Для нового
-                        // процесса это `Disconnected`, после переподключения —
-                        // фактическая стадия игрового соединения.
-                        let announce_phase = msg.kind() == FrameKind::Hello;
-                        if !handle_message(pipe, pid, hwnd, &mut state, header, msg) {
+                // Ждём завершение асинхронного чтения. Пауза 5 мс — это
+                // cadence публикации наблюдений и проверки окна, а не опрос
+                // канала: запрос обрабатывается сразу по событию чтения.
+                if read_pending {
+                    let wait = unsafe { WaitForSingleObject(read_event, 5) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut read = 0_u32;
+                        let done = unsafe {
+                            GetOverlappedResult(pipe, &mut read_overlapped, &mut read, 0)
+                        };
+                        read_pending = false;
+                        if done == 0 {
+                            let err = unsafe { GetLastError() };
+                            end_session(&mut state, &format!("read_err={err}"));
+                            unsafe { DisconnectNamedPipe(pipe) };
+                            connected = false;
+                        } else if read == 0 {
+                            end_session(&mut state, "read_eof");
+                            unsafe { DisconnectNamedPipe(pipe) };
+                            connected = false;
+                        } else if !handle_read_frame(
+                            pipe,
+                            pid,
+                            hwnd,
+                            &mut state,
+                            &buf[..read as usize],
+                        ) {
                             end_session(&mut state, "write_failed");
                             unsafe { DisconnectNamedPipe(pipe) };
                             connected = false;
-                        } else if announce_phase {
-                            state.event_seq = state.event_seq.wrapping_add(1);
-                            let event = Message::SessionState {
-                                tick_ms: unsafe { GetTickCount64() },
-                                state: state.tracker.phase(),
-                                reason_code: 0,
-                            };
-                            if !write_frame(pipe, &event, state.event_seq) {
-                                end_session(&mut state, "write_failed");
-                                unsafe { DisconnectNamedPipe(pipe) };
-                                connected = false;
-                            }
                         }
-                    }
-                    Err(err) => {
-                        let reply = Message::Error {
-                            error_code: err.error_code() as u32,
-                            related_seq: 0,
-                            message: err.to_string(),
-                        };
-                        let _ = write_frame(pipe, &reply, 0);
+                    } else if wait == WAIT_TIMEOUT {
+                        PIPE_READ_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        end_session(&mut state, "read_wait_failed");
+                        unsafe { DisconnectNamedPipe(pipe) };
+                        connected = false;
                     }
                 }
+            }
+        }
+    }
+
+    /// Снимает ожидающее чтение перед разрывом канала.
+    fn cancel_pending_read(pipe: isize, overlapped: &mut Overlapped, pending: &mut bool) {
+        if *pending {
+            let rc = unsafe { CancelIoEx(pipe, overlapped) };
+            if rc != 0 {
+                // Дождаться завершения отменённой операции, чтобы не
+                // переиспользовать `OVERLAPPED` и событие до её конца.
+                unsafe { WaitForSingleObject(overlapped.h_event, INFINITE) };
+                let mut transferred = 0_u32;
+                unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, 0) };
+            }
+            *pending = false;
+        }
+    }
+
+    /// Разбирает один запрос потребителя. Возвращает `false`, если канал
+    /// нужно закрыть.
+    fn handle_read_frame(
+        pipe: isize,
+        pid: u32,
+        hwnd: *mut c_void,
+        state: &mut SessionState,
+        frame: &[u8],
+    ) -> bool {
+        match Message::decode_frame(frame) {
+            Ok((header, msg)) => {
+                // Кадр `Hello` открывает сессию потребителя: сразу после
+                // `HelloAck` сообщаем текущую стадию, чтобы потребитель
+                // не ждал первого пакета (`S2-IF-03`). Для нового
+                // процесса это `Disconnected`, после переподключения —
+                // фактическая стадия игрового соединения.
+                let announce_phase = msg.kind() == FrameKind::Hello;
+                if !handle_message(pipe, pid, hwnd, state, header, msg) {
+                    return false;
+                }
+                if announce_phase {
+                    state.event_seq = state.event_seq.wrapping_add(1);
+                    let event = Message::SessionState {
+                        tick_ms: unsafe { GetTickCount64() },
+                        state: state.tracker.phase(),
+                        reason_code: 0,
+                    };
+                    if !write_frame(pipe, &event, state.event_seq) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                let reply = Message::Error {
+                    error_code: err.error_code() as u32,
+                    related_seq: 0,
+                    message: err.to_string(),
+                };
+                let _ = write_frame(pipe, &reply, 0);
+                true
             }
         }
     }
@@ -748,6 +957,7 @@ mod win {
         for line in snapshot.lines() {
             log_line(&format!("hooks: {line}"));
         }
+        log_line(&format!("hooks: pipe: {}", pipe_snapshot()));
     }
 
     /// Собирает и отправляет часть накопленных наблюдений движка.

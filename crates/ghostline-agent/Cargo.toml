@@ -15,6 +15,7 @@ winapi = { version = "0.3", features = [
     "errhandlingapi",
     "fileapi",
     "handleapi",
+    "ioapiset",
     "memoryapi",
     "minwinbase",
     "namedpipeapi",
