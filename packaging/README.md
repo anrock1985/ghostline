@@ -9,13 +9,15 @@
 
 ## Как это попадает в релиз
 
-`scripts/build-windows.sh` копирует `docs/ghostline/INSTRUCTIONS.md` и `packaging/ghostline.ini` в
-`builds/ghostline-<версия>/`, кладёт туда собранный
-`ghostline-launcher.exe` и генерирует `README.md` релиза, `BUILD-INFO.txt`
-и `SHA256SUMS.txt`. Оттуда же в релиз попадает справочник
-[`docs/error-catalog.md`](../docs/error-catalog.md): по коду ошибки оператор
-находит причину и действия без обращения к репозиторию. Архив
-`ghostline-<версия>.zip` собирается из этого каталога.
+`scripts/build_release.py` собирает комплект во временном каталоге внутри
+`builds/`, копирует туда `docs/ghostline/INSTRUCTIONS.md`, `packaging/ghostline.ini`
+и справочник [`docs/error-catalog.md`](../docs/error-catalog.md), кладёт собранный
+`ghostline-launcher.exe` и `ghostline-agent.exe`, генерирует `README.md` релиза,
+`BUILD-INFO.txt` и `SHA256SUMS.txt`. Затем сборщик упаковывает комплект в
+`builds/ghostline-<версия>.zip`, проверяет состав и SHA-256 внутри ZIP и
+удаляет временный каталог. Распакованного каталога версии в `builds/` не
+остаётся. По коду ошибки оператор находит причину и действия прямо в архиве,
+без обращения к репозиторию.
 
 ## Запуск на Windows
 
@@ -26,7 +28,7 @@
 лаунчером: `run-<дата-время>.log`, `watch-<дата-время>.log` и
 `ghostline-adapter-<PID-l2>.log`. После прогона `logs/` упаковывается и
 возвращается на машину сборки для разбора — там её распаковывают в
-`runs/ghostline-<версия>/`. Следующий приёмочный выпуск получает новый
+`runs/ghostline-<версия>/<передача>/`. Следующий приёмочный выпуск получает новый
 номер. Если оператор повторяет проверку того же ZIP, журналы повторов
 хранят раздельно внутри каталога этой версии.
 

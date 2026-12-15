@@ -2,7 +2,8 @@
 //!
 //! Агент запускает клиент и ставит адаптер сам, поэтому ему нужны
 //! `ghostline-ctl.exe`, `ghostline-loader-x86.exe` и
-//! `ghostline_adapter_x86.dll`. `scripts/build-windows.sh` передаёт их пути в
+//! `ghostline_adapter_x86.dll`. `scripts/build_release.py` (вход
+//! `build-release.sh`) передаёт их пути в
 //! `GHOSTLINE_EMBED_*`, а [`crate::tools`] извлекает байты во временный каталог
 //! при старте. Без переменных (хостовая сборка) встраивание пустое.
 

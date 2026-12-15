@@ -124,7 +124,11 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("ghostline-agent.log")).expect("журнал");
         assert!(text.contains("ERR-GL-104"), "текст журнала: {text}");
         assert!(text.contains("класс не найден"), "текст журнала: {text}");
-        assert_eq!(text.lines().count(), 1, "успешный кадр попал в журнал: {text}");
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "успешный кадр попал в журнал: {text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

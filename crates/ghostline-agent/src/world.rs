@@ -27,7 +27,7 @@ pub struct Applied {
 }
 
 /// Состояние мира одного клиента.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct World {
     pub phase: u8,
     pub generation: u32,
@@ -63,28 +63,6 @@ pub struct World {
     pub last_event_ms: u64,
     pub forward_unknown: bool,
     npc_dialog: Option<(u32, Vec<String>)>,
-}
-
-impl Default for World {
-    fn default() -> Self {
-        Self {
-            phase: 0,
-            generation: 0,
-            revision: 0,
-            doors_revision: 0,
-            own_id: 0,
-            own_name: String::new(),
-            target_id: 0,
-            actors: BTreeMap::new(),
-            pending_run_modes: BTreeMap::new(),
-            items: BTreeMap::new(),
-            doors: BTreeMap::new(),
-            entered_world: false,
-            last_event_ms: 0,
-            forward_unknown: false,
-            npc_dialog: None,
-        }
-    }
 }
 
 impl World {
@@ -428,10 +406,8 @@ impl World {
                 // закрыто, но процесс и управляющий канал живы.
                 self.set_phase(2);
             }
-            WorldEvent::Unknown { .. } => {
-                if !self.forward_unknown {
-                    return applied;
-                }
+            WorldEvent::Unknown { .. } if !self.forward_unknown => {
+                return applied;
             }
             _ => {}
         }

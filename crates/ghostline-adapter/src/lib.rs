@@ -30,7 +30,6 @@ mod win {
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const ERROR_IO_PENDING: u32 = 997;
-    const ERROR_OPERATION_ABORTED: u32 = 995;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
     const INFINITE: u32 = 0xFFFF_FFFF;
@@ -73,13 +72,9 @@ mod win {
 
     // Security constants
     const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
-    const SE_DACL_PRESENT: u16 = 0x0004;
     const DACL_REVISION: u8 = 1;
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
     const GENERIC_READ: u32 = 0x80000000;
     const GENERIC_WRITE: u32 = 0x40000000;
-    const GENERIC_ALL: u32 = 0x10000000;
-    const FILE_ALL_ACCESS: u32 = 0x001F01FF;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -142,25 +137,12 @@ mod win {
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn InitializeSecurityDescriptor(
-            security_descriptor: *mut c_void,
-            revision: u32,
-        ) -> i32;
+        fn InitializeSecurityDescriptor(security_descriptor: *mut c_void, revision: u32) -> i32;
         fn SetSecurityDescriptorDacl(
             security_descriptor: *mut c_void,
             dacl_present: i32,
             dacl: *mut c_void,
             dacl_defaulted: i32,
-        ) -> i32;
-        fn SetSecurityDescriptorOwner(
-            security_descriptor: *mut c_void,
-            owner: *mut c_void,
-            owner_defaulted: i32,
-        ) -> i32;
-        fn SetSecurityDescriptorGroup(
-            security_descriptor: *mut c_void,
-            group: *mut c_void,
-            group_defaulted: i32,
         ) -> i32;
         fn AllocateAndInitializeSid(
             identifier_authority: *const SID_IDENTIFIER_AUTHORITY,
@@ -180,13 +162,6 @@ mod win {
         fn AddAccessAllowedAce(
             acl: *mut c_void,
             ace_revision: u32,
-            access_mask: u32,
-            sid: *mut c_void,
-        ) -> i32;
-        fn AddAccessAllowedAceEx(
-            acl: *mut c_void,
-            ace_revision: u32,
-            ace_flags: u32,
             access_mask: u32,
             sid: *mut c_void,
         ) -> i32;
@@ -215,90 +190,101 @@ mod win {
 
     /// Создаёт SECURITY_ATTRIBUTES с DACL, разрешающим Everyone GENERIC_READ | GENERIC_WRITE
     unsafe fn create_pipe_security_attributes() -> *mut SECURITY_ATTRIBUTES {
-        // Выделяем память для SECURITY_ATTRIBUTES
-        let sa = LocalAlloc(0x40, std::mem::size_of::<SECURITY_ATTRIBUTES>()) as *mut SECURITY_ATTRIBUTES; // LMEM_ZEROINIT = 0x40
-        if sa.is_null() {
-            return null_mut();
-        }
-        (*sa).n_length = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
-        (*sa).b_inherit_handle = 0;
+        unsafe {
+            // Выделяем память для SECURITY_ATTRIBUTES
+            let sa = LocalAlloc(0x40, std::mem::size_of::<SECURITY_ATTRIBUTES>())
+                as *mut SECURITY_ATTRIBUTES; // LMEM_ZEROINIT = 0x40
+            if sa.is_null() {
+                return null_mut();
+            }
+            (*sa).n_length = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+            (*sa).b_inherit_handle = 0;
 
-        // Выделяем память для SECURITY_DESCRIPTOR
-        let sd_size = std::mem::size_of::<u64>() * 4; // выравненный буфер для SECURITY_DESCRIPTOR
-        let sd = LocalAlloc(0x40, sd_size) as *mut c_void;
-        if sd.is_null() {
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
-        (*sa).lp_security_descriptor = sd;
+            // Выделяем память для SECURITY_DESCRIPTOR
+            let sd_size = std::mem::size_of::<u64>() * 4; // выравненный буфер для SECURITY_DESCRIPTOR
+            let sd = LocalAlloc(0x40, sd_size);
+            if sd.is_null() {
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
+            (*sa).lp_security_descriptor = sd;
 
-        // Инициализируем SECURITY_DESCRIPTOR
-        if InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION as u32) == 0 {
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
+            // Инициализируем SECURITY_DESCRIPTOR
+            if InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION as u32) == 0 {
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
 
-        // Создаём SID для Everyone (S-1-1-0)
-        let mut everyone_sid: *mut c_void = null_mut();
-        let auth = SID_IDENTIFIER_AUTHORITY { value: [0, 0, 0, 0, 0, 1] }; // SECURITY_WORLD_SID_AUTHORITY
-        if AllocateAndInitializeSid(
-            &auth,
-            1,
-            0, // SECURITY_WORLD_RID
-            0, 0, 0, 0, 0, 0, 0,
-            &mut everyone_sid,
-        ) == 0
-        {
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
+            // Создаём SID для Everyone (S-1-1-0)
+            let mut everyone_sid: *mut c_void = null_mut();
+            let auth = SID_IDENTIFIER_AUTHORITY {
+                value: [0, 0, 0, 0, 0, 1],
+            }; // SECURITY_WORLD_SID_AUTHORITY
+            if AllocateAndInitializeSid(
+                &auth,
+                1,
+                0, // SECURITY_WORLD_RID
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut everyone_sid,
+            ) == 0
+            {
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
 
-        // Вычисляем размер ACL: sizeof(ACL) + sizeof(ACE) + GetLengthSid(sid)
-        // ACE = ACCESS_ALLOWED_ACE (8 bytes) + SID
-        // Упростим: выделим достаточно большой буфер
-        let acl_size = 1024;
-        let acl = LocalAlloc(0x40, acl_size) as *mut c_void;
-        if acl.is_null() {
+            // Вычисляем размер ACL: sizeof(ACL) + sizeof(ACE) + GetLengthSid(sid)
+            // ACE = ACCESS_ALLOWED_ACE (8 bytes) + SID
+            // Упростим: выделим достаточно большой буфер
+            let acl_size = 1024;
+            let acl = LocalAlloc(0x40, acl_size);
+            if acl.is_null() {
+                FreeSid(everyone_sid);
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
+
+            // Инициализируем ACL
+            if InitializeAcl(acl, acl_size as u32, DACL_REVISION as u32) == 0 {
+                FreeSid(everyone_sid);
+                LocalFree(acl);
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
+
+            // Добавляем ACE: Everyone -> GENERIC_READ | GENERIC_WRITE
+            let access_mask = GENERIC_READ | GENERIC_WRITE;
+            if AddAccessAllowedAce(acl, DACL_REVISION as u32, access_mask, everyone_sid) == 0 {
+                FreeSid(everyone_sid);
+                LocalFree(acl);
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
+
+            // Устанавливаем DACL в Security Descriptor
+            if SetSecurityDescriptorDacl(sd, 1, acl, 0) == 0 {
+                FreeSid(everyone_sid);
+                LocalFree(acl);
+                LocalFree(sd);
+                LocalFree(sa as *mut c_void);
+                return null_mut();
+            }
+
+            // Освобождаем SID (уже скопирован в ACL)
             FreeSid(everyone_sid);
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
+
+            sa
         }
-
-        // Инициализируем ACL
-        if InitializeAcl(acl, acl_size as u32, DACL_REVISION as u32) == 0 {
-            FreeSid(everyone_sid);
-            LocalFree(acl);
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
-
-        // Добавляем ACE: Everyone -> GENERIC_READ | GENERIC_WRITE
-        let access_mask = GENERIC_READ | GENERIC_WRITE;
-        if AddAccessAllowedAce(acl, DACL_REVISION as u32, access_mask, everyone_sid) == 0 {
-            FreeSid(everyone_sid);
-            LocalFree(acl);
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
-
-        // Устанавливаем DACL в Security Descriptor
-        if SetSecurityDescriptorDacl(sd, 1, acl, 0) == 0 {
-            FreeSid(everyone_sid);
-            LocalFree(acl);
-            LocalFree(sd);
-            LocalFree(sa as *mut c_void);
-            return null_mut();
-        }
-
-        // Освобождаем SID (уже скопирован в ACL)
-        FreeSid(everyone_sid);
-
-        sa
     }
 
     fn write_frame(pipe: isize, msg: &Message, seq: u32) -> bool {
@@ -424,7 +410,6 @@ mod win {
         minimized: bool,
         focused: bool,
         original_title: String,
-        mode: BackendMode,
         bridge: Option<hook::runtime::EngineBridge>,
         /// Tick последней публикации диагностического снимка хуков в лог.
         last_debug_log_ms: u64,
@@ -483,7 +468,9 @@ mod win {
         };
         if pipe == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
-            log_line(&format!("CreateNamedPipeW failed err={err} pipe={pipe_str}"));
+            log_line(&format!(
+                "CreateNamedPipeW failed err={err} pipe={pipe_str}"
+            ));
             // Освобождаем память security attributes при ошибке
             if !sa.is_null() {
                 unsafe {
@@ -511,7 +498,8 @@ mod win {
 
         let hwnd = hwnd_val as *mut c_void;
         let mut title_buf = [0_u16; 256];
-        let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let title_len =
+            unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
         let original_title = if title_len > 0 {
             String::from_utf16_lossy(&title_buf[..title_len as usize])
         } else {
@@ -526,13 +514,7 @@ mod win {
     }
 
     /// Цикл обслуживания канала (в отдельном потоке).
-    fn serve(
-        pipe: isize,
-        pid: u32,
-        hwnd_val: usize,
-        original_title: String,
-        mode: BackendMode,
-    ) {
+    fn serve(pipe: isize, pid: u32, hwnd_val: usize, original_title: String, mode: BackendMode) {
         let hwnd = hwnd_val as *mut c_void;
         {
             let (bridge, bridge_error) = install_bridge(mode);
@@ -559,7 +541,6 @@ mod win {
                 minimized: unsafe { IsIconic(hwnd) != 0 },
                 focused: unsafe { GetForegroundWindow() == hwnd },
                 original_title,
-                mode,
                 bridge,
                 last_debug_log_ms: 0,
                 install_notes_logged: false,
@@ -598,7 +579,6 @@ mod win {
                         cancel_pending_read(pipe, &mut read_overlapped, &mut read_pending);
                         end_session(&mut state, "stop_requested");
                         unsafe { DisconnectNamedPipe(pipe) };
-                        connected = false;
                     }
                     hook::runtime::uninstall_send_pump();
                     if let Some(mut bridge) = state.bridge.take() {
@@ -855,9 +835,12 @@ mod win {
                 generation: state.generation,
                 session_id: state.session_id,
             },
-            Message::SendPacket { stream, pkt_flags, raw, .. } => {
-                handle_send_packet(state, stream, pkt_flags, raw, header.seq)
-            }
+            Message::SendPacket {
+                stream,
+                pkt_flags,
+                raw,
+                ..
+            } => handle_send_packet(state, stream, pkt_flags, raw, header.seq),
             Message::ServerLogin {
                 server_id,
                 ip,
@@ -1079,31 +1062,31 @@ mod win {
             // Стадия сессии идёт перед кадром, который её вызвал: потребитель
             // сначала узнаёт фазу, затем видит пакет уже в её контексте
             // (`S2-IF-03/12`).
-            if direction == hook::debug::Direction::In {
-                if let Some(phase) = state.tracker.observe(packet.pkt_flags, &packet.raw) {
-                    // Кадр-виновник перехода пишем в журнал адаптера: по нему
-                    // калибруются маркеры стадий (`PHASE_MARKERS`) без сверки
-                    // с внешними часами. `t=` в дампе и `[tick]` здесь — одна
-                    // и та же шкала `GetTickCount64`.
-                    let opcode = match ghostline_proto::packet_opcode(&packet.raw) {
-                        Some(value) => format!("{value:#04x}"),
-                        None => "-".to_owned(),
-                    };
-                    log_line(&format!(
-                        "session state: {phase:?} (stream={:?}, opcode={opcode}, len={})",
-                        packet.stream(),
-                        packet.raw.len()
-                    ));
-                    seq = seq.wrapping_add(1);
-                    let event = Message::SessionState {
-                        tick_ms: packet.tick_ms,
-                        state: phase,
-                        reason_code: 0,
-                    };
-                    if !write_frame(pipe, &event, seq) {
-                        write_failed = true;
-                        break;
-                    }
+            if direction == hook::debug::Direction::In
+                && let Some(phase) = state.tracker.observe(packet.pkt_flags, &packet.raw)
+            {
+                // Кадр-виновник перехода пишем в журнал адаптера: по нему
+                // калибруются маркеры стадий (`PHASE_MARKERS`) без сверки
+                // с внешними часами. `t=` в дампе и `[tick]` здесь — одна
+                // и та же шкала `GetTickCount64`.
+                let opcode = match ghostline_proto::packet_opcode(&packet.raw) {
+                    Some(value) => format!("{value:#04x}"),
+                    None => "-".to_owned(),
+                };
+                log_line(&format!(
+                    "session state: {phase:?} (stream={:?}, opcode={opcode}, len={})",
+                    packet.stream(),
+                    packet.raw.len()
+                ));
+                seq = seq.wrapping_add(1);
+                let event = Message::SessionState {
+                    tick_ms: packet.tick_ms,
+                    state: phase,
+                    reason_code: 0,
+                };
+                if !write_frame(pipe, &event, seq) {
+                    write_failed = true;
+                    break;
                 }
             }
             seq = seq.wrapping_add(1);
@@ -1240,7 +1223,9 @@ mod win {
                         .to_owned()
                 }
                 SendGate::EntryNotAllowed => {
-                    log_line("send_packet: rejected, entry command is not allowed in the current stage");
+                    log_line(
+                        "send_packet: rejected, entry command is not allowed in the current stage",
+                    );
                     format!(
                         "engine_packet: SendPacket(Game) entry command is not allowed in {phase:?}"
                     )
@@ -1284,7 +1269,11 @@ mod win {
                 related_seq: seq,
                 message: format!(
                     "engine_packet: {} context is not captured yet",
-                    if auth_stream { "CAuthSocket" } else { "CClientSocket" }
+                    if auth_stream {
+                        "CAuthSocket"
+                    } else {
+                        "CClientSocket"
+                    }
                 ),
             };
         }
@@ -1581,14 +1570,14 @@ pub extern "C" fn GhostlineInit(hwnd: *mut c_void) -> u32 {
     #[cfg(windows)]
     {
         let outcome = init_once(|| win::spawn_server(hwnd_val, requested_mode));
-        if matches!(outcome, InitOutcome::Ready) {
-            if let Ok(mut guard) = RUNNING_ADAPTER.lock() {
-                *guard = Some(RunningAdapter {
-                    mode: requested_mode,
-                    protocol: PROTOCOL_VERSION,
-                    abi: ABI_VERSION,
-                });
-            }
+        if matches!(outcome, InitOutcome::Ready)
+            && let Ok(mut guard) = RUNNING_ADAPTER.lock()
+        {
+            *guard = Some(RunningAdapter {
+                mode: requested_mode,
+                protocol: PROTOCOL_VERSION,
+                abi: ABI_VERSION,
+            });
         }
         outcome.as_code()
     }
@@ -1611,7 +1600,10 @@ pub const INIT_REFUSED_VERSION: u32 = 6;
 /// зафиксированный при успешном запуске сервера (шаг 8.3 плана 12: печатаем
 /// доказанный режим, а не запрошенный аргумент).
 pub fn running_adapter_mode() -> Option<BackendMode> {
-    RUNNING_ADAPTER.lock().ok().and_then(|guard| guard.map(|r| r.mode))
+    RUNNING_ADAPTER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.map(|r| r.mode))
 }
 
 /// Доказанный фактический режим действующего сервера через границу процесса.
@@ -1672,9 +1664,7 @@ static SERVER_READY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// Пытается инициализировать сервер ровно один раз, возвращая определённый исход.
 #[cfg(windows)]
-fn init_once(
-    spawn: impl FnOnce() -> Result<(), u32>,
-) -> InitOutcome {
+fn init_once(spawn: impl FnOnce() -> Result<(), u32>) -> InitOutcome {
     use std::sync::atomic::Ordering;
     if SERVER_READY.load(Ordering::SeqCst) == 1 {
         return InitOutcome::AlreadyReady;
@@ -1804,7 +1794,10 @@ mod tests {
     #[test]
     fn set_backend_accepts_known_codes_and_rejects_unknown() {
         let previous = REQUESTED_BACKEND.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(GhostlineSetBackend(ghostline_proto::BACKEND_MODE_ENGINE_PACKET), 0);
+        assert_eq!(
+            GhostlineSetBackend(ghostline_proto::BACKEND_MODE_ENGINE_PACKET),
+            0
+        );
         assert_eq!(chosen_backend_mode(), BackendMode::EnginePacket);
         assert_eq!(GhostlineSetBackend(0xDEAD), 4);
         assert_eq!(chosen_backend_mode(), BackendMode::None);
@@ -1836,12 +1829,22 @@ mod tests {
             abi: ABI_VERSION,
         };
         assert_eq!(
-            decide_reinit(Some(compatible), BackendMode::EnginePacket, PROTOCOL_VERSION, ABI_VERSION),
+            decide_reinit(
+                Some(compatible),
+                BackendMode::EnginePacket,
+                PROTOCOL_VERSION,
+                ABI_VERSION
+            ),
             ReinitsDecision::Compatible
         );
         // Другой фактический режим — отказ до повторной инициализации.
         assert_eq!(
-            decide_reinit(Some(compatible), BackendMode::None, PROTOCOL_VERSION, ABI_VERSION),
+            decide_reinit(
+                Some(compatible),
+                BackendMode::None,
+                PROTOCOL_VERSION,
+                ABI_VERSION
+            ),
             ReinitsDecision::ModeMismatch
         );
         // Несовместимая версия протокола.
@@ -1851,13 +1854,23 @@ mod tests {
         );
         // Несовместимый ABI.
         assert_eq!(
-            decide_reinit(Some(compatible), BackendMode::EnginePacket, PROTOCOL_VERSION, 2),
+            decide_reinit(
+                Some(compatible),
+                BackendMode::EnginePacket,
+                PROTOCOL_VERSION,
+                2
+            ),
             ReinitsDecision::VersionMismatch
         );
         // Повторная инициализация в другом процессе (нет работающего) — первый
         // запуск.
         assert_eq!(
-            decide_reinit(None, BackendMode::EnginePacket, PROTOCOL_VERSION, ABI_VERSION),
+            decide_reinit(
+                None,
+                BackendMode::EnginePacket,
+                PROTOCOL_VERSION,
+                ABI_VERSION
+            ),
             ReinitsDecision::FirstRun
         );
     }

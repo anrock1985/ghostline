@@ -1,7 +1,6 @@
 //! Memory dumper для диагностики: дамп памяти, строки, указатели, PE структуры.
 
-use crate::{dlog, dlog_bytes};
-use crate::hook::debug_logger::{LogLevel, LogCategory, LogContext};
+use crate::hook::debug_logger::{LogCategory, LogContext, LogLevel};
 use std::ffi::c_void;
 
 /// Дамп памяти в hex + ASCII формате.
@@ -17,10 +16,20 @@ pub fn dump_memory(addr: u32, size: usize, label: &str) {
             &mut 0,
         )
     };
-    if read == 0 { return; }
+    if read == 0 {
+        return;
+    }
 
-    let ctx = LogContext::new().addr(addr).extra(format!("label={}", label));
-    crate::dlog_bytes!(LogLevel::Debug, LogCategory::Memory, &format!("dump {}", label), &buf, ctx);
+    let ctx = LogContext::new()
+        .addr(addr)
+        .extra(format!("label={}", label));
+    crate::dlog_bytes!(
+        LogLevel::Debug,
+        LogCategory::Memory,
+        &format!("dump {}", label),
+        &buf,
+        ctx
+    );
 }
 
 /// Поиск нуль-терминированных строк в памяти (ASCII/UTF-8).
@@ -37,7 +46,9 @@ pub fn find_strings(addr: u32, size: usize, min_len: usize) -> Vec<(u32, String)
             &mut 0,
         )
     };
-    if read == 0 { return results; }
+    if read == 0 {
+        return results;
+    }
 
     let mut i = 0;
     while i < size {
@@ -70,8 +81,12 @@ pub fn dump_pe_header(base: u32) -> Option<PeHeaderInfo> {
             &mut 0,
         )
     };
-    if ok == 0 { return None; }
-    if dos[0] != 0x4D || dos[1] != 0x5A { return None; } // MZ
+    if ok == 0 {
+        return None;
+    }
+    if dos[0] != 0x4D || dos[1] != 0x5A {
+        return None;
+    } // MZ
 
     let pe_offset = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
     let pe_addr = base.wrapping_add(pe_offset);
@@ -86,39 +101,53 @@ pub fn dump_pe_header(base: u32) -> Option<PeHeaderInfo> {
             &mut 0,
         )
     };
-    if ok == 0 { return None; }
-    if pe[0] != 0x50 || pe[1] != 0x45 || pe[2] != 0x00 || pe[3] != 0x00 { return None; } // PE\0\0
+    if ok == 0 {
+        return None;
+    }
+    if pe[0] != 0x50 || pe[1] != 0x45 || pe[2] != 0x00 || pe[3] != 0x00 {
+        return None;
+    } // PE\0\0
 
     let machine = u16::from_le_bytes([pe[4], pe[5]]);
     let num_sections = u16::from_le_bytes([pe[6], pe[7]]);
     let timestamp = u32::from_le_bytes([pe[8], pe[9], pe[10], pe[11]]);
-    let opt_header_size = u16::from_le_bytes([pe[20], pe[21]]);
+    let _opt_header_size = u16::from_le_bytes([pe[20], pe[21]]);
     let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
 
     let opt_start = 24;
     let magic = u16::from_le_bytes([pe[opt_start], pe[opt_start + 1]]);
     let is_pe32 = magic == 0x10B;
-    let opt_size = if is_pe32 { 224 } else { 240 };
+    let _opt_size = if is_pe32 { 224 } else { 240 };
 
     let entry_point = u32::from_le_bytes([
-        pe[opt_start + 16], pe[opt_start + 17],
-        pe[opt_start + 18], pe[opt_start + 19],
+        pe[opt_start + 16],
+        pe[opt_start + 17],
+        pe[opt_start + 18],
+        pe[opt_start + 19],
     ]);
     let image_base = u32::from_le_bytes([
-        pe[opt_start + 28], pe[opt_start + 29],
-        pe[opt_start + 30], pe[opt_start + 31],
+        pe[opt_start + 28],
+        pe[opt_start + 29],
+        pe[opt_start + 30],
+        pe[opt_start + 31],
     ]);
     let section_align = u32::from_le_bytes([
-        pe[opt_start + 32], pe[opt_start + 33],
-        pe[opt_start + 34], pe[opt_start + 35],
+        pe[opt_start + 32],
+        pe[opt_start + 33],
+        pe[opt_start + 34],
+        pe[opt_start + 35],
     ]);
     let file_align = u32::from_le_bytes([
-        pe[opt_start + 36], pe[opt_start + 37],
-        pe[opt_start + 38], pe[opt_start + 39],
+        pe[opt_start + 36],
+        pe[opt_start + 37],
+        pe[opt_start + 38],
+        pe[opt_start + 39],
     ]);
     let image_size = u32::from_le_bytes([
-        pe[opt_start + 56], pe[opt_start + 57],
-        pe[opt_start + 58], pe[opt_start + 59],
+        pe[opt_start + 56],
+        pe[opt_start + 57],
+        pe[opt_start + 58],
+        pe[opt_start + 59],
     ]);
 
     Some(PeHeaderInfo {
@@ -156,12 +185,22 @@ pub struct PeHeaderInfo {
 
 impl PeHeaderInfo {
     pub fn log(&self, label: &str) {
-        use crate::{dlog};
-        use crate::hook::debug_logger::{LogLevel, LogCategory, LogContext};
-        dlog!(LogLevel::Info, LogCategory::Module, 
-            &format!("PE header {}: base=0x{:08x} entry=0x{:08x} size=0x{:x} sections={} pe32={}",
-            label, self.base, self.entry_point, self.image_size, self.num_sections, self.is_pe32),
-            LogContext::new().addr(self.base));
+        use crate::dlog;
+        use crate::hook::debug_logger::{LogCategory, LogContext, LogLevel};
+        dlog!(
+            LogLevel::Info,
+            LogCategory::Module,
+            &format!(
+                "PE header {}: base=0x{:08x} entry=0x{:08x} size=0x{:x} sections={} pe32={}",
+                label,
+                self.base,
+                self.entry_point,
+                self.image_size,
+                self.num_sections,
+                self.is_pe32
+            ),
+            LogContext::new().addr(self.base)
+        );
     }
 }
 
@@ -179,11 +218,15 @@ pub fn find_pointers(addr: u32, size: usize, target_range: (u32, u32)) -> Vec<u3
             &mut 0,
         )
     };
-    if read == 0 { return results; }
+    if read == 0 {
+        return results;
+    }
 
     for i in (0..size).step_by(4) {
-        if i + 4 > size { break; }
-        let val = u32::from_le_bytes([buf[i], buf[i+1], buf[i+2], buf[i+3]]);
+        if i + 4 > size {
+            break;
+        }
+        let val = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
         if val >= target_range.0 && val <= target_range.1 {
             results.push(addr + i as u32);
         }
@@ -193,7 +236,9 @@ pub fn find_pointers(addr: u32, size: usize, target_range: (u32, u32)) -> Vec<u3
 
 /// Форматирование указателя как строки.
 pub fn format_ptr(addr: u32) -> String {
-    if addr == 0 { return "NULL".into(); }
+    if addr == 0 {
+        return "NULL".into();
+    }
     format!("0x{:08x}", addr)
 }
 

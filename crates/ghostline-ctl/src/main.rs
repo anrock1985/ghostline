@@ -1,10 +1,14 @@
 //! CLI controller (`ghostline-ctl`) implementing the `ghostline` v1 command contract.
 
-use ghostline_proto::{ABI_VERSION, FrameHeader, MAGIC, Message, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
+#[cfg(windows)]
+use ghostline_proto::Message;
+use ghostline_proto::{ABI_VERSION, MAGIC, PROTOCOL_VERSION, backend_mode_code, pipe_name_for_pid};
 use std::env;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
+#[cfg(windows)]
 use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -114,8 +118,8 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--backend" => {
                 i += 1;
                 let val = args.get(i).ok_or("--backend requires a value")?;
-                let code = backend_mode_code(val)
-                    .ok_or_else(|| format!("unknown --backend: {val}"))?;
+                let code =
+                    backend_mode_code(val).ok_or_else(|| format!("unknown --backend: {val}"))?;
                 opts.backend = Some(code);
             }
             "--log-dir" => {
@@ -272,15 +276,10 @@ fn open_pipe(_: &str) -> Result<isize, u32> {
     Err(0)
 }
 
-#[cfg(not(windows))]
-fn get_last_error() -> u32 {
-    0
-}
-
 /// Отправляет команду `Stop` в канал адаптера и ждёт `StopAck`.
 #[cfg(windows)]
-fn send_stop(pipe: isize, reason: &str, timeout_ms: u64) -> Result<bool, String> {
-    use ghostline_proto::{FrameKind, HEADER_LEN, MAX_FRAME_LEN};
+fn send_stop(pipe: isize, reason: &str, _timeout_ms: u64) -> Result<bool, String> {
+    use ghostline_proto::{FrameKind, MAX_FRAME_LEN};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -310,7 +309,13 @@ fn send_stop(pipe: isize, reason: &str, timeout_ms: u64) -> Result<bool, String>
 
     let mut written = 0_u32;
     let ok = unsafe {
-        WriteFile(pipe, frame.as_ptr(), frame.len() as u32, &mut written, null_mut())
+        WriteFile(
+            pipe,
+            frame.as_ptr(),
+            frame.len() as u32,
+            &mut written,
+            null_mut(),
+        )
     };
     if ok == 0 {
         return Err(format!("WriteFile failed err={}", get_last_error()));
@@ -319,7 +324,13 @@ fn send_stop(pipe: isize, reason: &str, timeout_ms: u64) -> Result<bool, String>
     let mut buf = [0_u8; MAX_FRAME_LEN];
     let mut read = 0_u32;
     let ok = unsafe {
-        ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut())
+        ReadFile(
+            pipe,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            null_mut(),
+        )
     };
     if ok == 0 {
         return Err(format!("ReadFile failed err={}", get_last_error()));
@@ -592,7 +603,10 @@ fn handle_attach(opts: &Options) -> ExitCode {
         let explicit = stdout
             .lines()
             .find(|line| line.contains("ERR-GL-"))
-            .and_then(|line| line.split_whitespace().find(|tok| tok.starts_with("ERR-GL-")));
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find(|tok| tok.starts_with("ERR-GL-"))
+            });
         let err_code = match explicit {
             Some(found) => found,
             None => match code {
@@ -663,10 +677,7 @@ fn handle_attach(opts: &Options) -> ExitCode {
         println!("protocol={PROTOCOL_VERSION}");
         println!("abi={ABI_VERSION}");
         println!("already_attached={}", u8::from(already));
-        println!(
-            "backend_mode={}",
-            proven.unwrap_or("не подтверждён")
-        );
+        println!("backend_mode={}", proven.unwrap_or("не подтверждён"));
     }
     ExitCode::SUCCESS
 }
@@ -704,7 +715,9 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  ghostline-ctl version [--json]");
     eprintln!("  ghostline-ctl status [--pid <PID> | --process <name>] [--json]");
-    eprintln!("  ghostline-ctl attach [--pid <PID> | --process <name>] [--backend <none|engine_packet>] [--log-dir <DIR>] [--timeout-ms <MS>] [--json]");
+    eprintln!(
+        "  ghostline-ctl attach [--pid <PID> | --process <name>] [--backend <none|engine_packet>] [--log-dir <DIR>] [--timeout-ms <MS>] [--json]"
+    );
     eprintln!("  ghostline-ctl stop --pid <PID> [--timeout-ms <MS>] [--json]");
 }
 

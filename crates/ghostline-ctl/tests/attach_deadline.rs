@@ -3,7 +3,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_SCRATCH_DIR: AtomicU64 = AtomicU64::new(0);
 
 /// Проверяет, жив ли процесс с заданным PID (для Unix-заглушки).
 fn process_alive(pid: u32) -> bool {
@@ -19,10 +22,18 @@ fn scratch_dir() -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("ghostline-test-{}-{nonce}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
-    directory
+    loop {
+        let sequence = NEXT_SCRATCH_DIR.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "ghostline-test-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
+        match fs::create_dir(&directory) {
+            Ok(()) => return directory,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("не удалось создать временный каталог {directory:?}: {error}"),
+        }
+    }
 }
 
 #[test]
@@ -140,6 +151,22 @@ fn cli_stops_runaway_helper_and_reports_unknown_outcome() {
     );
 
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn scratch_dirs_are_unique_in_parallel() {
+    let directories: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..16).map(|_| scope.spawn(scratch_dir)).collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    let unique: std::collections::HashSet<_> = directories.iter().collect();
+    assert_eq!(unique.len(), directories.len());
+    for directory in directories {
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 fn thread_sleep() {

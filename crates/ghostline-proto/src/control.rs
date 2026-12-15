@@ -883,9 +883,7 @@ impl ControlMessage {
     /// кадре не могут разойтись.
     pub fn error_details(&self) -> Option<(Status, &str)> {
         let (code, message) = match self {
-            Self::Error {
-                code, message, ..
-            } => (*code, message.as_str()),
+            Self::Error { code, message, .. } => (*code, message.as_str()),
             Self::LaunchAck {
                 status, message, ..
             }
@@ -1455,12 +1453,11 @@ impl ControlMessage {
                 let object_id = reader.u32()?;
                 let door_id = reader.u32()?;
                 let open = read_door_state(reader.u8()?)?;
-                let (present, doors_revision) =
-                    if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
-                        (reader.u8()? != 0, reader.u32()?)
-                    } else {
-                        (true, 0)
-                    };
+                let (present, doors_revision) = if client_flags & CLIENT_FLAG_DOORS_REVISION != 0 {
+                    (reader.u8()? != 0, reader.u32()?)
+                } else {
+                    (true, 0)
+                };
                 Self::DoorEvent {
                     session_id,
                     generation,
@@ -1740,9 +1737,10 @@ impl Writer {
     }
 
     fn character_state(&mut self, state: &CharacterState) -> Result<(), ControlError> {
-        self.u16(u16::try_from(state.characters.len()).map_err(|_| {
-            ControlError::InvalidPayload("слишком много персонажей".to_owned())
-        })?);
+        self.u16(
+            u16::try_from(state.characters.len())
+                .map_err(|_| ControlError::InvalidPayload("слишком много персонажей".to_owned()))?,
+        );
         for character in &state.characters {
             self.u32(character.slot);
             self.string(&character.name)?;
@@ -3910,14 +3908,17 @@ mod tests {
             message: "готово".to_owned(),
         };
         assert_eq!(ok.error_details(), None, "успех не ошибка");
-        assert_eq!(ControlMessage::HelloAck {
-            protocol: 2,
-            abi: 1,
-            agent_version: "0.1.236".to_owned(),
-            capabilities: 0,
-            session_count: 0,
-        }
-        .error_details(), None);
+        assert_eq!(
+            ControlMessage::HelloAck {
+                protocol: 2,
+                abi: 1,
+                agent_version: "0.1.236".to_owned(),
+                capabilities: 0,
+                session_count: 0,
+            }
+            .error_details(),
+            None
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Сборка лаунчера: встраивание артефактов релиза и манифеста UAC.
 //!
-//! `scripts/build-windows.sh` собирает `ghostline-ctl/probe/loader/adapter` и
+//! `scripts/build_release.py` (вход `build-release.sh`) собирает
+//! `ghostline-ctl/probe/loader/adapter` и
 //! передаёт их абсолютные пути в переменных окружения `GHOSTLINE_EMBED_*`.
 //! Здесь они превращаются в `include_bytes!`, чтобы в каталоге релиза лежал
 //! **только** `ghostline-launcher.exe`. При обычной `cargo build` (без переменных)
@@ -63,8 +64,8 @@ fn embed_manifest() {
         println!("cargo:warning={windres} не найден — манифест requireAdministrator не встроен");
         return;
     }
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-        .join("ghostline-launcher.manifest");
+    let manifest =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("ghostline-launcher.manifest");
     if !manifest.is_file() {
         println!("cargo:warning=манифест не найден: {}", manifest.display());
         return;
@@ -76,7 +77,9 @@ fn embed_manifest() {
     );
     fs::write(&rc, rc_content).expect("write launcher.rc");
     let obj = out_dir.join("launcher_manifest.o");
-    let manifest_dir = manifest.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let manifest_dir = manifest
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let status = Command::new(&windres)
         .arg("-I")
         .arg(manifest_dir)

@@ -6,46 +6,46 @@
 
 mod journal;
 
-use ghostline_proto::{backend_mode_code, pipe_name_for_pid, PKT_DECRYPTED};
+use ghostline_proto::{PKT_DECRYPTED, backend_mode_code, pipe_name_for_pid};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
+#[cfg(windows)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
-use std::ffi::OsStr;
+use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::ptr::null_mut;
 #[cfg(windows)]
-use winapi::um::shellapi::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
-#[cfg(windows)]
-use winapi::um::winuser::SW_SHOW;
-#[cfg(windows)]
-use winapi::um::synchapi::WaitForSingleObject;
-#[cfg(windows)]
-use winapi::um::winbase::INFINITE;
-#[cfg(windows)]
-use winapi::um::processthreadsapi::{GetExitCodeProcess, GetCurrentProcess, OpenProcessToken};
+use winapi::um::errhandlingapi::GetLastError;
 #[cfg(windows)]
 use winapi::um::handleapi::CloseHandle;
 #[cfg(windows)]
-use winapi::um::errhandlingapi::GetLastError;
+use winapi::um::processthreadsapi::{GetExitCodeProcess, OpenProcessToken};
 #[cfg(windows)]
-use winapi::um::securitybaseapi::GetTokenInformation;
+use winapi::um::processthreadsapi::{PROCESS_INFORMATION, STARTUPINFOW};
 #[cfg(windows)]
-use winapi::um::winnt::{TOKEN_ELEVATION, TOKEN_QUERY, HANDLE};
+use winapi::um::shellapi::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 #[cfg(windows)]
-use winapi::um::winbase::{CREATE_NO_WINDOW};
+use winapi::um::synchapi::WaitForSingleObject;
 #[cfg(windows)]
-use winapi::um::processthreadsapi::{STARTUPINFOW, PROCESS_INFORMATION};
+use winapi::um::winbase::CREATE_NO_WINDOW;
 #[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use winapi::um::winbase::INFINITE;
+#[cfg(windows)]
+use winapi::um::winnt::HANDLE;
+#[cfg(windows)]
+use winapi::um::winuser::SW_SHOW;
 
 // Встроенные артефакты релиза (см. build.rs). При обычной `cargo build` пусто,
 // и лаунчер ищет `ghostline-ctl.exe` и остальные файлы рядом с собой.
@@ -154,7 +154,11 @@ impl Logger {
 
     fn log(&mut self, level: &str, msg: &str) {
         let line = if self.json {
-            format!("{{\"level\":\"{}\",\"message\":\"{}\"}}", level, msg.replace('"', "\\\""))
+            format!(
+                "{{\"level\":\"{}\",\"message\":\"{}\"}}",
+                level,
+                msg.replace('"', "\\\"")
+            )
         } else {
             format!("[{}] {}", level, msg)
         };
@@ -164,8 +168,12 @@ impl Logger {
         println!("{line}");
     }
 
-    fn info(&mut self, msg: &str) { self.log("info", msg); }
-    fn error(&mut self, msg: &str) { self.log("error", msg); }
+    fn info(&mut self, msg: &str) {
+        self.log("info", msg);
+    }
+    fn error(&mut self, msg: &str) {
+        self.log("error", msg);
+    }
 }
 
 fn current_exe_dir() -> PathBuf {
@@ -181,7 +189,7 @@ fn is_admin() -> bool {
     use std::ptr::null_mut;
     use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
     use winapi::um::securitybaseapi::GetTokenInformation;
-    use winapi::um::winnt::{TOKEN_ELEVATION, TOKEN_QUERY, HANDLE};
+    use winapi::um::winnt::{HANDLE, TOKEN_ELEVATION, TOKEN_QUERY};
     unsafe {
         let mut token: HANDLE = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -189,14 +197,23 @@ fn is_admin() -> bool {
         }
         let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
         let mut size: u32 = 0;
-        let ok = GetTokenInformation(token, winapi::um::winnt::TokenElevation, &mut elevation as *mut _ as *mut _, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size) != 0;
+        let ok = GetTokenInformation(
+            token,
+            winapi::um::winnt::TokenElevation,
+            &mut elevation as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        ) != 0;
         winapi::um::handleapi::CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
     }
 }
 
 #[cfg(not(windows))]
-fn is_admin() -> bool { true }
+#[allow(dead_code)]
+fn is_admin() -> bool {
+    true
+}
 
 /// Перезапуск себя с правами администратора через UAC (один раз при старте)
 #[cfg(windows)]
@@ -248,7 +265,10 @@ fn relaunch_as_admin(args: &[String]) -> ExitCode {
 }
 
 #[cfg(not(windows))]
-fn relaunch_as_admin(_args: &[String]) -> ExitCode { ExitCode::from(1) }
+#[allow(dead_code)]
+fn relaunch_as_admin(_args: &[String]) -> ExitCode {
+    ExitCode::from(1)
+}
 
 /// Ключи командной строки, значения которых нельзя писать в журнал.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -312,17 +332,13 @@ fn run_hidden(
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
 
-    for line in stdout_reader.lines() {
-        if let Ok(line) = line {
-            stdout_buf.push_str(&line);
-            stdout_buf.push('\n');
-        }
+    for line in stdout_reader.lines().map_while(Result::ok) {
+        stdout_buf.push_str(&line);
+        stdout_buf.push('\n');
     }
-    for line in stderr_reader.lines() {
-        if let Ok(line) = line {
-            stderr_buf.push_str(&line);
-            stderr_buf.push('\n');
-        }
+    for line in stderr_reader.lines().map_while(Result::ok) {
+        stderr_buf.push_str(&line);
+        stderr_buf.push('\n');
     }
 
     let status = child.wait().map_err(|e| format!("wait failed: {}", e))?;
@@ -342,6 +358,7 @@ fn run_hidden(
     Err("run_hidden only on Windows".to_owned())
 }
 
+#[allow(dead_code)]
 fn pause_and_exit_code(code: i32) {
     println!("\nНажмите Enter для выхода...");
     let _ = io::stdin().read_line(&mut String::new());
@@ -492,38 +509,35 @@ fn resolve_log_dir(exe_dir: &Path, value: Option<&str>) -> PathBuf {
 /// (`[launcher] game_path=...`), устаревшего `game_path.txt` с путём в первой
 /// строке, файла `l2.exe` рядом с лаунчером или пути по умолчанию.
 fn resolve_game_exe(exe_dir: &Path, game_arg: Option<&str>) -> Option<PathBuf> {
-    if let Some(arg) = game_arg {
-        if let Some(path) = normalize_game_path(Path::new(arg)) {
-            return Some(path);
-        }
+    if let Some(arg) = game_arg
+        && let Some(path) = normalize_game_path(Path::new(arg))
+    {
+        return Some(path);
     }
-    if let Ok(value) = env::var("GHOSTLINE_L2_PATH") {
-        if let Some(path) = normalize_game_path(Path::new(value.trim())) {
-            return Some(path);
-        }
+    if let Ok(value) = env::var("GHOSTLINE_L2_PATH")
+        && let Some(path) = normalize_game_path(Path::new(value.trim()))
+    {
+        return Some(path);
     }
     // Основной конфиг: ghostline.ini, секция [launcher], ключ game_path.
     for dir in [exe_dir.to_path_buf(), exe_dir.join("logs")] {
-        if let Ok(content) = fs::read_to_string(dir.join("ghostline.ini")) {
-            if let Some(value) = ini_value(&content, "launcher", "game_path") {
-                if let Some(path) = normalize_game_path(Path::new(value.trim())) {
-                    return Some(path);
-                }
-            }
+        if let Ok(content) = fs::read_to_string(dir.join("ghostline.ini"))
+            && let Some(value) = ini_value(&content, "launcher", "game_path")
+            && let Some(path) = normalize_game_path(Path::new(value.trim()))
+        {
+            return Some(path);
         }
     }
     // Совместимость: простой файл, первая непустая строка — путь.
     for dir in [exe_dir.to_path_buf(), exe_dir.join("logs")] {
-        if let Ok(content) = fs::read_to_string(dir.join("game_path.txt")) {
-            if let Some(line) = content
+        if let Ok(content) = fs::read_to_string(dir.join("game_path.txt"))
+            && let Some(line) = content
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty() && !line.starts_with(';') && !line.starts_with('#'))
-            {
-                if let Some(path) = normalize_game_path(Path::new(line)) {
-                    return Some(path);
-                }
-            }
+            && let Some(path) = normalize_game_path(Path::new(line))
+        {
+            return Some(path);
         }
     }
     let local = exe_dir.join("l2.exe");
@@ -547,14 +561,17 @@ fn ini_pairs(content: &str, section: &str) -> Vec<(String, String)> {
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
             current = name.trim().to_ascii_lowercase();
             continue;
         }
-        if current == section.to_ascii_lowercase() {
-            if let Some((k, v)) = line.split_once('=') {
-                pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-            }
+        if current == section.to_ascii_lowercase()
+            && let Some((k, v)) = line.split_once('=')
+        {
+            pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
     pairs
@@ -588,10 +605,10 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
                 }
             }
             "duration_ms" => {
-                if let Ok(ms) = value.parse::<u64>() {
-                    if ms > 0 {
-                        opts.duration_ms = ms;
-                    }
+                if let Ok(ms) = value.parse::<u64>()
+                    && ms > 0
+                {
+                    opts.duration_ms = ms;
                 }
             }
             "backend" => {
@@ -627,10 +644,10 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
                 }
             }
             "auto_login_server" => {
-                if let Ok(server_id) = value.trim().parse::<u8>() {
-                    if server_id > 0 {
-                        opts.auto_login_server = server_id;
-                    }
+                if let Ok(server_id) = value.trim().parse::<u8>()
+                    && server_id > 0
+                {
+                    opts.auto_login_server = server_id;
                 }
             }
             "auto_login_slot" => {
@@ -706,23 +723,21 @@ fn apply_ini_content(opts: &mut Options, content: &str) {
                 }
             }
             "scan_timeout_secs" => {
-                if let Ok(secs) = value.parse::<u64>() {
-                    if secs > 0 {
-                        opts.scan_timeout_secs = secs;
-                    }
+                if let Ok(secs) = value.parse::<u64>()
+                    && secs > 0
+                {
+                    opts.scan_timeout_secs = secs;
                 }
             }
             "menu_timeout_secs" => {
-                if let Ok(secs) = value.parse::<u64>() {
-                    if secs > 0 {
-                        opts.menu_timeout_secs = secs;
-                    }
+                if let Ok(secs) = value.parse::<u64>()
+                    && secs > 0
+                {
+                    opts.menu_timeout_secs = secs;
                 }
             }
-            "log_dir" => {
-                if !value.trim().is_empty() {
-                    opts.log_dir = Some(value.trim().to_string());
-                }
+            "log_dir" if !value.trim().is_empty() => {
+                opts.log_dir = Some(value.trim().to_string());
             }
             _ => {}
         }
@@ -788,8 +803,8 @@ fn start_game_de_elevated(exe: &Path, logger: &mut Logger) -> Result<(), String>
     use winapi::um::securitybaseapi::DuplicateTokenEx;
     use winapi::um::winbase::{CreateProcessWithTokenW, LOGON_WITH_PROFILE};
     use winapi::um::winnt::{
-        SecurityImpersonation, TokenPrimary, PROCESS_QUERY_INFORMATION, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        PROCESS_QUERY_INFORMATION, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
     };
     use winapi::um::winuser::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -855,7 +870,10 @@ fn start_game_de_elevated(exe: &Path, logger: &mut Logger) -> Result<(), String>
         );
         CloseHandle(dup);
         if ok == 0 {
-            return Err(format!("CreateProcessWithTokenW failed err={}", GetLastError()));
+            return Err(format!(
+                "CreateProcessWithTokenW failed err={}",
+                GetLastError()
+            ));
         }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
@@ -865,6 +883,7 @@ fn start_game_de_elevated(exe: &Path, logger: &mut Logger) -> Result<(), String>
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn start_game_de_elevated(_exe: &Path, _logger: &mut Logger) -> Result<(), String> {
     Err("only windows".to_owned())
 }
@@ -882,7 +901,9 @@ fn start_game_shell(exe: &Path, _logger: &mut Logger) -> Result<(), String> {
     sei.lpDirectory = dir_wide.as_ptr();
     sei.nShow = SW_SHOWNORMAL;
     if unsafe { ShellExecuteExW(&mut sei) } == 0 {
-        return Err(format!("ShellExecuteEx failed err={}", unsafe { GetLastError() }));
+        return Err(format!("ShellExecuteEx failed err={}", unsafe {
+            GetLastError()
+        }));
     }
     if !sei.hProcess.is_null() {
         unsafe { CloseHandle(sei.hProcess) };
@@ -891,6 +912,7 @@ fn start_game_shell(exe: &Path, _logger: &mut Logger) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn start_game_shell(_exe: &Path, _logger: &mut Logger) -> Result<(), String> {
     Err("only windows".to_owned())
 }
@@ -972,7 +994,7 @@ fn wait_for_client_pid(
 /// Декодирует hex без разделителей.
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
     let digits: Vec<u8> = text.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(digits.len() / 2);
@@ -995,14 +1017,13 @@ fn parse_pkt_flags(line: &str) -> Option<u8> {
 /// Ключ потокового XOR: `GHOSTLINE_CRYPT_KEY` (32 hex) или `logs/crypt_key.bin`
 /// (16 байт). `None` — ключ не задан.
 fn load_crypt_key(logs_dir: &Path) -> Option<[u8; 16]> {
-    if let Ok(value) = env::var("GHOSTLINE_CRYPT_KEY") {
-        if let Some(bytes) = decode_hex(value.trim()) {
-            if bytes.len() == 16 {
-                let mut key = [0_u8; 16];
-                key.copy_from_slice(&bytes);
-                return Some(key);
-            }
-        }
+    if let Ok(value) = env::var("GHOSTLINE_CRYPT_KEY")
+        && let Some(bytes) = decode_hex(value.trim())
+        && bytes.len() == 16
+    {
+        let mut key = [0_u8; 16];
+        key.copy_from_slice(&bytes);
+        return Some(key);
     }
     let bytes = fs::read(logs_dir.join("crypt_key.bin")).ok()?;
     if bytes.len() == 16 {
@@ -1124,7 +1145,9 @@ fn run_decrypt_report(dump_path: &Path, logs_dir: &Path, logger: &mut Logger) {
              правдоподобных опкодов {decrypted_plausible}"
         ));
         if decrypted_plausible * 2 >= decrypted_in + decrypted_out {
-            logger.info("Вывод: хук уже даёт читаемый plaintext — восстановление ключа не требуется.");
+            logger.info(
+                "Вывод: хук уже даёт читаемый plaintext — восстановление ключа не требуется.",
+            );
             return;
         }
         logger.info("Хук дал кадры, но опкоды не подтвердились — проверьте лог адаптера.");
@@ -1145,8 +1168,8 @@ fn run_decrypt_report(dump_path: &Path, logs_dir: &Path, logger: &mut Logger) {
             "Ключ из crypt_key.bin/GHOSTLINE_CRYPT_KEY: {}",
             hex_key(&key)
         ));
-        report_fixed_key("IN", &bodies_in, &key, logger);
-        report_fixed_key("OUT", &bodies_out, &key, logger);
+        report_fixed_key("IN", bodies_in, &key, logger);
+        report_fixed_key("OUT", bodies_out, &key, logger);
     } else {
         logger.info("Готовый ключ не задан (logs/crypt_key.bin или GHOSTLINE_CRYPT_KEY).");
     }
@@ -1193,7 +1216,10 @@ fn run_decrypt_report(dump_path: &Path, logs_dir: &Path, logger: &mut Logger) {
 
 /// Печатает шестнадцатеричное представление ключа через пробелы.
 fn hex_key(key: &[u8]) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+    key.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Применяет готовый 16-байтный ключ к началу потока и печатает, сколько тел
@@ -1272,15 +1298,20 @@ fn run_cleanup(logger: &mut Logger, tools_dir: &Path) -> bool {
     logger.info("Режим остановки: снимаем хуки с Engine.dll...");
     let pid_str = client_pid.to_string();
     let stop_args = vec!["stop", "--pid", &pid_str, "--json"];
-    let (stop_code, stop_out, stop_err) = match run_hidden(tools_dir, "ghostline-ctl.exe", &stop_args, &[], logger) {
-        Ok(r) => r,
-        Err(e) => {
-            logger.error(&format!("ERR-GL-024 — stop failed: {}", e));
-            return false;
-        }
-    };
-    for line in stop_out.lines() { logger.info(&format!("stop: {}", line)); }
-    for line in stop_err.lines() { logger.error(&format!("stop err: {}", line)); }
+    let (stop_code, stop_out, stop_err) =
+        match run_hidden(tools_dir, "ghostline-ctl.exe", &stop_args, &[], logger) {
+            Ok(r) => r,
+            Err(e) => {
+                logger.error(&format!("ERR-GL-024 — stop failed: {}", e));
+                return false;
+            }
+        };
+    for line in stop_out.lines() {
+        logger.info(&format!("stop: {}", line));
+    }
+    for line in stop_err.lines() {
+        logger.error(&format!("stop err: {}", line));
+    }
 
     if stop_code == 0 {
         logger.info("");
@@ -1333,11 +1364,11 @@ fn main() -> ExitCode {
     // Каталог логов: из конфига (по умолчанию `logs` рядом с лаунчером).
     let logs_dir = resolve_log_dir(&exe_dir, opts.log_dir.as_deref());
     logger.json = opts.json;
-    if logs_dir != default_logs {
-        if let Err(error) = journal::relocate(&mut logger.file, &logs_dir, &logger.id) {
-            logger.error(&format!("ERR-GL-025 — {error}"));
-            return ExitCode::from(1);
-        }
+    if logs_dir != default_logs
+        && let Err(error) = journal::relocate(&mut logger.file, &logs_dir, &logger.id)
+    {
+        logger.error(&format!("ERR-GL-025 — {error}"));
+        return ExitCode::from(1);
     }
     logger.info(&format!(
         "ghostline-launcher version {} (протокол/ABI уточняются у ghostline-ctl)",
@@ -1367,7 +1398,10 @@ fn main() -> ExitCode {
             .map(|s| (*s).to_string())
             .collect();
         if !missing.is_empty() {
-            logger.error(&format!("ERR-GL-024 — В каталоге релиза не хватает файлов: {}", missing.join(", ")));
+            logger.error(&format!(
+                "ERR-GL-024 — В каталоге релиза не хватает файлов: {}",
+                missing.join(", ")
+            ));
             return pause_and_exit(&mut logger, 6);
         }
     }
@@ -1377,7 +1411,8 @@ fn main() -> ExitCode {
     let shutdown_clone = shutdown.clone();
     ctrlc::set_handler(move || {
         shutdown_clone.store(true, Ordering::SeqCst);
-    }).ok();
+    })
+    .ok();
 
     // Версии протокола/ABI
     let (_expected_protocol, _expected_abi) = match get_protocol_abi(&tools_dir, &mut logger) {
@@ -1392,9 +1427,9 @@ fn main() -> ExitCode {
     if opts.stop {
         let ok = run_cleanup(&mut logger, &tools_dir);
         if ok {
-            return pause_and_exit(&mut logger, 0)
+            return pause_and_exit(&mut logger, 0);
         } else {
-            return pause_and_exit(&mut logger, 4)
+            return pause_and_exit(&mut logger, 4);
         }
     }
 
@@ -1481,9 +1516,22 @@ fn main() -> ExitCode {
     let _ = std::fs::remove_file(logs_dir.join("scan_complete.flag"));
     let logs_str = logs_dir.to_string_lossy().to_string();
     let attach_args = vec![
-        "attach", "--pid", &pid_str, "--backend", backend_str, "--log-dir", &logs_str, "--json",
+        "attach",
+        "--pid",
+        &pid_str,
+        "--backend",
+        backend_str,
+        "--log-dir",
+        &logs_str,
+        "--json",
     ];
-    let (attach_code, attach_out, attach_err) = match run_hidden(&tools_dir, "ghostline-ctl.exe", &attach_args, &[], &mut logger) {
+    let (attach_code, attach_out, attach_err) = match run_hidden(
+        &tools_dir,
+        "ghostline-ctl.exe",
+        &attach_args,
+        &[],
+        &mut logger,
+    ) {
         Ok(r) => r,
         Err(e) => {
             logger.error(&format!("ERR-GL-024 — attach failed: {}", e));
@@ -1491,17 +1539,27 @@ fn main() -> ExitCode {
         }
     };
     if attach_code != 0 {
-        logger.error(&format!("ERR-GL-024 — attach exited with code {}", attach_code));
-        for line in attach_out.lines() { logger.info(&format!("attach: {}", line)); }
-        for line in attach_err.lines() { logger.error(&format!("attach err: {}", line)); }
+        logger.error(&format!(
+            "ERR-GL-024 — attach exited with code {}",
+            attach_code
+        ));
+        for line in attach_out.lines() {
+            logger.info(&format!("attach: {}", line));
+        }
+        for line in attach_err.lines() {
+            logger.error(&format!("attach err: {}", line));
+        }
         return pause_and_exit(&mut logger, 3);
     }
-    for line in attach_out.lines() { logger.info(&format!("attach: {}", line)); }
+    for line in attach_out.lines() {
+        logger.info(&format!("attach: {}", line));
+    }
     logger.info("Инжект успешно");
     // `S2-ER-02`: в логе должны быть pid, hwnd и класс окна, выбранного
     // загрузчиком. Класс показывает, взято ли главное окно клиента или
     // заставка/служебное окно.
-    let attach_hwnd = json_string_field(&attach_out, "hwnd").unwrap_or_else(|| "unknown".to_owned());
+    let attach_hwnd =
+        json_string_field(&attach_out, "hwnd").unwrap_or_else(|| "unknown".to_owned());
     let attach_class =
         json_string_field(&attach_out, "window_class").unwrap_or_else(|| "unknown".to_owned());
     logger.info(&format!(
@@ -1545,8 +1603,11 @@ fn main() -> ExitCode {
         std::thread::sleep(Duration::from_millis(200));
     }
     let scan_duration = scan_start.elapsed();
-    logger.info(&format!("Сканирование завершено за {:.1} сек", scan_duration.as_secs_f64()));
-    
+    logger.info(&format!(
+        "Сканирование завершено за {:.1} сек",
+        scan_duration.as_secs_f64()
+    ));
+
     // Удаляем флаг
     let _ = std::fs::remove_file(&scan_complete_flag);
 
@@ -1562,7 +1623,9 @@ fn main() -> ExitCode {
     logger.info(&format!("Начинаю наблюдение на {} мс.", opts.duration_ms));
     logger.info("Ручной Enter не требуется: хуки уже стоят, окно наблюдения открыто.");
     if calibration {
-        logger.info("Кадры перехода стадии будут записаны в журнал адаптера (строка session state:).");
+        logger.info(
+            "Кадры перехода стадии будут записаны в журнал адаптера (строка session state:).",
+        );
     } else if opts.auto_login {
         logger.info("Ручной вход не нужен: адаптер и probe проходят вход и входят в мир сами.");
         if !opts.auto_login_user.is_empty() && opts.auto_login_password.is_empty() {
@@ -1594,10 +1657,14 @@ fn main() -> ExitCode {
     let run_id_str = stamp;
     let mut probe_args = vec![
         "watch",
-        "--pid", &pid_str2,
-        "--duration-ms", &dur_str,
-        "--dump", &dump_str,
-        "--run-id", &run_id_str,
+        "--pid",
+        &pid_str2,
+        "--duration-ms",
+        &dur_str,
+        "--dump",
+        &dump_str,
+        "--run-id",
+        &run_id_str,
     ];
     let mut probe_env: Vec<(&str, &str)> = Vec::new();
     if opts.no_raw {
@@ -1696,9 +1763,7 @@ fn main() -> ExitCode {
             );
         }
         if opts.auto_login_synthetic_server_login {
-            logger.info(
-                "AUTO-LOGIN (резервный путь): probe сам отправит RequestServerLogin.",
-            );
+            logger.info("AUTO-LOGIN (резервный путь): probe сам отправит RequestServerLogin.");
         }
         if opts.auto_login_user.is_empty() {
             logger.info(
@@ -1710,7 +1775,13 @@ fn main() -> ExitCode {
             );
         }
     }
-    let (probe_code, probe_out, probe_err) = match run_hidden(&tools_dir, "ghostline-probe.exe", &probe_args, &probe_env, &mut logger) {
+    let (probe_code, probe_out, probe_err) = match run_hidden(
+        &tools_dir,
+        "ghostline-probe.exe",
+        &probe_args,
+        &probe_env,
+        &mut logger,
+    ) {
         Ok(r) => r,
         Err(e) => {
             logger.error(&format!("ERR-GL-024 — probe failed: {}", e));
@@ -1778,7 +1849,8 @@ fn main() -> ExitCode {
                     logger.error("Приёмка НЕ пройдена: входящее направление пусто (packet_in=0).");
                 }
                 if packet_out == 0 {
-                    logger.error("Приёмка НЕ пройдена: исходящее направление пусто (packet_out=0).");
+                    logger
+                        .error("Приёмка НЕ пройдена: исходящее направление пусто (packet_out=0).");
                 }
                 logger.error("Разбор: logs\\ghostline-adapter-<pid-l2>.log рядом с релизом.");
                 pause_and_exit(&mut logger, 5)
@@ -1789,7 +1861,10 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        logger.error(&format!("ERR-GL-024 — probe exited with code {}", probe_code));
+        logger.error(&format!(
+            "ERR-GL-024 — probe exited with code {}",
+            probe_code
+        ));
         pause_and_exit(&mut logger, 5)
     }
 }
@@ -1801,7 +1876,10 @@ fn parse_traffic(probe_out: &str) -> Option<(u64, u64)> {
     let line = probe_out
         .lines()
         .find(|line| line.trim_start().starts_with("traffic:"))?;
-    Some((read_counter(line, "packet_in=")?, read_counter(line, "packet_out=")?))
+    Some((
+        read_counter(line, "packet_in=")?,
+        read_counter(line, "packet_out=")?,
+    ))
 }
 
 /// Возвращает строку `auto_login: sent=… acks=… entered_world=…` из stdout
@@ -1859,7 +1937,9 @@ fn log_calibration_steps(logger: &mut Logger, duration_ms: u64) {
     logger.info("  3. На экране выбора персонажа не делайте ничего ~10 секунд.");
     logger.info("  4. Выберите персонажа, войдите в мир и постойте на месте ~10 секунд.");
     logger.info("  5. Затем подвигайтесь и сделайте 2–3 действия (таргет, скилл, чат).");
-    logger.info(&format!("Наблюдение завершится само через {duration_ms} мс."));
+    logger.info(&format!(
+        "Наблюдение завершится само через {duration_ms} мс."
+    ));
 }
 
 /// Значения по умолчанию — совпадают с обычным запуском.
@@ -1901,7 +1981,9 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
             "--duration-ms" => {
                 i += 1;
                 let val = args.get(i).ok_or("--duration-ms requires a value")?;
-                opts.duration_ms = val.parse().map_err(|_| format!("invalid --duration-ms: {val}"))?;
+                opts.duration_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --duration-ms: {val}"))?;
                 if opts.duration_ms == 0 {
                     return Err("--duration-ms must be > 0".to_owned());
                 }
@@ -1909,8 +1991,8 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
             "--backend" => {
                 i += 1;
                 let val = args.get(i).ok_or("--backend requires a value")?;
-                let code = backend_mode_code(val)
-                    .ok_or_else(|| format!("unknown --backend: {val}"))?;
+                let code =
+                    backend_mode_code(val).ok_or_else(|| format!("unknown --backend: {val}"))?;
                 opts.backend = Some(code);
             }
             "--process" => {
@@ -1922,7 +2004,7 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
                 opts.process_name = val.clone();
             }
             "--json" => opts.json = true,
-            "--raw" => {}, // принято для совместимости: сырые байты теперь по умолчанию
+            "--raw" => {} // принято для совместимости: сырые байты теперь по умолчанию
             "--no-raw" => opts.no_raw = true,
             "--game" => {
                 i += 1;
@@ -2046,7 +2128,7 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --auto-login-type: {val}"))?;
             }
-            "--elevated" => {},
+            "--elevated" => {}
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -2061,14 +2143,13 @@ fn apply_args(opts: &mut Options, args: &[String]) -> Result<(), String> {
 /// Проверяет несовместимые сочетания настроек перед запуском.
 fn validate_options(opts: &Options) -> Result<(), String> {
     if opts.auto_login && opts.send_hex.is_some() {
-        return Err(
-            "auto_login несовместим с send_hex: выберите автовход или эхо-тест".to_owned(),
-        );
+        return Err("auto_login несовместим с send_hex: выберите автовход или эхо-тест".to_owned());
     }
     Ok(())
 }
 
 /// Умолчания + аргументы (без ini) — используется в тестах.
+#[cfg(test)]
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut opts = default_options();
     apply_args(&mut opts, args)?;
@@ -2085,7 +2166,9 @@ fn print_usage() {
     println!("  --duration-ms <MS>   Длительность наблюдения (default: 60000)");
     println!("  --process <name>     Имя процесса (default: l2.exe)");
     println!("  --game <path>        Путь к l2.exe или его папке (для автозапуска игры)");
-    println!("  --no-elevate         Запустить игру без прав администратора (по умолчанию — с правами)");
+    println!(
+        "  --no-elevate         Запустить игру без прав администратора (по умолчанию — с правами)"
+    );
     println!("  --scan-timeout-secs <N>  Таймаут ожидания сканирования (default: 30)");
     println!("  --menu-timeout-secs <N>  Секунд до автовыбора стандартного запуска (default: 3)");
     println!("  --log-dir <path>     Каталог логов (default: logs рядом с лаунчером)");
@@ -2094,17 +2177,35 @@ fn print_usage() {
     println!("  --stop               Только снять хуки с Engine.dll и выйти (освободить клиент)");
     println!("  --send-hex <HEX>     Один раз отправить кадр SendPacket (эхо-тест)");
     println!("  --send-stream <s>    Соединение для send-hex: game (default) или login");
-    println!("  --auto-login         Самому пройти вход пакетами и войти в мир (логин/пароль из ini)");
-    println!("  --auto-login-server <N>  serverId для синтетического RequestServerLogin (резервный путь)");
+    println!(
+        "  --auto-login         Самому пройти вход пакетами и войти в мир (логин/пароль из ini)"
+    );
+    println!(
+        "  --auto-login-server <N>  serverId для синтетического RequestServerLogin (резервный путь)"
+    );
     println!("  --auto-login-slot <N>    Слот персонажа для автовхода (default: 1)");
-    println!("  --auto-login-synthetic-server-login  Отправлять RequestServerLogin из probe (резервный путь)");
-    println!("  --auto-login-engine-server-login     Выбор сервера клиентским RequestServerLogin (игровой поток)");
-    println!("  --auto-login-synthetic-server-list   Отправлять RequestServerList из probe после LoginOk (основной путь)");
-    println!("  --auto-login-packet-delay-ms <MS>    Предел паузы при повторах шагов входа (default: 5000)");
+    println!(
+        "  --auto-login-synthetic-server-login  Отправлять RequestServerLogin из probe (резервный путь)"
+    );
+    println!(
+        "  --auto-login-engine-server-login     Выбор сервера клиентским RequestServerLogin (игровой поток)"
+    );
+    println!(
+        "  --auto-login-synthetic-server-list   Отправлять RequestServerList из probe после LoginOk (основной путь)"
+    );
+    println!(
+        "  --auto-login-packet-delay-ms <MS>    Предел паузы при повторах шагов входа (default: 5000)"
+    );
     println!("  --auto-login-user <LOGIN>            Логин для клиентского RequestAuthLogin");
-    println!("  --auto-login-password <PASS>         Пароль для клиентского RequestAuthLogin (в журнал не пишется)");
-    println!("  --auto-login-password-env <NAME>     Имя переменной окружения с паролем (использует лаунчер)");
-    println!("  --auto-login-type <N>                Третий параметр RequestAuthLogin (default: 0)");
+    println!(
+        "  --auto-login-password <PASS>         Пароль для клиентского RequestAuthLogin (в журнал не пишется)"
+    );
+    println!(
+        "  --auto-login-password-env <NAME>     Имя переменной окружения с паролем (использует лаунчер)"
+    );
+    println!(
+        "  --auto-login-type <N>                Третий параметр RequestAuthLogin (default: 0)"
+    );
     println!("  --raw                Принято для совместимости: сырые байты пишутся по умолчанию");
     println!("  --no-raw             Не писать сырые байты (только метаданные)");
     println!("  --json               JSON вывод");
@@ -2139,7 +2240,11 @@ fn get_protocol_abi(exe_dir: &Path, _logger: &mut Logger) -> Result<(u32, u32), 
     Ok((protocol, abi))
 }
 
-fn find_client_pid(exe_dir: &Path, process_name: &str, _logger: &mut Logger) -> Result<u32, String> {
+fn find_client_pid(
+    exe_dir: &Path,
+    process_name: &str,
+    _logger: &mut Logger,
+) -> Result<u32, String> {
     let output = Command::new(exe_dir.join("ghostline-ctl.exe"))
         .args(["status", "--process", process_name, "--json"])
         .stdin(Stdio::null())
@@ -2154,10 +2259,10 @@ fn find_client_pid(exe_dir: &Path, process_name: &str, _logger: &mut Logger) -> 
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
-        if let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) {
-            return Ok(pid as u32);
-        }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout)
+        && let Some(pid) = val.get("pid").and_then(|v| v.as_u64())
+    {
+        return Ok(pid as u32);
     }
     Err("could not parse pid".to_owned())
 }
@@ -2175,15 +2280,17 @@ fn wait_pipe_ready(pipe_name: &str, timeout: Duration) -> bool {
 
 #[cfg(windows)]
 fn pipe_ready(name: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
     use winapi::um::namedpipeapi::WaitNamedPipeW;
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     unsafe { WaitNamedPipeW(wide.as_ptr(), 1) != 0 }
 }
 
 #[cfg(not(windows))]
-fn pipe_ready(_: &str) -> bool { false }
+fn pipe_ready(_: &str) -> bool {
+    false
+}
 
 fn pause_and_exit(logger: &mut Logger, code: i32) -> ExitCode {
     logger.info("");
@@ -2420,8 +2527,14 @@ mod tests {
 
     #[test]
     fn test_parse_pkt_flags() {
-        assert_eq!(parse_pkt_flags("a IN stream=game flags=0x00 len=3"), Some(0));
-        assert_eq!(parse_pkt_flags("a IN stream=game flags=0x01 len=3"), Some(1));
+        assert_eq!(
+            parse_pkt_flags("a IN stream=game flags=0x00 len=3"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_pkt_flags("a IN stream=game flags=0x01 len=3"),
+            Some(1)
+        );
         assert_eq!(parse_pkt_flags("a IN stream=game len=3"), None);
     }
 

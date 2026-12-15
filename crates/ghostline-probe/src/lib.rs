@@ -235,14 +235,12 @@ const MAX_SERVER_LIST_ATTEMPTS: u8 = 4;
 /// `0.1.204` runB и `0.1.205` runA), поэтому кадр можно повторять. Для другой
 /// сборки блок нужно снять заново: сервер сверяет его с клиентом.
 const ENTER_WORLD_TARGET_BUILD: &[u8] = &[
-    0x6b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc9, 0xbc, 0xf2, 0xa7, 0x66,
-    0x5a, 0x0b, 0x98, 0x36, 0xa5, 0xbd, 0x89, 0xed, 0x7f, 0xe4, 0xd7, 0x6b,
-    0x49, 0xe2, 0x9f, 0xef, 0x76, 0xeb, 0xce, 0xa3, 0xfa, 0xf4, 0xbf, 0x0c,
-    0x64, 0xa3, 0xb4, 0xa4, 0xce, 0xdc, 0xc6, 0x08, 0x3e, 0x6e, 0xea, 0x45,
-    0xca, 0xd3, 0xfe, 0x88, 0x13, 0x87, 0xb8, 0x06, 0x2c, 0x96, 0xf0, 0x9b,
-    0x1e, 0x8e, 0xbc, 0xc6, 0x9b, 0x98, 0xc8, 0x63, 0x16, 0xcf, 0xd0, 0x29,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xc9, 0xbc, 0xf2, 0xa7, 0x66, 0x5a, 0x0b, 0x98, 0x36, 0xa5, 0xbd, 0x89, 0xed,
+    0x7f, 0xe4, 0xd7, 0x6b, 0x49, 0xe2, 0x9f, 0xef, 0x76, 0xeb, 0xce, 0xa3, 0xfa, 0xf4, 0xbf, 0x0c,
+    0x64, 0xa3, 0xb4, 0xa4, 0xce, 0xdc, 0xc6, 0x08, 0x3e, 0x6e, 0xea, 0x45, 0xca, 0xd3, 0xfe, 0x88,
+    0x13, 0x87, 0xb8, 0x06, 0x2c, 0x96, 0xf0, 0x9b, 0x1e, 0x8e, 0xbc, 0xc6, 0x9b, 0x98, 0xc8, 0x63,
+    0x16, 0xcf, 0xd0, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
@@ -255,11 +253,7 @@ enum AutoLoginFrame {
     ///
     /// Кадр `0x02` тогда собирает и отправляет сам клиент, а игровое
     /// соединение открывается по его собственному `PlayOk` (`0.1.216`).
-    ServerLogin {
-        server_id: u32,
-        ip: u32,
-        port: u32,
-    },
+    ServerLogin { server_id: u32, ip: u32, port: u32 },
     /// Запрос адаптеру вызвать клиентский `RequestAuthLogin`.
     ///
     /// Метод сам копирует реквизиты, разрешает auth-сервер, открывает
@@ -379,11 +373,13 @@ impl AutoLogin {
     }
 
     fn pending_opcode(&self) -> Option<u8> {
-        self.pending.as_ref().and_then(|pending| match &pending.frame {
-            AutoLoginFrame::SendPacket { raw, .. } => ghostline_proto::packet_opcode(raw),
-            AutoLoginFrame::ServerLogin { .. } => None,
-            AutoLoginFrame::AuthLogin { .. } => None,
-        })
+        self.pending
+            .as_ref()
+            .and_then(|pending| match &pending.frame {
+                AutoLoginFrame::SendPacket { raw, .. } => ghostline_proto::packet_opcode(raw),
+                AutoLoginFrame::ServerLogin { .. } => None,
+                AutoLoginFrame::AuthLogin { .. } => None,
+            })
     }
 
     /// Отменяет отложенный кадр с указанным опкодом.
@@ -689,7 +685,10 @@ impl AutoLogin {
         if now < pending.due {
             return Vec::new();
         }
-        let pending = self.pending.take().expect("отложенный кадр только что проверен");
+        let pending = self
+            .pending
+            .take()
+            .expect("отложенный кадр только что проверен");
         vec![pending.frame]
     }
 
@@ -899,7 +898,12 @@ fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
     if digits.len() % 2 != 0 {
         return Err("--send-hex requires an even number of hex digits".to_owned());
     }
-    Ok(digits.chunks_exact(2).map(|pair| (pair[0] << 4) | pair[1]).collect())
+    Ok(digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (pair[0] << 4) | pair[1])
+        .collect())
 }
 
 /// Разбирает аргументы после имени программы.
@@ -988,7 +992,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--ping-ms" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--ping-ms requires a value")?;
-                ping_ms = val.parse().map_err(|_| format!("invalid --ping-ms: {val}"))?;
+                ping_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --ping-ms: {val}"))?;
             }
             "--send-hex" => {
                 i += 1;
@@ -1222,6 +1228,14 @@ pub struct WatchStats {
     pub auto_login_events: Vec<String>,
 }
 
+struct PacketRecord<'a> {
+    direction: &'static str,
+    tick_ms: u64,
+    stream: StreamKind,
+    pkt_flags: u8,
+    raw: &'a [u8],
+}
+
 impl WatchStats {
     /// Обрабатывает одно входящее сообщение. Возвращает `true`, если наблюдение
     /// пора завершить (достигнут предел `--max-packets`).
@@ -1329,11 +1343,13 @@ impl WatchStats {
                     self.packet_in += 1;
                     self.in_bytes += raw.len() as u64;
                     self.record_packet(
-                        "IN",
-                        *tick_ms,
-                        *stream,
-                        *pkt_flags,
-                        raw,
+                        PacketRecord {
+                            direction: "IN",
+                            tick_ms: *tick_ms,
+                            stream: *stream,
+                            pkt_flags: *pkt_flags,
+                            raw,
+                        },
                         dump,
                         opts.raw,
                     )?;
@@ -1351,11 +1367,13 @@ impl WatchStats {
                     self.packet_out += 1;
                     self.out_bytes += raw.len() as u64;
                     self.record_packet(
-                        "OUT",
-                        *tick_ms,
-                        *stream,
-                        *pkt_flags,
-                        raw,
+                        PacketRecord {
+                            direction: "OUT",
+                            tick_ms: *tick_ms,
+                            stream: *stream,
+                            pkt_flags: *pkt_flags,
+                            raw,
+                        },
                         dump,
                         opts.raw,
                     )?;
@@ -1403,14 +1421,17 @@ impl WatchStats {
 
     fn record_packet(
         &mut self,
-        direction: &'static str,
-        tick_ms: u64,
-        stream: StreamKind,
-        pkt_flags: u8,
-        raw: &[u8],
+        record: PacketRecord<'_>,
         dump: Option<&mut dyn Write>,
         include_raw: bool,
     ) -> io::Result<()> {
+        let PacketRecord {
+            direction,
+            tick_ms,
+            stream,
+            pkt_flags,
+            raw,
+        } = record;
         // Сырые байты пишутся по умолчанию. `--no-raw` оставляет только
         // метаданные: время, направление, флаг и длину.
         if let Some(writer) = dump {
@@ -1615,7 +1636,8 @@ impl WatchStats {
         } else {
             "ok"
         };
-        let (protocol, abi, capabilities, host_pid, generation, session_id) = match &self.hello_ack {
+        let (protocol, abi, capabilities, host_pid, generation, session_id) = match &self.hello_ack
+        {
             Some(info) => (
                 info.protocol.to_string(),
                 info.abi.to_string(),
@@ -1752,10 +1774,7 @@ fn next_wakeup(
     next_ping: Option<Instant>,
     next_due: Option<Instant>,
 ) -> Option<Instant> {
-    [deadline, next_ping, next_due]
-        .into_iter()
-        .flatten()
-        .min()
+    [deadline, next_ping, next_due].into_iter().flatten().min()
 }
 
 /// Отправляет `Stop` и дочитывает ответ вместе с досланными наблюдениями.
@@ -1776,7 +1795,10 @@ fn drain_after_stop<T: Transport>(
         reason: stats.stop_reason.as_str().to_owned(),
     };
     let deadline = Instant::now() + Duration::from_millis(500);
-    if transport.send(&encode(&stop, seq)?, Some(deadline)).is_err() {
+    if transport
+        .send(&encode(&stop, seq)?, Some(deadline))
+        .is_err()
+    {
         return Ok(());
     }
 
@@ -1928,9 +1950,10 @@ fn auto_login_fallback<T: Transport>(
         return true;
     }
     let scenario_opts = scenario.opts;
-    stats
-        .auto_login_events
-        .push(format!("t={} client did not send EnterWorld, using fallback", now_ms()));
+    stats.auto_login_events.push(format!(
+        "t={} client did not send EnterWorld, using fallback",
+        now_ms()
+    ));
     send_auto_login_frames(
         transport,
         stats,
@@ -2152,59 +2175,57 @@ pub fn run_watch<T: Transport>(
                                     stream,
                                     pkt_flags,
                                     raw,
-                                } => {
-                                    if is_client_packet(*pkt_flags) {
-                                        let opcode = ghostline_proto::packet_opcode(raw);
-                                        match (*stream, opcode) {
-                                            // Клиент сам отправил вход: отложенный
-                                            // автоматический `RequestAuthLogin` больше
-                                            // не нужен, иначе соединение откроется дважды.
-                                            (StreamKind::Login, Some(0x00)) => {
-                                                scenario.cancel_pending_auth_login();
+                                } if is_client_packet(*pkt_flags) => {
+                                    let opcode = ghostline_proto::packet_opcode(raw);
+                                    match (*stream, opcode) {
+                                        // Клиент сам отправил вход: отложенный
+                                        // автоматический `RequestAuthLogin` больше
+                                        // не нужен, иначе соединение откроется дважды.
+                                        (StreamKind::Login, Some(0x00)) => {
+                                            scenario.cancel_pending_auth_login();
+                                            stats
+                                                .auto_login_events
+                                                .push(format!("t={tick_ms} client sent AuthLogin"));
+                                        }
+                                        // Клиент подтвердил локальное соглашение и
+                                        // сам запросил список серверов.
+                                        (StreamKind::Login, Some(0x05)) => {
+                                            if scenario.note_client_request_server_list() {
                                                 stats.auto_login_events.push(format!(
-                                                    "t={tick_ms} client sent AuthLogin"
+                                                    "t={tick_ms} client sent RequestServerList (agreement confirmed)"
                                                 ));
                                             }
-                                            // Клиент подтвердил локальное соглашение и
-                                            // сам запросил список серверов.
-                                            (StreamKind::Login, Some(0x05)) => {
-                                                if scenario.note_client_request_server_list() {
-                                                    stats.auto_login_events.push(format!(
-                                                        "t={tick_ms} client sent RequestServerList (agreement confirmed)"
-                                                    ));
-                                                }
-                                            }
-                                            // Клиент принял вызов и сам отправил
-                                            // `RequestServerLogin`: это и есть
-                                            // подтверждение выбранного сервера.
-                                            (StreamKind::Login, Some(0x02)) => {
-                                                if scenario.note_client_request_server_login() {
-                                                    stats.auto_login_events.push(format!(
-                                                        "t={tick_ms} client sent RequestServerLogin (server request accepted)"
-                                                    ));
-                                                }
-                                            }
-                                            // Клиент сам выбрал персонажа: отложенная
-                                            // отправка отменяется, дубль не нужен.
-                                            (StreamKind::Game, Some(0x0d)) => {
-                                                if scenario.note_client_character_selected() {
-                                                    stats.auto_login_events.push(format!(
-                                                        "t={tick_ms} client sent CharacterSelected (selected by user)"
-                                                    ));
-                                                }
-                                            }
-                                            // Клиент штатно отвечает на `CharSelected`
-                                            // собственным `EnterWorld`; резервный вход
-                                            // тогда не нужен.
-                                            (StreamKind::Game, Some(0x03)) => {
-                                                if scenario.note_client_enter_world() {
-                                                    stats.auto_login_events.push(format!(
-                                                        "t={tick_ms} client sent EnterWorld"
-                                                    ));
-                                                }
-                                            }
-                                            _ => {}
                                         }
+                                        // Клиент принял вызов и сам отправил
+                                        // `RequestServerLogin`: это и есть
+                                        // подтверждение выбранного сервера.
+                                        (StreamKind::Login, Some(0x02)) => {
+                                            if scenario.note_client_request_server_login() {
+                                                stats.auto_login_events.push(format!(
+                                                    "t={tick_ms} client sent RequestServerLogin (server request accepted)"
+                                                ));
+                                            }
+                                        }
+                                        // Клиент сам выбрал персонажа: отложенная
+                                        // отправка отменяется, дубль не нужен.
+                                        (StreamKind::Game, Some(0x0d)) => {
+                                            if scenario.note_client_character_selected() {
+                                                stats.auto_login_events.push(format!(
+                                                    "t={tick_ms} client sent CharacterSelected (selected by user)"
+                                                ));
+                                            }
+                                        }
+                                        // Клиент штатно отвечает на `CharSelected`
+                                        // собственным `EnterWorld`; резервный вход
+                                        // тогда не нужен.
+                                        (StreamKind::Game, Some(0x03))
+                                            if scenario.note_client_enter_world() =>
+                                        {
+                                            stats.auto_login_events.push(format!(
+                                                "t={tick_ms} client sent EnterWorld"
+                                            ));
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 _ => {}
@@ -2220,9 +2241,7 @@ pub fn run_watch<T: Transport>(
                             && stats.session_phase == Some(send_phase)
                             && stats.send_ack.is_none()
                             && Instant::now() >= next_send_attempt;
-                        if send_due
-                            && let Some(raw) = send_pending.clone()
-                        {
+                        if send_due && let Some(raw) = send_pending.clone() {
                             let payload_len = raw.len();
                             seq = seq.wrapping_add(1);
                             // Подтверждение и отказ приходят отдельными кадрами;
@@ -2283,7 +2302,8 @@ pub fn run_watch<T: Transport>(
             }
             Err(err) if err.raw_os_error() == Some(ERROR_NO_DATA) => {
                 let _ = err;
-                if !auto_login_fallback(transport, &mut stats, &mut seq, &mut auto_login, deadline) {
+                if !auto_login_fallback(transport, &mut stats, &mut seq, &mut auto_login, deadline)
+                {
                     break;
                 }
             }
@@ -2292,7 +2312,8 @@ pub fn run_watch<T: Transport>(
                     || err.kind() == io::ErrorKind::TimedOut =>
             {
                 let _ = err;
-                if !auto_login_fallback(transport, &mut stats, &mut seq, &mut auto_login, deadline) {
+                if !auto_login_fallback(transport, &mut stats, &mut seq, &mut auto_login, deadline)
+                {
                     break;
                 }
             }
@@ -2619,7 +2640,8 @@ mod tests {
     }
 
     /// Кадр `HelloAck` с совместимыми версиями и ожидаемым `host_pid` (`4242`).
-    fn valid_ack_frame() -> Vec<u8> {        Message::HelloAck {
+    fn valid_ack_frame() -> Vec<u8> {
+        Message::HelloAck {
             protocol: PROTOCOL_VERSION,
             abi: ABI_VERSION,
             capabilities: 0x0f,
@@ -2647,9 +2669,7 @@ mod tests {
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&["typo".to_owned()]).is_err());
         assert!(parse_args(&["watch".to_owned()]).is_err());
-        let bad = ["watch", "--pid", "0"]
-            .map(String::from)
-            .to_vec();
+        let bad = ["watch", "--pid", "0"].map(String::from).to_vec();
         assert!(parse_args(&bad).is_err());
     }
 
@@ -2674,32 +2694,14 @@ mod tests {
 
     #[test]
     fn parses_send_stream_and_defaults_to_game() {
-        let default = parse_args(&["watch", "--pid", "4242"].map(String::from).to_vec()).unwrap();
+        let default = parse_args(&["watch", "--pid", "4242"].map(String::from)).unwrap();
         assert_eq!(default.send_stream, StreamKind::Game);
-        let login = parse_args(
-            &[
-                "watch",
-                "--pid",
-                "4242",
-                "--send-stream",
-                "login",
-            ]
-            .map(String::from)
-            .to_vec(),
-        )
-        .unwrap();
+        let login =
+            parse_args(&["watch", "--pid", "4242", "--send-stream", "login"].map(String::from))
+                .unwrap();
         assert_eq!(login.send_stream, StreamKind::Login);
-        let bad = parse_args(
-            &[
-                "watch",
-                "--pid",
-                "4242",
-                "--send-stream",
-                "other",
-            ]
-            .map(String::from)
-            .to_vec(),
-        );
+        let bad =
+            parse_args(&["watch", "--pid", "4242", "--send-stream", "other"].map(String::from));
         assert!(bad.is_err());
     }
 
@@ -2842,7 +2844,11 @@ mod tests {
         }
         assert_eq!(stats.sent_packet, Some(3));
         assert_eq!(stats.send_ack, Some(0));
-        assert!(stats.format_summary(&opts).contains("send: frame_len=3 ack_status=0"));
+        assert!(
+            stats
+                .format_summary(&opts)
+                .contains("send: frame_len=3 ack_status=0")
+        );
         assert!(stats.to_json(&opts).contains("\"sent_packet\":3"));
     }
 
@@ -2874,11 +2880,7 @@ mod tests {
             })
             .count();
         assert_eq!(sent_packets, 0);
-        assert!(
-            stats
-                .format_summary(&opts)
-                .contains("send: не отправлен")
-        );
+        assert!(stats.format_summary(&opts).contains("send: не отправлен"));
     }
 
     #[test]
@@ -3219,8 +3221,16 @@ mod tests {
         let mut dump = Vec::new();
         let stats = run_watch(&mut transport, &opts, Some(&mut dump)).unwrap();
 
-        assert!(stats.format_summary(&opts).contains("run_id: 20261203-034844-abcdef01"));
-        assert!(stats.to_json(&opts).contains("\"run_id\":\"20261203-034844-abcdef01\""));
+        assert!(
+            stats
+                .format_summary(&opts)
+                .contains("run_id: 20261203-034844-abcdef01")
+        );
+        assert!(
+            stats
+                .to_json(&opts)
+                .contains("\"run_id\":\"20261203-034844-abcdef01\"")
+        );
         assert_eq!(stats.run_id.as_deref(), Some("20261203-034844-abcdef01"));
     }
 
@@ -3251,7 +3261,10 @@ mod tests {
         let mut opts = opts_example();
         opts.ping_ms = 0;
         let stats = run_watch(&mut transport, &opts, None).unwrap();
-        assert!(stats.fatal_error.is_some(), "чужой host_pid должен быть фатальным");
+        assert!(
+            stats.fatal_error.is_some(),
+            "чужой host_pid должен быть фатальным"
+        );
         assert!(stats.to_json(&opts).contains("\"status\":\"error\""));
 
         // Несовместимый ABI — тоже отказ.
@@ -3284,7 +3297,9 @@ mod tests {
             pkt_flags: ghostline_proto::PKT_DECRYPTED,
             raw: vec![0x03, 0x00, 0x38],
         };
-        transport.incoming.push_back(early.encode_frame(0, 1).unwrap());
+        transport
+            .incoming
+            .push_back(early.encode_frame(0, 1).unwrap());
         transport.incoming.push_back(
             Message::HelloAck {
                 protocol: PROTOCOL_VERSION,
@@ -3335,13 +3350,7 @@ mod tests {
     #[test]
     fn full_flags_include_raw_and_run_id() {
         let args = [
-            "watch",
-            "--pid",
-            "77",
-            "--raw",
-            "--run-id",
-            "abc-123",
-            "--json",
+            "watch", "--pid", "77", "--raw", "--run-id", "abc-123", "--json",
         ]
         .map(String::from)
         .to_vec();
@@ -3423,9 +3432,15 @@ mod tests {
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
         // Сокетный дубль зашифрован и не должен запускать сценарий.
-        assert!(scenario
-            .on_packet(StreamKind::Login, ghostline_proto::PKT_AUTH_STREAM, &login_ok)
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok
+                )
+                .is_empty()
+        );
         let first = scenario.on_packet(
             StreamKind::Login,
             ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
@@ -3436,33 +3451,39 @@ mod tests {
         assert!(first.is_empty());
         assert!(scenario.login_ids.is_some());
         // Повторный LoginOk ничего не меняет.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         // До клиентского `0x05` список серверов ещё не запрашивался.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &packet(0x04),
+                )
+                .is_empty()
+        );
         // Клиент подтвердил соглашение и отправил `RequestServerList`.
         assert!(scenario.note_client_request_server_list());
         assert!(!scenario.note_client_request_server_list());
         // `ServerList` только показывает окно выбора сервера: синтетический
         // `RequestServerLogin` по умолчанию не отправляется.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &packet(0x04),
+                )
+                .is_empty()
+        );
         // Человек выбрал сервер, клиент отправил `0x02` сам.
         assert!(scenario.note_client_request_server_login());
         assert!(!scenario.note_client_request_server_login());
@@ -3525,13 +3546,15 @@ mod tests {
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         assert!(scenario.note_client_request_server_list());
         let scheduled = scenario.on_packet(
             StreamKind::Login,
@@ -3550,13 +3573,15 @@ mod tests {
         // Клиент сам отправил `0x02`: повторные синтетические попытки не нужны.
         assert!(scenario.note_client_request_server_login());
         assert!(!scenario.note_client_request_server_login());
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &packet(0x04),
+                )
+                .is_empty()
+        );
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
@@ -3572,13 +3597,15 @@ mod tests {
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         assert!(scenario.note_client_request_server_list());
 
         // Нужный сервер стоит вторым: сценарий обязан взять его запись, а не
@@ -3587,13 +3614,15 @@ mod tests {
             (1, [0x05, 0x4b, 0xba, 0x12], 7778),
             (7, [0x0a, 0x00, 0x00, 0x01], 7779),
         ]);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &list,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &list,
+                )
+                .is_empty()
+        );
         assert_eq!(
             scenario.frames_if_due(Instant::now()),
             vec![AutoLoginFrame::ServerLogin {
@@ -3606,13 +3635,15 @@ mod tests {
         // Клиент сам отправил `0x02` после вызова: повторный список не
         // планирует новый запрос.
         assert!(scenario.note_client_request_server_login());
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &list,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &list,
+                )
+                .is_empty()
+        );
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
@@ -3628,22 +3659,26 @@ mod tests {
             packet_delay_ms: 1500,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         assert!(scenario.note_client_request_server_list());
         let list = server_list_frame(&[(7, [0x0a, 0x00, 0x00, 0x01], 7779)]);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &list,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &list,
+                )
+                .is_empty()
+        );
         // Запрос ещё ждёт паузы, но человек успел выбрать сервер сам.
         assert!(scenario.next_pending_at().is_some());
         assert!(scenario.note_client_request_server_login());
@@ -3663,30 +3698,36 @@ mod tests {
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         assert!(scenario.note_client_request_server_list());
         // Обрезанный кадр и список без нужного `serverId` не дают запроса.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &packet(0x04),
+                )
+                .is_empty()
+        );
         let other = server_list_frame(&[(1, [0x05, 0x4b, 0xba, 0x12], 7778)]);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &other,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &other,
+                )
+                .is_empty()
+        );
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
@@ -3713,7 +3754,10 @@ mod tests {
             })
         );
         assert_eq!(server_list_entry(&list, 2), None);
-        assert_eq!(server_list_entry(&list[..SERVER_LIST_HEADER_LEN + 5], 1), None);
+        assert_eq!(
+            server_list_entry(&list[..SERVER_LIST_HEADER_LEN + 5], 1),
+            None
+        );
     }
 
     #[test]
@@ -3729,13 +3773,15 @@ mod tests {
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
         let scheduled_at = Instant::now();
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         // Первая попытка ждёт короткую `initial_delay_ms`, а не полный предел:
         // экран соглашения обычно готов раньше, а ранний кадр 0.1.206 терялся.
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
@@ -3761,13 +3807,15 @@ mod tests {
         );
 
         // Ответный `ServerList` подтверждает готовность и снимает повтор.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &packet(0x04),
+                )
+                .is_empty()
+        );
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
         assert!(scenario.next_pending_at().is_none());
 
@@ -3786,13 +3834,15 @@ mod tests {
             initial_delay_ms: 500,
             packet_delay_ms: 5000,
         });
-        assert!(second
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            second
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         let due = second.next_pending_at().expect("кадр запланирован");
         assert!(second.note_client_request_server_list());
         assert!(second.frames_if_due(due).is_empty());
@@ -3811,13 +3861,15 @@ mod tests {
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         // Каждая отправка без ответа планирует следующую, пока не исчерпан
         // лимит: четыре попытки, затем сценарий ждёт человека или отказа.
         for _ in 0..MAX_SERVER_LIST_ATTEMPTS {
@@ -3843,17 +3895,21 @@ mod tests {
         let list = server_list_frame(&[(7, [0x0a, 0x00, 0x00, 0x01], 7779)]);
         let auth_flags = ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM;
 
-        assert!(scenario
-            .on_packet(StreamKind::Login, auth_flags, &login_ok)
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(StreamKind::Login, auth_flags, &login_ok)
+                .is_empty()
+        );
         assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
         scenario.note_server_list_sent();
 
         // Сервер принял `0x05` и ответил списком: сценарий просит клиента
         // выбрать сервер.
-        assert!(scenario
-            .on_packet(StreamKind::Login, auth_flags, &list)
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(StreamKind::Login, auth_flags, &list)
+                .is_empty()
+        );
         assert_eq!(
             scenario.frames_if_due(Instant::now()),
             vec![AutoLoginFrame::ServerLogin {
@@ -3877,9 +3933,11 @@ mod tests {
 
         // Повторный список и успешный ответ клиента снимают ожидание: через
         // любое время новых `0x05` не будет.
-        assert!(scenario
-            .on_packet(StreamKind::Login, auth_flags, &list)
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(StreamKind::Login, auth_flags, &list)
+                .is_empty()
+        );
         assert_eq!(
             scenario
                 .frames_if_due(Instant::now() + Duration::from_secs(1))
@@ -3888,9 +3946,11 @@ mod tests {
         );
         scenario.note_server_login_sent();
         assert!(scenario.note_client_request_server_login());
-        assert!(scenario
-            .frames_if_due(Instant::now() + Duration::from_secs(30))
-            .is_empty());
+        assert!(
+            scenario
+                .frames_if_due(Instant::now() + Duration::from_secs(30))
+                .is_empty()
+        );
         assert!(scenario.next_pending_at().is_none());
     }
 
@@ -3906,32 +3966,38 @@ mod tests {
             packet_delay_ms: 0,
         });
         let login_ok = login_ok_frame_bytes(0x1111_1111, 0x2222_2222);
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &login_ok,
-            )
-            .is_empty());
+        assert!(
+            scenario
+                .on_packet(
+                    StreamKind::Login,
+                    ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                    &login_ok,
+                )
+                .is_empty()
+        );
         assert!(scenario.note_client_request_server_list());
         for _ in 0..MAX_SERVER_LOGIN_ATTEMPTS {
-            assert!(scenario
+            assert!(
+                scenario
+                    .on_packet(
+                        StreamKind::Login,
+                        ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+                        &packet(0x04),
+                    )
+                    .is_empty()
+            );
+            assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
+        }
+        // Лимит исчерпан: следующий список уже не вызывает отправку.
+        assert!(
+            scenario
                 .on_packet(
                     StreamKind::Login,
                     ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
                     &packet(0x04),
                 )
-                .is_empty());
-            assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
-        }
-        // Лимит исчерпан: следующий список уже не вызывает отправку.
-        assert!(scenario
-            .on_packet(
-                StreamKind::Login,
-                ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
-                &packet(0x04),
-            )
-            .is_empty());
+                .is_empty()
+        );
         assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
@@ -3971,12 +4037,7 @@ mod tests {
                 )
                 .is_empty()
         );
-        assert_eq!(
-            scenario
-                .frames_if_due(Instant::now())
-                .len(),
-            1
-        );
+        assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
         assert!(
             scenario
                 .on_packet(
@@ -4007,43 +4068,41 @@ mod tests {
         // Первый список: отправка запланирована.
         assert!(
             scenario
-                .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
+                .on_packet(
+                    StreamKind::Game,
+                    ghostline_proto::PKT_DECRYPTED,
+                    &packet(0x13)
+                )
                 .is_empty()
         );
-        assert_eq!(
-            scenario
-                .frames_if_due(Instant::now())
-                .len(),
-            1
-        );
+        assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
         // Сервер не принял выбор и прислал список снова: каждая следующая
         // попытка планируется, пока не исчерпан лимит.
         for _ in 1..MAX_CHARACTER_SELECT_ATTEMPTS {
             assert!(
                 scenario
-                    .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
+                    .on_packet(
+                        StreamKind::Game,
+                        ghostline_proto::PKT_DECRYPTED,
+                        &packet(0x13)
+                    )
                     .is_empty()
             );
             assert!(scenario.character_selection_rejected());
-            assert_eq!(
-                scenario
-                    .frames_if_due(Instant::now())
-                    .len(),
-                1
-            );
+            assert_eq!(scenario.frames_if_due(Instant::now()).len(), 1);
         }
         // Лимит исчерпан: повторный список больше не планирует отправку.
         assert!(
             scenario
-                .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
+                .on_packet(
+                    StreamKind::Game,
+                    ghostline_proto::PKT_DECRYPTED,
+                    &packet(0x13)
+                )
                 .is_empty()
         );
         assert!(scenario.character_selection_rejected());
-        assert!(
-            scenario
-                .frames_if_due(Instant::now())
-                .is_empty()
-        );
+        assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
     #[test]
@@ -4059,18 +4118,18 @@ mod tests {
         });
         assert!(
             scenario
-                .on_packet(StreamKind::Game, ghostline_proto::PKT_DECRYPTED, &packet(0x13))
+                .on_packet(
+                    StreamKind::Game,
+                    ghostline_proto::PKT_DECRYPTED,
+                    &packet(0x13)
+                )
                 .is_empty()
         );
         // Человек выбрал персонажа сам: отложенная отправка отменяется, и
         // сервер не получает второй выбор.
         assert!(scenario.note_client_character_selected());
         assert!(!scenario.note_client_character_selected());
-        assert!(
-            scenario
-                .frames_if_due(Instant::now())
-                .is_empty()
-        );
+        assert!(scenario.frames_if_due(Instant::now()).is_empty());
     }
 
     #[test]

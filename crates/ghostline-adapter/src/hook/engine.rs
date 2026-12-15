@@ -59,7 +59,7 @@ impl EngineRvas {
     /// `Engine.dll::WSASend` — найдено сканером сигнатур (sub esp, 28 паттерн).
     /// Это внутренняя функция-враппер, через которую движок вызывает ws2_32!WSASend.
     /// Хукание этого тела даст доступ к OUT пакетам ДО шифрования.
-    pub const WSASend: u32 = 0x427950;
+    pub const WSASEND: u32 = 0x427950;
     /// `UNetConnection::SendPacket(FOutBunch&)` — отправка пакета (plaintext перед шифрованием).
     /// В некоторых билдах это отдельная функция от SendRawBunch. RVA требует сканирования.
     pub const SEND_PACKET: u32 = 0x464800;
@@ -187,7 +187,7 @@ pub const BODY_PROBES: [BodyProbe; 9] = [
     },
     BodyProbe {
         label: "wsasend",
-        rva: EngineRvas::WSASend,
+        rva: EngineRvas::WSASEND,
     },
     BodyProbe {
         label: "sendpacket",
@@ -640,7 +640,7 @@ mod tests {
         // Смещение внутри объекта сокета, а не внутри образа: проверка
         // `rva_in_image` к нему не применима, поэтому убеждаемся, что значение
         // заметно больше начала образа и не совпало с размером модуля.
-        assert!(CRYPTO_ENABLED_OFFSET > 0x1000);
+        const { assert!(CRYPTO_ENABLED_OFFSET > 0x1000) };
         assert_ne!(CRYPTO_ENABLED_OFFSET, ENGINE_IMAGE_SIZE);
     }
 

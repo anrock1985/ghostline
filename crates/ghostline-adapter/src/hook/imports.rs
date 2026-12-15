@@ -69,9 +69,10 @@ fn import_descriptors<M: ImageMemory>(memory: &M) -> Vec<ImportDescriptor> {
     let Some(directories) = optional_header.checked_add(OPTIONAL_HEADER_DATA_DIRECTORIES) else {
         return descriptors;
     };
-    let Some(import_rva) =
-        read_u32(memory, directories.wrapping_add(IMAGE_DIRECTORY_ENTRY_IMPORT * 8))
-    else {
+    let Some(import_rva) = read_u32(
+        memory,
+        directories.wrapping_add(IMAGE_DIRECTORY_ENTRY_IMPORT * 8),
+    ) else {
         return descriptors;
     };
     if import_rva == 0 {
@@ -79,7 +80,8 @@ fn import_descriptors<M: ImageMemory>(memory: &M) -> Vec<ImportDescriptor> {
     }
 
     for descriptor_index in 0..MAX_DESCRIPTORS {
-        let Some(descriptor) = import_rva.checked_add(descriptor_index as u32 * IMPORT_DESCRIPTOR_SIZE)
+        let Some(descriptor) =
+            import_rva.checked_add(descriptor_index as u32 * IMPORT_DESCRIPTOR_SIZE)
         else {
             break;
         };

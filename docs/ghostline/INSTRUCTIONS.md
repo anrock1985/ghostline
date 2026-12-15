@@ -62,7 +62,7 @@
 В PowerShell из папки релиза:
 
 ```powershell
-Get-FileHash .\ghostline-agent.exe, .\ghostline-launcher.exe, .\INSTRUCTIONS.md, .\ghostline.ini, .\README.md -Algorithm SHA256
+Get-FileHash .\ghostline-agent.exe, .\ghostline-launcher.exe, .\INSTRUCTIONS.md, .\error-catalog.md, .\ghostline.ini, .\README.md -Algorithm SHA256
 ```
 
 Сравните полученные значения с `SHA256SUMS.txt`. Регистр букв не важен

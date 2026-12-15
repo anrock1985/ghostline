@@ -68,9 +68,8 @@ pub mod runtime;
 /// Реэкспорт типов и функций из runtime для scanner.rs
 #[cfg(windows)]
 pub use runtime::{
-    VirtualQuery, MemoryBasicInformation, MEM_COMMIT,
-    PAGE_READONLY, PAGE_READWRITE_, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    MEM_COMMIT, MemoryBasicInformation, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE_, VirtualQuery,
 };
 
 /// Длина перезаписываемой части пролога: префикс (6) + `imm32` push (4).

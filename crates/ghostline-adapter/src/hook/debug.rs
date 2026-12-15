@@ -428,7 +428,11 @@ impl DebugState {
     /// файлового ввода-вывода, ни форматирования (`INV-GL-11`). Если замок
     /// занят IPC-потоком, состояние не сохраняется — следующая попытка придёт
     /// со следующим пакетом.
-    pub fn record_gamecrypt_state(&self, decrypt: bool, key: *const u8) {
+    /// # Safety
+    ///
+    /// `key` должен указывать на доступные для чтения 17 байт; вызов
+    /// выполняется из детура GameCrypt с ключом, переданным в `key`.
+    pub unsafe fn record_gamecrypt_state(&self, decrypt: bool, key: *const u8) {
         if key.is_null() {
             return;
         }
@@ -444,6 +448,7 @@ impl DebugState {
             return;
         }
         let mut state = [0_u8; 17];
+        // Чтение источника не выходит за 17 байт ключа GameCrypt.
         unsafe {
             std::ptr::copy_nonoverlapping(key, state.as_mut_ptr(), state.len());
         }
@@ -462,7 +467,9 @@ impl DebugState {
 
     /// Запоминает базу `Engine.dll` для перевода vtable объектов в RVA.
     pub fn set_engine_base(&self, base: u32) {
-        self.counters.engine_base.store(u64::from(base), Ordering::SeqCst);
+        self.counters
+            .engine_base
+            .store(u64::from(base), Ordering::SeqCst);
     }
 
     /// Учитывает вызов зонда обработчика приёма.
@@ -679,10 +686,7 @@ impl DebugState {
     /// вызывается (значит, какой класс сокета живой), включена ли у объекта
     /// крипта (`[this+0x50BC]`) и каким ключом/алгоритмом шифруется тело.
     fn recv_probe_snapshot(&self) -> String {
-        let client_hits = self
-            .counters
-            .recv_probe_client_hits
-            .load(Ordering::Relaxed);
+        let client_hits = self.counters.recv_probe_client_hits.load(Ordering::Relaxed);
         let auth_hits = self.counters.recv_probe_auth_hits.load(Ordering::Relaxed);
         if client_hits == 0 && auth_hits == 0 {
             return "recv probe: не срабатывал (ни один +0x74 не вызывался)\n".to_owned();
@@ -696,7 +700,9 @@ impl DebugState {
             self.counters
                 .recv_probe_client_align8
                 .load(Ordering::Relaxed),
-            self.counters.recv_probe_auth_crypto_on.load(Ordering::Relaxed),
+            self.counters
+                .recv_probe_auth_crypto_on
+                .load(Ordering::Relaxed),
             self.counters.recv_probe_auth_align8.load(Ordering::Relaxed),
             self.counters
                 .recv_probe_plaintext_published
@@ -749,7 +755,11 @@ impl DebugState {
         out.push_str(&format!(
             "  capture: path={capture_path} this=0x{:08x} vtable=0x{:08x} \
              crypto_flag={} frame_len={} state_offset=0x{:x}\n",
-            capture.this, capture.vtable, capture.crypto_flag, capture.frame_len, capture.state_offset
+            capture.this,
+            capture.vtable,
+            capture.crypto_flag,
+            capture.frame_len,
+            capture.state_offset
         ));
         // Слоты живой vtable и цели их `E9` компактны (6 слов) и решают вопрос
         // «совпадает ли память с файлом», поэтому печатаются в каждой строке.
@@ -925,9 +935,7 @@ impl DebugState {
         ));
         let gc_dec = self.counters.gamecrypt_decrypt_hits.load(Ordering::Relaxed);
         let gc_enc = self.counters.gamecrypt_encrypt_hits.load(Ordering::Relaxed);
-        out.push_str(&format!(
-            "gamecrypt: decrypt={gc_dec} encrypt={gc_enc}\n"
-        ));
+        out.push_str(&format!("gamecrypt: decrypt={gc_dec} encrypt={gc_enc}\n"));
         for (label, slot) in [
             ("IN", &self.counters.gamecrypt_decrypt_key17),
             ("OUT", &self.counters.gamecrypt_encrypt_key17),
@@ -1156,7 +1164,8 @@ mod tests {
             "слоты живой vtable должны печататься в RVA: {first}"
         );
         assert!(
-            first.contains("live vtable targets rva(+70..+84): 0012b410 00120e60 00101fd0 00003116"),
+            first
+                .contains("live vtable targets rva(+70..+84): 0012b410 00120e60 00101fd0 00003116"),
             "цели переходов должны печататься в RVA: {first}"
         );
         assert!(

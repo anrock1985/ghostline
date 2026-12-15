@@ -15,8 +15,7 @@ use std::fmt;
 use std::io;
 
 /// Эталонный SHA-256 `l2.exe` профиля `ls-x10` (в нижнем регистре hex).
-pub const L2_SHA256_HEX: &str =
-    "790d9068796714389d82a400d14d26dcb9e6ecdfc6c2b5eba92ebd1a441b10ee";
+pub const L2_SHA256_HEX: &str = "790d9068796714389d82a400d14d26dcb9e6ecdfc6c2b5eba92ebd1a441b10ee";
 
 /// Эталонный SHA-256 `Engine.dll` профиля `ls-x10` (в нижнем регистре hex).
 pub const ENGINE_SHA256_HEX: &str =
@@ -48,10 +47,7 @@ pub const PHASE_MARKERS: super::session::PhaseMarkers = super::session::PhaseMar
 #[derive(Debug)]
 pub enum ProfileError {
     /// Не удалось прочитать файл (нет доступа, нет файла).
-    Io {
-        path: String,
-        error: io::ErrorKind,
-    },
+    Io { path: String, error: io::ErrorKind },
     /// SHA-256 файла не совпал с эталоном профиля.
     HashMismatch {
         path: String,
@@ -71,7 +67,10 @@ impl fmt::Display for ProfileError {
                 expected,
                 actual,
             } => {
-                write!(f, "SHA-256 {path} не совпал: ожидался {expected}, получен {actual}")
+                write!(
+                    f,
+                    "SHA-256 {path} не совпал: ожидался {expected}, получен {actual}"
+                )
             }
         }
     }

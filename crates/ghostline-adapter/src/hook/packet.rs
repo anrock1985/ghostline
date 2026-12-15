@@ -69,7 +69,8 @@ impl PacketAssembler {
         let mut packets = Vec::new();
         let mut offset = 0;
         while offset + 2 <= self.pending.len() {
-            let declared = u16::from_le_bytes([self.pending[offset], self.pending[offset + 1]]) as usize;
+            let declared =
+                u16::from_le_bytes([self.pending[offset], self.pending[offset + 1]]) as usize;
             if declared < MIN_PACKET_LEN {
                 // Поток перестал быть согласованным: сбрасываем хвост, чтобы не
                 // копить мусор, и сообщаем вызывающему.
@@ -107,12 +108,7 @@ pub fn packet_in(tick_ms: u64, packet: Vec<u8>, flags: u8) -> Message {
 /// `RING_IN` общий для игрового и авторизационного соединений; признак берётся
 /// из флагов кадра (`ObservedPacket::stream`), поэтому login/char-select пакеты
 /// не выдают себя за игровые.
-pub fn packet_in_streamed(
-    tick_ms: u64,
-    packet: Vec<u8>,
-    flags: u8,
-    stream: StreamKind,
-) -> Message {
+pub fn packet_in_streamed(tick_ms: u64, packet: Vec<u8>, flags: u8, stream: StreamKind) -> Message {
     Message::PacketIn {
         tick_ms,
         stream,
@@ -195,7 +191,10 @@ mod tests {
         // Move 0x01 длиной 5, Say2 0x38 длиной 3.
         let bytes = [0x05, 0x00, 0x01, 0xAA, 0xBB, 0x03, 0x00, 0x38];
         let packets = asm.push(&bytes).unwrap();
-        assert_eq!(packets, vec![vec![0x05, 0x00, 0x01, 0xAA, 0xBB], vec![0x03, 0x00, 0x38]]);
+        assert_eq!(
+            packets,
+            vec![vec![0x05, 0x00, 0x01, 0xAA, 0xBB], vec![0x03, 0x00, 0x38]]
+        );
         assert_eq!(asm.pending_len(), 0);
     }
 
@@ -210,7 +209,10 @@ mod tests {
         // Второй кусок завершает пакет и добавляет целый.
         let second = [0xBB, 0x03, 0x00, 0x38];
         let packets = asm.push(&second).unwrap();
-        assert_eq!(packets, vec![vec![0x05, 0x00, 0x01, 0xAA, 0xBB], vec![0x03, 0x00, 0x38]]);
+        assert_eq!(
+            packets,
+            vec![vec![0x05, 0x00, 0x01, 0xAA, 0xBB], vec![0x03, 0x00, 0x38]]
+        );
         assert_eq!(asm.pending_len(), 0);
     }
 

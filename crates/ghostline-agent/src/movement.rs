@@ -52,6 +52,18 @@ pub(crate) fn confirms_position(event: &WorldEvent, object_id: u32) -> bool {
     }
 }
 
+/// Адаптер и агент на Windows читают один и тот же счётчик времени от загрузки ОС.
+pub(crate) fn adapter_clock_ms() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        Some(unsafe { winapi::um::sysinfoapi::GetTickCount64() })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 impl MovementEpoch {
     pub(crate) fn matches(self, world: &World) -> bool {
         world.entered_world
@@ -246,17 +258,5 @@ mod tests {
         );
         world.apply(WorldEvent::Logout, 13);
         assert!(!current.matches(&world));
-    }
-}
-
-/// Адаптер и агент на Windows читают один и тот же счётчик времени от загрузки ОС.
-pub(crate) fn adapter_clock_ms() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        Some(unsafe { winapi::um::sysinfoapi::GetTickCount64() })
-    }
-    #[cfg(not(windows))]
-    {
-        None
     }
 }

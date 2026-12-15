@@ -42,10 +42,9 @@ use super::rtti::{
     SocketClass, SocketVtables, enumerate_rtti_names, image_size_from_headers,
     resolve_socket_classes,
 };
-use super::scanner::{ScanResult, learn_signature_from_backward_scan};
+use super::scanner::ScanResult;
 use super::signature_cache::SignatureCache;
-use super::signature_debug::find_function_entry_backward_default;
-use super::{HookError, InlineHook, PROLOGUE_LEN, SlotHook, ThunkHook, encode_jmp_rel32};
+use super::{HookError, InlineHook, PROLOGUE_LEN, SlotHook, ThunkHook};
 use crate::backend;
 use crate::diag;
 use ghostline_proto::{PKT_DECRYPTED, StreamKind};
@@ -162,7 +161,7 @@ fn notify_out_packet() {
 
 /// Проверяет кадр и публикует его в направление `OUT`.
 fn publish_out_meta(meta: OutPacketMeta) {
-    if meta.buf_ptr.is_null() || meta.len < 2 || meta.len > 0xFFFF {
+    if meta.buf_ptr.is_null() || meta.len < 2 {
         debug().record_out_publish(false);
         return;
     }
@@ -595,7 +594,6 @@ static AUTH_SOCKET_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SOCKET_STREAM_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SOCKET_STREAM_IS_AUTH: AtomicBool = AtomicBool::new(false);
 
-
 /// Поток, который прямо сейчас исполняет `SendPacket` через клиентский `Send`.
 ///
 /// Ноль — синтетической отправки нет. Пока флаг выставлен, шифр-детур
@@ -664,43 +662,39 @@ static BODY_TRAMPS: [AtomicUsize; BODY_PROBES.len()] =
 #[cfg(target_arch = "x86")]
 extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
     debug().record_body_hit(index);
-    
+
     // Только для send_cand1/2/3 (индексы 5, 6, 7) захватываем OUT пакеты
-    if index >= 5 && index <= 7 {
+    if (5..=7).contains(&index) {
         if orig_esp.is_null() {
             return;
         }
-        
+
         // orig_esp указывает на область pushad. Оригинальные аргументы на orig_esp + 36 байт (9 u32).
         // thiscall: [orig_esp+36]=ret, [+40]=this, [+44]=buf, [+48]=len
-        let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8;  // +44 байт
-        let len = unsafe { *orig_esp.add(12) } as u16;           // +48 байт
-        
+        let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8; // +44 байт
+        let len = unsafe { *orig_esp.add(12) } as u16; // +48 байт
+
         // Быстрая валидация L2 пакета
-        if !buf_ptr.is_null() && len > 0 && len <= 0xFFFF && len >= packet::MIN_PACKET_LEN as u16 {
-            // Проверяем объявленную длину
-            if len >= 2 {
-                let declared_len =
-                    unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u16 };
-                if declared_len == len {
-                    let meta = OutPacketMeta {
-                        buf_ptr,
-                        len,
-                        probe_index: index as u8,
-                        _pad: [0; 5],
-                        tick_ms: crate::hook::debug_logger::now_ms(),
-                    };
-                    // Lock-free push (drop if full - acceptable for observation)
-                    let pushed = out_packet_ring().try_push(meta);
-                    debug().record_out_push(pushed);
-                    if pushed {
-                        notify_out_packet();
-                    }
+        if !buf_ptr.is_null() && len >= packet::MIN_PACKET_LEN as u16 {
+            let declared_len = unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) };
+            if declared_len == len {
+                let meta = OutPacketMeta {
+                    buf_ptr,
+                    len,
+                    probe_index: index as u8,
+                    _pad: [0; 5],
+                    tick_ms: crate::hook::debug_logger::now_ms(),
+                };
+                // Lock-free push (drop if full - acceptable for observation)
+                let pushed = out_packet_ring().try_push(meta);
+                debug().record_out_push(pushed);
+                if pushed {
+                    notify_out_packet();
                 }
             }
         }
     }
-    
+
     // NOTA: start_out_publisher() убран отсюда — publisher запускается при инициализации
     // в engine_hook::install, чтобы избежать создания потока из контекста хука.
 }
@@ -711,11 +705,11 @@ extern "C" fn record_body_probe(index: usize, orig_esp: *const u32) {
 #[cfg(target_arch = "x86")]
 extern "C" fn record_body_probe_wsasend(index: usize, orig_esp: *const u32) {
     debug().record_body_hit(index);
-    
+
     if orig_esp.is_null() {
         return;
     }
-    
+
     // orig_esp указывает на область pushad (32 байта).
     // После pushad стек вызова WSASend(stdcall):
     //   [orig_esp + 36] = return address
@@ -725,24 +719,24 @@ extern "C" fn record_body_probe_wsasend(index: usize, orig_esp: *const u32) {
     //   ...
     // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
     // WSABUF: len (u32), buf (u8*)
-    let socket = unsafe { *orig_esp.add(10) } as u32;           // +40 байт (s)
-    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32;  // +44 байт (lpBuffers)
-    let buf_count = unsafe { *orig_esp.add(12) } as u32;         // +48 байт (dwBufferCount)
-    
+    let socket = unsafe { *orig_esp.add(10) }; // +40 байт (s)
+    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32; // +44 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(12) }; // +48 байт (dwBufferCount)
+
     if lp_buffers.is_null() || buf_count == 0 {
         return;
     }
-    
+
     // Читаем первый WSABUF: len (4 байта), buf (4 байта)
-    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_len = unsafe { *lp_buffers };
     let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
-    
+
     if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
         diag::log_line(&format!(
             "body_probe_wsasend: hit! buf=0x{:08x} len={} count={}",
             first_buf_ptr as usize, first_buf_len, buf_count
         ));
-        
+
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
             let declared_len =
@@ -823,8 +817,6 @@ body_probe_detour!(body_probe5, 5);
 #[cfg(target_arch = "x86")]
 body_probe_detour!(body_probe6, 6);
 #[cfg(target_arch = "x86")]
-body_probe_detour!(body_probe7, 7);
-#[cfg(target_arch = "x86")]
 body_probe_detour!(body_probe8, 8);
 
 /// Кастомный детур для WSASend body probe (index 7) — извлекает WSABUF параметры и публикует OUT пакеты.
@@ -860,8 +852,8 @@ fn body_probe_detour(index: usize) -> usize {
         4 => body_probe4 as *const () as usize,
         5 => body_probe5 as *const () as usize,
         6 => body_probe6 as *const () as usize,
-        7 => body_probe_wsasend as *const () as usize,  // WSASend custom detour
-        8 => body_probe8 as *const () as usize,       // SendPacket custom detour
+        7 => body_probe_wsasend as *const () as usize, // WSASend custom detour
+        8 => body_probe8 as *const () as usize,        // SendPacket custom detour
         _ => 0,
     }
 }
@@ -1155,8 +1147,7 @@ fn log_login_exports(
         {
             continue;
         }
-        let body =
-            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        let body = crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
         diag::log_line(&format!(
             "exports[{label}]: name={} thunk=0x{:x} body=0x{body:x} va=0x{:08x}",
             entry.name,
@@ -1206,8 +1197,7 @@ fn log_login_bodies(
             ));
             continue;
         };
-        let body =
-            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        let body = crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
         diag::log_line(&format!(
             "login_body[{label}]: {} body=0x{body:x} va=0x{:08x}",
             entry.name,
@@ -1229,8 +1219,7 @@ fn log_login_bodies(
         .iter()
         .filter(|entry| entry.name.contains("Connect") && entry.name.contains("CAuthSocket"))
     {
-        let body =
-            crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
+        let body = crate::hook::exports::follow_export_thunk(image, entry.function_rva, image_size);
         diag::log_line(&format!(
             "login_body[{label}]: {} body=0x{body:x} va=0x{:08x}",
             entry.name,
@@ -1256,8 +1245,8 @@ fn log_login_bodies(
 /// Печатает RTTI-имена классов, относящиеся к экрану входа и сети.
 fn log_keyword_rtti(label: &str, image: &impl ImageMemory, size: u32) {
     const KEYWORDS: [&str; 12] = [
-        "Login", "Auth", "Account", "Connect", "Socket", "Server", "Wnd", "Window", "Net",
-        "User", "Password", "Guard",
+        "Login", "Auth", "Account", "Connect", "Socket", "Server", "Wnd", "Window", "Net", "User",
+        "Password", "Guard",
     ];
     const LIMIT: usize = 500;
     let names = enumerate_rtti_names(image, size);
@@ -1350,9 +1339,7 @@ fn body_calls_absolute_slot(body_va: u32, slot_va: u32) -> bool {
     let needle = slot_va.to_le_bytes();
     let mut index = 0_usize;
     while index + 6 <= WINDOW {
-        if bytes[index] == 0xff
-            && bytes[index + 1] == 0x15
-            && bytes[index + 2..index + 6] == needle
+        if bytes[index] == 0xff && bytes[index + 1] == 0x15 && bytes[index + 2..index + 6] == needle
         {
             return true;
         }
@@ -1445,7 +1432,7 @@ fn log_hex_block(label: &str, addr: usize, max: usize) {
 fn safe_ebp_chain(mut ebp: usize) -> Vec<usize> {
     let mut frames = Vec::new();
     for _ in 0..32 {
-        if ebp < 0x10000 || ebp >= 0x7fff_f000 || ebp & 3 != 0 {
+        if !(0x10000..0x7fff_f000).contains(&ebp) || ebp & 3 != 0 {
             break;
         }
         if !range_is_readable(ebp, 8) {
@@ -1621,10 +1608,12 @@ fn log_unh_instances(reason: &str) {
         } else {
             -1
         };
-        let mark = if *instance == hooked_this { " same-as-hook" } else { "" };
-        described.push(format!(
-            "0x{instance:08x}(server_id={server_id}){mark}"
-        ));
+        let mark = if *instance == hooked_this {
+            " same-as-hook"
+        } else {
+            ""
+        };
+        described.push(format!("0x{instance:08x}(server_id={server_id}){mark}"));
     }
     diag::log_line(&format!(
         "server_select: instances={reason} vtable=0x{vtable_va:08x} \
@@ -1686,8 +1675,8 @@ fn find_server_login_handler_impl(reason: &str, verbose: bool) -> Option<u32> {
             ])
         };
         let primary_ok = word(0) == vtable_va;
-        let secondary_ok = secondary_va != 0
-            && word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET) == secondary_va;
+        let secondary_ok =
+            secondary_va != 0 && word(SERVER_LOGIN_SECONDARY_VTABLE_OFFSET) == secondary_va;
         let marker_ok = word(SERVER_LOGIN_HANDLER_MARKER_OFFSET) == SERVER_LOGIN_HANDLER_MARKER;
         if verbose {
             described.push(format!(
@@ -1704,7 +1693,7 @@ fn find_server_login_handler_impl(reason: &str, verbose: bool) -> Option<u32> {
         // Все проверки пройдены: из подходящих берётся объект с наименьшим
         // адресом. `UNetworkHandler` логина создаётся раньше игрового, и в
         // прогонах `0.1.214`/`0.1.215` ручной вызов попадал именно в него.
-        let replace = best.map_or(true, |best_addr| instance < best_addr);
+        let replace = best.is_none_or(|best_addr| instance < best_addr);
         if replace {
             best = Some(instance);
         }
@@ -1826,7 +1815,8 @@ fn auth_login_handler_is_live(handler: u32) -> bool {
     {
         return false;
     }
-    read_u32_checked(address + SERVER_LOGIN_HANDLER_MARKER_OFFSET) == Some(SERVER_LOGIN_HANDLER_MARKER)
+    read_u32_checked(address + SERVER_LOGIN_HANDLER_MARKER_OFFSET)
+        == Some(SERVER_LOGIN_HANDLER_MARKER)
 }
 
 /// Вызывает клиентский `RequestAuthLogin` в игровом потоке.
@@ -1878,7 +1868,11 @@ fn execute_auth_login_request() {
     };
     AUTH_LOGIN_READY_HANDLER.store(0, Ordering::SeqCst);
 
-    let user: Vec<u16> = request.user.encode_utf16().chain(std::iter::once(0)).collect();
+    let user: Vec<u16> = request
+        .user
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let password: Vec<u16> = request
         .password
         .encode_utf16()
@@ -1962,7 +1956,11 @@ extern "C" fn record_server_login(esp_after_pushad: *const u32) {
     }
     diag::log_line(&format!("server_select:   chain={chain}"));
 
-    log_hex_block("server_select:   paramstack", arg1, SERVER_SELECT_PARAM_DUMP);
+    log_hex_block(
+        "server_select:   paramstack",
+        arg1,
+        SERVER_SELECT_PARAM_DUMP,
+    );
     log_hex_block("server_select:   object", this, SERVER_SELECT_OBJECT_DUMP);
 
     // Буфер, на который ссылается `L2ParamStack`: здесь лежат сами параметры.
@@ -2327,12 +2325,7 @@ fn range_is_executable(addr: u32) -> bool {
 
 /// Смещение слота vtable, чья цель после разворота `E9` равна телу функции.
 #[cfg(target_arch = "x86")]
-fn vtable_slot_for_body(
-    base: u32,
-    image_size: u32,
-    vtable_rva: u32,
-    body_rva: u32,
-) -> Option<u32> {
+fn vtable_slot_for_body(base: u32, image_size: u32, vtable_rva: u32, body_rva: u32) -> Option<u32> {
     let vtable_addr = base.wrapping_add(vtable_rva);
     let body_addr = base.wrapping_add(body_rva);
     let mut slot = 0_usize;
@@ -2444,11 +2437,9 @@ fn install_server_select_slot(
     hooks: &mut Vec<(&'static str, SlotHook)>,
 ) {
     let base = layout.base();
-    let Some(body_rva) = crate::hook::exports::resolve_export_body(
-        image,
-        export_needle,
-        ENGINE_IMAGE_SIZE,
-    ) else {
+    let Some(body_rva) =
+        crate::hook::exports::resolve_export_body(image, export_needle, ENGINE_IMAGE_SIZE)
+    else {
         diag::log_line(&format!(
             "engine_hook: server_select {label} — экспорт не найден"
         ));
@@ -2496,12 +2487,10 @@ fn install_server_select_slot(
 
     // Слот ищется во всех таблицах класса: метод может принадлежать любой из
     // баз (у `UNetworkHandler` их две — `UObject` и `FExec`).
-    let found = vtables
-        .iter()
-        .find_map(|&vtable_rva| {
-            vtable_slot_for_body(base, ENGINE_IMAGE_SIZE, vtable_rva, body_rva)
-                .map(|slot| (vtable_rva, slot))
-        });
+    let found = vtables.iter().find_map(|&vtable_rva| {
+        vtable_slot_for_body(base, ENGINE_IMAGE_SIZE, vtable_rva, body_rva)
+            .map(|slot| (vtable_rva, slot))
+    });
     let Some((vtable_rva, slot)) = found else {
         diag::log_line(&format!(
             "engine_hook: server_select {label} — слот с телом 0x{body_rva:x} не найден ни в одной vtable"
@@ -2598,9 +2587,9 @@ const IAT_KIND_RECV: u32 = 0;
 const IAT_KIND_SEND: u32 = 1;
 const IAT_KIND_SELECT: u32 = 2;
 const IAT_KIND_ASYNC_SELECT: u32 = 3;
-const IAT_KIND_WSASEND: u32 = 4;       // WSASend в Engine.dll
-const IAT_KIND_L2_WSASEND: u32 = 5;    // WSASend в l2.exe
-const IAT_KIND_L2_SEND: u32 = 6;       // send в l2.exe
+const IAT_KIND_WSASEND: u32 = 4; // WSASend в Engine.dll
+const IAT_KIND_L2_WSASEND: u32 = 5; // WSASend в l2.exe
+const IAT_KIND_L2_SEND: u32 = 6; // send в l2.exe
 
 /// Сколько слов стека просматривать при снятии цепочки возвратов.
 const CHAIN_SCAN_WORDS: usize = 128;
@@ -2619,15 +2608,15 @@ const IAT_PKT_FLAGS: u8 = 0;
 static IAT_ASSEMBLER_IN: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
 static IAT_ASSEMBLER_OUT: OnceLock<Mutex<packet::PacketAssembler>> = OnceLock::new();
 
-/// Накопители открытого потока под обёрткой `+0x74` **не нужны**: обработчик
-/// получает ровно один кадр с его начала, а барьер `declared == len` уже стоит
-/// в [`publish_decrypted_packet`]. Второй, потоковый разбор того же буфера дал
-/// бы лишнее состояние, способное разойтись с публикатором.
-///
-/// Условие пересмотра: если в прогоне `plaintext_pub` окажется заметно меньше
-/// `recv probe client` при одном и том же числе пакетов, значит обработчик всё же
-/// получает склеенный буфер. Тогда нужен разбор потока, но **единственный** —
-/// отдельный накопитель на соединение и никакого «быстрого пути» рядом.
+// Накопители открытого потока под обёрткой `+0x74` **не нужны**: обработчик
+// получает ровно один кадр с его начала, а барьер `declared == len` уже стоит
+// в [`publish_decrypted_packet`]. Второй, потоковый разбор того же буфера дал
+// бы лишнее состояние, способное разойтись с публикатором.
+//
+// Условие пересмотра: если в прогоне `plaintext_pub` окажется заметно меньше
+// `recv probe client` при одном и том же числе пакетов, значит обработчик всё же
+// получает склеенный буфер. Тогда нужен разбор потока, но **единственный** —
+// отдельный накопитель на соединение и никакого «быстрого пути» рядом.
 
 /// По одному снятию цепочки на направление: путь стабилен, повторять не нужно.
 static CHAIN_CAPTURED_IN: AtomicU32 = AtomicU32::new(0);
@@ -2955,10 +2944,11 @@ pub fn auth_socket_generation() -> u64 {
 /// как `CAuthSocket`. Значение `0` — обычный игровой сокет либо handle ещё не
 /// наблюдался.
 fn socket_stream_flags(socket: u32) -> u8 {
-    if socket != 0 && u64::from(socket) == SOCKET_STREAM_HANDLE.load(Ordering::SeqCst) {
-        if SOCKET_STREAM_IS_AUTH.load(Ordering::SeqCst) {
-            return ghostline_proto::PKT_AUTH_STREAM;
-        }
+    if socket != 0
+        && u64::from(socket) == SOCKET_STREAM_HANDLE.load(Ordering::SeqCst)
+        && SOCKET_STREAM_IS_AUTH.load(Ordering::SeqCst)
+    {
+        return ghostline_proto::PKT_AUTH_STREAM;
     }
     0
 }
@@ -3101,8 +3091,7 @@ pub fn login_send_path_ready() -> bool {
     }
     #[cfg(target_arch = "x86")]
     {
-        auth_context_ready()
-            && auth_send_path(ENGINE_BASE.load(Ordering::SeqCst)).is_some()
+        auth_context_ready() && auth_send_path(ENGINE_BASE.load(Ordering::SeqCst)).is_some()
     }
     #[cfg(not(target_arch = "x86"))]
     {
@@ -3201,11 +3190,7 @@ pub fn request_server_login(server_id: u32, ip: u32, port: u32) -> Result<(), &'
 /// Готовность клиента проверяет фоновый поток: ждать фиксированные секунды не
 /// нужно, `RequestAuthLogin` выполняется, как только появился живой
 /// `UNetworkHandler`, а главное окно клиента стало доступно.
-pub fn request_auth_login(
-    user: &str,
-    password: &str,
-    login_type: u32,
-) -> Result<(), &'static str> {
+pub fn request_auth_login(user: &str, password: &str, login_type: u32) -> Result<(), &'static str> {
     if user.is_empty() {
         return Err("не задан логин автовхода");
     }
@@ -3410,7 +3395,7 @@ unsafe extern "system" fn ghostline_wndproc(
         execute_auth_login_request();
         return 0;
     }
-    let old = SEND_PUMP_OLD_PROC.load(Ordering::SeqCst) as usize;
+    let old = SEND_PUMP_OLD_PROC.load(Ordering::SeqCst);
     if old == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -3486,12 +3471,7 @@ fn drain_send_commands() {
 /// `PKT_AUTH_STREAM`). Возвращает `false`, если адрес или объект соединения
 /// недоступен; кадр тогда не отправлен и не опубликован.
 #[cfg(target_arch = "x86")]
-fn send_frame(
-    send_addr: Option<usize>,
-    context: usize,
-    raw: Vec<u8>,
-    extra_flags: u8,
-) -> bool {
+fn send_frame(send_addr: Option<usize>, context: usize, raw: Vec<u8>, extra_flags: u8) -> bool {
     let Some(send_addr) = send_addr else {
         return false;
     };
@@ -3512,17 +3492,20 @@ fn send_frame(
     // Пока идёт наш `Send`, шифр-детур не публикует тот же кадр вторым
     // событием: его опубликует drain как `PKT_SYNTHETIC` сразу после.
     SYNTHETIC_SEND_TID.store(current_tid(), Ordering::SeqCst);
-    unsafe { send(context as *mut c_void, b"b\0".as_ptr(), len, body.as_ptr()) };
+    unsafe {
+        send(
+            context as *mut c_void,
+            c"b".as_ptr().cast(),
+            len,
+            body.as_ptr(),
+        )
+    };
     SYNTHETIC_SEND_TID.store(0, Ordering::SeqCst);
     // Синтетический `PacketOut`: документирует, что адаптер велел клиенту
     // отправить. Байты открыты, поэтому `PKT_DECRYPTED | PKT_SYNTHETIC` плюс
     // признак потока. Публикация идёт тем же путём, что и настоящий OUT: та же
     // проверка кадра и тот же учёт потерь.
-    publish_decrypted_packet_flagged(
-        Direction::Out,
-        raw,
-        packet::SYNTHETIC_FLAG | extra_flags,
-    );
+    publish_decrypted_packet_flagged(Direction::Out, raw, packet::SYNTHETIC_FLAG | extra_flags);
     true
 }
 
@@ -3738,7 +3721,6 @@ pub fn uninstall_send_pump() {
         }
     }
 }
-
 
 /// Детур обработчика приёма `+0x74`: снимает **готовый открытый** буфер.
 ///
@@ -4115,7 +4097,7 @@ unsafe extern "thiscall" fn gamecrypt_decrypt_detour(
     len: i32,
 ) {
     debug().record_gamecrypt(true);
-    debug().record_gamecrypt_state(true, key);
+    unsafe { debug().record_gamecrypt_state(true, key) };
     let orig = GAMECRYPT_DECRYPT_ORIG.load(Ordering::SeqCst);
     // Без оригинала байты остаются шифртекстом: публиковать их как открытые
     // нельзя. Ноль возможен только при неудачной установке хука.
@@ -4151,7 +4133,7 @@ unsafe extern "thiscall" fn gamecrypt_encrypt_detour(
     len: i32,
 ) {
     debug().record_gamecrypt(false);
-    debug().record_gamecrypt_state(false, key);
+    unsafe { debug().record_gamecrypt_state(false, key) };
     remember_socket_context(this as usize, false);
     let plaintext = copy_plaintext(buf, len);
     let orig = GAMECRYPT_ENCRYPT_ORIG.load(Ordering::SeqCst);
@@ -4261,10 +4243,10 @@ fn function_start_for_frame(frames_address: usize) -> usize {
         && frames_address < engine_base + ENGINE_IMAGE_SIZE as usize
     {
         let rva = (frames_address - engine_base) as u32;
-        if let Some((_, offset)) = nearest_export_body(rva) {
-            if offset <= 0x8000 {
-                return frames_address - offset as usize;
-            }
+        if let Some((_, offset)) = nearest_export_body(rva)
+            && offset <= 0x8000
+        {
+            return frames_address - offset as usize;
         }
     }
     find_prologue_start(frames_address).unwrap_or_else(|| frames_address.saturating_sub(0x20))
@@ -4344,13 +4326,19 @@ fn trace_login_frame(opcode: u8, frame_pointer: usize, stack_pointer: usize) {
         if !chain.is_empty() {
             chain.push_str(" <- ");
         }
-        chain.push_str(&format!("ebp:0x{frame:08x}[{}]", describe_any_address(*frame)));
+        chain.push_str(&format!(
+            "ebp:0x{frame:08x}[{}]",
+            describe_any_address(*frame)
+        ));
     }
     for frame in stack_frames.iter().take(LOGIN_TRACE_MAX_FRAMES) {
         if !chain.is_empty() {
             chain.push_str(" <- ");
         }
-        chain.push_str(&format!("esp:0x{frame:08x}[{}]", describe_any_address(*frame)));
+        chain.push_str(&format!(
+            "esp:0x{frame:08x}[{}]",
+            describe_any_address(*frame)
+        ));
     }
     diag::log_line(&format!(
         "login_trace: opcode=0x{opcode:02x} tid={} ebp=0x{frame_pointer:08x} \
@@ -4412,12 +4400,11 @@ unsafe extern "thiscall" fn auth_encrypt_detour(
     let caller_esp = read_stack_pointer();
     remember_socket_context(this as usize, true);
     let plaintext = read_auth_plaintext(buf, len_ptr);
-    if let Some(body) = &plaintext {
-        if !in_synthetic_send() {
-            if let Some(&opcode) = body.first() {
-                trace_login_frame(opcode, caller_ebp, caller_esp);
-            }
-        }
+    if let Some(body) = &plaintext
+        && !in_synthetic_send()
+        && let Some(&opcode) = body.first()
+    {
+        trace_login_frame(opcode, caller_ebp, caller_esp);
     }
     let orig = AUTH_ENCRYPT_ORIG.load(Ordering::SeqCst);
     if orig != 0 {
@@ -4709,7 +4696,7 @@ unsafe extern "C" fn iat_wsasend_simple_record(orig_esp: *const u32) {
     if orig_esp.is_null() {
         return;
     }
-    
+
     // orig_esp указывает на область pushad (32 байта).
     // После pushad стек вызова WSASend(stdcall):
     //   [orig_esp + 36] = return address (4 байта pushfd + 32 байта pushad)
@@ -4719,24 +4706,24 @@ unsafe extern "C" fn iat_wsasend_simple_record(orig_esp: *const u32) {
     //   ...
     // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
     // WSABUF: len (u32), buf (u8*)
-    let socket = unsafe { *orig_esp.add(10) } as u32;           // +40 байт (s)
-    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32;  // +44 байт (lpBuffers)
-    let buf_count = unsafe { *orig_esp.add(12) } as u32;         // +48 байт (dwBufferCount)
-    
+    let socket = unsafe { *orig_esp.add(10) }; // +40 байт (s)
+    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32; // +44 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(12) }; // +48 байт (dwBufferCount)
+
     if lp_buffers.is_null() || buf_count == 0 {
         return;
     }
-    
+
     // Читаем первый WSABUF: len (4 байта), buf (4 байта)
-    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_len = unsafe { *lp_buffers };
     let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
-    
+
     if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
         diag::log_line(&format!(
             "iat_wsasend_simple: hit! buf=0x{:08x} len={} count={}",
             first_buf_ptr as usize, first_buf_len, buf_count
         ));
-        
+
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
             let declared_len =
@@ -4844,9 +4831,9 @@ unsafe extern "C" fn iat_send_simple_record(orig_esp: *const u32) {
         return;
     }
 
-    let socket = unsafe { *orig_esp.add(10) } as u32;           // +40 байт (s)
-    let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8;   // +44 байт (buf)
-    let len = unsafe { *orig_esp.add(12) } as u32;             // +48 байт (len)
+    let socket = unsafe { *orig_esp.add(10) }; // +40 байт (s)
+    let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8; // +44 байт (buf)
+    let len = unsafe { *orig_esp.add(12) }; // +48 байт (len)
 
     if buf_ptr.is_null() || len == 0 || len > 0xFFFF {
         return;
@@ -4952,7 +4939,7 @@ unsafe fn record_connect_call(label: &str, orig_esp: *const u32) {
     }
 
     let return_address = unsafe { *orig_esp.add(9) } as usize;
-    let socket = unsafe { *orig_esp.add(10) } as u32;
+    let socket = unsafe { *orig_esp.add(10) };
     let sockaddr = unsafe { *orig_esp.add(11) } as usize;
     let namelen = unsafe { *orig_esp.add(12) } as i32;
     let saved_ebp = unsafe { *orig_esp.add(2) } as usize;
@@ -5173,7 +5160,7 @@ unsafe extern "C" fn l2_wsasend_simple_record(orig_esp: *const u32) {
     if orig_esp.is_null() {
         return;
     }
-    
+
     // orig_esp указывает на область pushad (32 байта).
     // После pushad стек вызова WSASend(stdcall):
     //   [orig_esp + 36] = return address (4 байта pushfd + 32 байта pushad)
@@ -5183,24 +5170,24 @@ unsafe extern "C" fn l2_wsasend_simple_record(orig_esp: *const u32) {
     //   ...
     // lpBuffers — это массив WSABUF, нужно прочитать первый элемент.
     // WSABUF: len (u32), buf (u8*)
-    let socket = unsafe { *orig_esp.add(10) } as u32;           // +40 байт (s)
-    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32;  // +44 байт (lpBuffers)
-    let buf_count = unsafe { *orig_esp.add(12) } as u32;         // +48 байт (dwBufferCount)
-    
+    let socket = unsafe { *orig_esp.add(10) }; // +40 байт (s)
+    let lp_buffers = unsafe { *orig_esp.add(11) } as *const u32; // +44 байт (lpBuffers)
+    let buf_count = unsafe { *orig_esp.add(12) }; // +48 байт (dwBufferCount)
+
     if lp_buffers.is_null() || buf_count == 0 {
         return;
     }
-    
+
     // Читаем первый WSABUF: len (4 байта), buf (4 байта)
-    let first_buf_len = unsafe { *lp_buffers } as u32;
+    let first_buf_len = unsafe { *lp_buffers };
     let first_buf_ptr = unsafe { *(lp_buffers.add(1)) } as *const u8;
-    
+
     if !first_buf_ptr.is_null() && first_buf_len > 0 && first_buf_len <= 0xFFFF {
         diag::log_line(&format!(
             "l2_wsasend_simple: hit! buf=0x{:08x} len={} count={}",
             first_buf_ptr as usize, first_buf_len, buf_count
         ));
-        
+
         // Валидация L2 пакета по объявленной длине
         if first_buf_len >= 2 {
             let declared_len =
@@ -5240,7 +5227,7 @@ static L2_SEND_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 /// Критические хуки, которые защита может восстанавливать — параметры для периодического переприменения.
 static SEND_RAW_BUNCH_HOOK: OnceLock<(usize, usize)> = OnceLock::new(); // (target, detour)
-static WSASend_BODY_PROBE_HOOK: OnceLock<(usize, usize)> = OnceLock::new(); // (target, detour)
+static WSASEND_BODY_PROBE_HOOK: OnceLock<(usize, usize)> = OnceLock::new(); // (target, detour)
 
 /// Фоновый поток для периодической проверки и восстановления критических хуков.
 static HOOK_GUARDIAN_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
@@ -5281,7 +5268,7 @@ unsafe extern "C" fn l2_send_simple_record(orig_esp: *const u32) {
     if orig_esp.is_null() {
         return;
     }
-    
+
     // orig_esp указывает на область pushad (32 байта).
     // После pushad стек вызова send(stdcall):
     //   [orig_esp + 36] = return address (4 байта pushfd + 32 байта pushad)
@@ -5289,19 +5276,19 @@ unsafe extern "C" fn l2_send_simple_record(orig_esp: *const u32) {
     //   [orig_esp + 44] = buf (const char*)
     //   [orig_esp + 48] = len (int)
     //   [orig_esp + 52] = flags (int)
-    let socket = unsafe { *orig_esp.add(10) } as u32;           // +40 байт (s)
-    let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8;   // +44 байт (buf)
-    let len = unsafe { *orig_esp.add(12) } as u32;             // +48 байт (len)
-    
+    let socket = unsafe { *orig_esp.add(10) }; // +40 байт (s)
+    let buf_ptr = unsafe { *orig_esp.add(11) } as *const u8; // +44 байт (buf)
+    let len = unsafe { *orig_esp.add(12) }; // +48 байт (len)
+
     if buf_ptr.is_null() || len == 0 || len > 0xFFFF {
         return;
     }
-    
+
     diag::log_line(&format!(
         "l2_send_simple: hit! buf=0x{:08x} len={}",
         buf_ptr as usize, len
     ));
-    
+
     // Валидация L2 пакета по объявленной длине
     if len >= 2 {
         let declared_len = unsafe { u16::from_le_bytes([*buf_ptr, *buf_ptr.add(1)]) as u32 };
@@ -5333,7 +5320,7 @@ unsafe extern "C" fn l2_send_simple_record(orig_esp: *const u32) {
 fn iat_detour(kind: u32) -> usize {
     match kind {
         IAT_KIND_RECV => iat_recv_detour as *const () as usize,
-        IAT_KIND_SEND => iat_send_simple_detour as *const () as usize,  // Simple trampoline (v0.1.153)
+        IAT_KIND_SEND => iat_send_simple_detour as *const () as usize, // Simple trampoline (v0.1.153)
         IAT_KIND_SELECT => iat_select_detour as *const () as usize,
         IAT_KIND_ASYNC_SELECT => iat_async_select_detour as *const () as usize,
         IAT_KIND_WSASEND => iat_wsasend_simple_detour as *const () as usize,
@@ -5377,9 +5364,7 @@ fn resolve_socket_vtables(
     let image = RttiProcessImage { base };
     let image_size = match image_size_from_headers(&image) {
         Some(size) => {
-            diag::log_line(&format!(
-                "rtti: SizeOfImage из PE-заголовков = 0x{size:x}"
-            ));
+            diag::log_line(&format!("rtti: SizeOfImage из PE-заголовков = 0x{size:x}"));
             size
         }
         None => {
@@ -5898,9 +5883,7 @@ fn send_encrypt_slot_patched() -> bool {
     {
         let target = SEND_SLOT_HOOK_TARGET.load(Ordering::SeqCst) as u32;
         let detour = SEND_SLOT_HOOK_DETOUR.load(Ordering::SeqCst) as u32;
-        target != 0
-            && detour != 0
-            && read_u32(target).is_ok_and(|value| value == detour)
+        target != 0 && detour != 0 && read_u32(target).is_ok_and(|value| value == detour)
     }
     #[cfg(not(target_arch = "x86"))]
     {
@@ -6085,7 +6068,11 @@ fn log_crypt_live_slot(
     };
     diag::log_line(&format!(
         "gamecrypt: {label} live slot +0x{slot_offset:02x} @0x{slot_addr:08x} -> thunk 0x{thunk:08x} -> target 0x{target:08x} ({})",
-        if thunk == file_thunk { "файловый" } else { "ЧУЖОЙ модуль" }
+        if thunk == file_thunk {
+            "файловый"
+        } else {
+            "ЧУЖОЙ модуль"
+        }
     ));
     log_code_region(label, "target", base, target);
     let mut prologue = [0_u8; 16];
@@ -6119,14 +6106,19 @@ fn log_code_region(label: &str, what: &str, base: u32, addr: u32) {
         ));
         return;
     }
-    let inside_engine = addr >= base && (addr as u64) < u64::from(base) + u64::from(ENGINE_IMAGE_SIZE);
+    let inside_engine =
+        addr >= base && (addr as u64) < u64::from(base) + u64::from(ENGINE_IMAGE_SIZE);
     diag::log_line(&format!(
         "gamecrypt: {label} {what} region 0x{addr:08x} base=0x{:08x} size=0x{:x} protect=0x{:08x} state=0x{:x} ({})",
         info.base_address,
         info.region_size,
         info.protect,
         info.state,
-        if inside_engine { "внутри Engine.dll" } else { "ВНЕ Engine.dll" }
+        if inside_engine {
+            "внутри Engine.dll"
+        } else {
+            "ВНЕ Engine.dll"
+        }
     ));
 }
 
@@ -6176,7 +6168,7 @@ fn install_value_import_probe(
 /// IAT hooks: recv (Engine.dll), WSASend (Engine.dll), WSASend (l2.exe).
 fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
     let mut hooks = Vec::new();
-    
+
     // Engine.dll imports
     // Enumerate Engine.dll ws2_32 imports for diagnostics
     let engine_image = ProcessImage { base: engine_base };
@@ -6198,26 +6190,26 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
 
     // recv — uses IAT_TRAMPS[0] (complex detour with pre/post)
     let detour = iat_detour(IAT_KIND_RECV);
-    if detour != 0 {
-        if let Some(orig_slot) = IAT_TRAMPS.get(IAT_KIND_RECV as usize) {
-            if let Some(hook) = IatHook::install(engine_base, "recv", detour, orig_slot, true) {
-                diag::log_line(&format!(
-                    "engine_hook: IAT recv hooked slot=0x{:08x} orig=0x{:08x}",
-                    hook.slot_addr, hook.original
-                ));
-                debug().note(&format!(
-                    "IAT recv slot=0x{:08x} orig=0x{:08x}",
-                    hook.slot_addr, hook.original
-                ));
-                hooks.push(hook);
-            } else {
-                diag::log_line("engine_hook: IAT recv slot not found — слой recv отключён");
-            }
+    if detour != 0
+        && let Some(orig_slot) = IAT_TRAMPS.get(IAT_KIND_RECV as usize)
+    {
+        if let Some(hook) = IatHook::install(engine_base, "recv", detour, orig_slot, true) {
+            diag::log_line(&format!(
+                "engine_hook: IAT recv hooked slot=0x{:08x} orig=0x{:08x}",
+                hook.slot_addr, hook.original
+            ));
+            debug().note(&format!(
+                "IAT recv slot=0x{:08x} orig=0x{:08x}",
+                hook.slot_addr, hook.original
+            ));
+            hooks.push(hook);
+        } else {
+            diag::log_line("engine_hook: IAT recv slot not found — слой recv отключён");
         }
     }
 
     // send — uses IAT_SEND_TRAMP (simple trampoline pattern, re-enabled v0.1.153)
-    let detour = iat_detour(IAT_KIND_SEND);  // iat_send_simple_detour
+    let detour = iat_detour(IAT_KIND_SEND); // iat_send_simple_detour
     if detour != 0 {
         let image = ProcessImage { base: engine_base };
         let slot_rva = ws2_export_address("send")
@@ -6340,7 +6332,7 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
     );
 
     // WSASend — uses IAT_WSASEND_TRAMP (simple trampoline pattern)
-    let detour = iat_detour(IAT_KIND_WSASEND);  // iat_wsasend_simple_detour
+    let detour = iat_detour(IAT_KIND_WSASEND); // iat_wsasend_simple_detour
     if detour != 0 {
         let image = ProcessImage { base: engine_base };
         let slot_rva = ws2_export_address("WSASend")
@@ -6380,25 +6372,34 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
             diag::log_line("engine_hook: IAT WSASend slot not found — слой WSASend отключён");
         }
     }
-    
+
     // l2.exe WSASend — критично для OUT пакетов
     diag::log_line("engine_hook: attempting l2.exe WSASend hook installation...");
     let l2_base = l2_exe_base();
     let l2_image = ProcessImage { base: l2_base };
     let wsasend_addr = ws2_export_address("WSASend");
-    diag::log_line(&format!("engine_hook: ws2_export_address(WSASend) = {:?}", wsasend_addr));
-    
+    diag::log_line(&format!(
+        "engine_hook: ws2_export_address(WSASend) = {:?}",
+        wsasend_addr
+    ));
+
     // Enumerate all ws2_32.dll imports in l2.exe for diagnostics
     let ws2_imports: Vec<_> = import_slots(&l2_image)
         .into_iter()
         .filter(|slot| slot.module.eq_ignore_ascii_case("ws2_32.dll"))
         .collect();
-    diag::log_line(&format!("engine_hook: l2.exe ws2_32.dll imports count = {}", ws2_imports.len()));
+    diag::log_line(&format!(
+        "engine_hook: l2.exe ws2_32.dll imports count = {}",
+        ws2_imports.len()
+    ));
     for slot in &ws2_imports {
         let fn_name = slot.function.as_deref().unwrap_or("ORDINAL");
-        diag::log_line(&format!("  l2.exe IAT: ws2_32.dll!{} @ RVA 0x{:08x}", fn_name, slot.slot_rva));
+        diag::log_line(&format!(
+            "  l2.exe IAT: ws2_32.dll!{} @ RVA 0x{:08x}",
+            fn_name, slot.slot_rva
+        ));
     }
-    
+
     let slot_rva = ws2_export_address("WSASend")
         .and_then(|target| find_import_slot_by_value(&l2_image, "ws2_32.dll", target))
         .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend"))
@@ -6408,8 +6409,11 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
         .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@32"))
         .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@36"))
         .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "WSASend@40"));
-    diag::log_line(&format!("engine_hook: l2.exe WSASend slot_rva = {:?}", slot_rva));
-    
+    diag::log_line(&format!(
+        "engine_hook: l2.exe WSASend slot_rva = {:?}",
+        slot_rva
+    ));
+
     if let Some(slot_rva) = slot_rva {
         let slot_addr = l2_base.wrapping_add(slot_rva);
         let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
@@ -6428,24 +6432,30 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
                 ));
                 hooks.push(hook);
             } else {
-                diag::log_line(&format!(
-                    "engine_hook: IAT l2.exe WSASend slot not found — слой WSASend отключён"
-                ));
+                diag::log_line(
+                    "engine_hook: IAT l2.exe WSASend slot not found — слой WSASend отключён",
+                );
                 write_u32(slot_addr, original as u32);
             }
         }
     }
-    
+
     // l2.exe send — альтернативный путь для OUT пакетов (BSD send)
     diag::log_line("engine_hook: attempting l2.exe send hook installation...");
     let send_addr = ws2_export_address("send");
-    diag::log_line(&format!("engine_hook: ws2_export_address(send) = {:?}", send_addr));
+    diag::log_line(&format!(
+        "engine_hook: ws2_export_address(send) = {:?}",
+        send_addr
+    ));
     let slot_rva = ws2_export_address("send")
         .and_then(|target| find_import_slot_by_value(&l2_image, "ws2_32.dll", target))
         .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "send"))
-        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "send@12"));  // stdcall: SOCKET, const char*, int = 12 bytes
-    diag::log_line(&format!("engine_hook: l2.exe send slot_rva = {:?}", slot_rva));
-    
+        .or_else(|| find_import_slot(&l2_image, "ws2_32.dll", "send@12")); // stdcall: SOCKET, const char*, int = 12 bytes
+    diag::log_line(&format!(
+        "engine_hook: l2.exe send slot_rva = {:?}",
+        slot_rva
+    ));
+
     if let Some(slot_rva) = slot_rva {
         let slot_addr = l2_base.wrapping_add(slot_rva);
         let original = read_u32(slot_addr).ok().map(|v| v as usize).unwrap_or(0);
@@ -6464,14 +6474,12 @@ fn install_iat_hooks(engine_base: u32) -> Vec<IatHook> {
                 ));
                 hooks.push(hook);
             } else {
-                diag::log_line(&format!(
-                    "engine_hook: IAT l2.exe send slot not found — слой send отключён"
-                ));
+                diag::log_line("engine_hook: IAT l2.exe send slot not found — слой send отключён");
                 write_u32(slot_addr, original as u32);
             }
         }
     }
-    
+
     hooks
 }
 
@@ -6507,7 +6515,7 @@ fn install_body_probes(
     send_hook_addr: u32,
 ) -> Vec<(&'static str, InlineHook)> {
     let mut hooks = Vec::new();
-    
+
     // RECON MODE: send path probes enabled by default for OUT packet capture.
     // Флаг-файл send_recon_disable.flag в каталоге логов позволяет отключить при проблемах.
     let send_recon_enabled = {
@@ -6523,7 +6531,7 @@ fn install_body_probes(
             true // по умолчанию включено
         }
     };
-    
+
     if send_recon_enabled {
         diag::log_line(
             "engine_hook: SEND PATH ENABLED — send path probes ACTIVE (body probes for sendbunch/send_cand*)",
@@ -6558,7 +6566,7 @@ fn install_body_probes(
         );
         return hooks;
     }
-    
+
     for (index, probe) in BODY_PROBES.iter().enumerate() {
         // Send path probes enabled by default for OUT packet capture.
         // Disable with send_recon_disable.flag in log dir if they cause instability.
@@ -6573,7 +6581,7 @@ fn install_body_probes(
             ));
             continue;
         }
-        
+
         if is_send_probe && send_recon_enabled {
             diag::log_line(&format!(
                 "engine_hook: body probe {} rva=0x{:x} ENABLED (send path active by default)",
@@ -6585,7 +6593,7 @@ fn install_body_probes(
         let sig_name = probe_to_sig_name(probe.label);
         let (addr, src) = if let Some(sig) = sig_name {
             crate::hook::scanner::resolve_body_addr(
-                &layout,
+                layout,
                 scan_results,
                 sig,
                 probe.rva,
@@ -6604,7 +6612,7 @@ fn install_body_probes(
         };
 
         let rva = addr.wrapping_sub(layout.base());
-        
+
         // ПРОПУСК: если это sendbunch/sendrawbunch и hook_send уже установлен на этом же адресе,
         // не ставим диагностический зонд (он бы провалился с UnexpectedPrologue).
         if (probe.label == "sendbunch" || probe.label == "sendrawbunch") && addr == send_hook_addr {
@@ -6614,16 +6622,16 @@ fn install_body_probes(
             ));
             continue;
         }
-        
+
         // ПРОПУСК: sendbunch body probe ОПАСЕН — вызывается из render thread (UCanvas::DrawNormalText).
         // hook_send на SendRawBunch — основной путь перехвата OUT пакетов.
         if probe.label == "sendbunch" {
-            diag::log_line(&format!(
-                "engine_hook: body probe sendbunch SKIPPED — called from render thread, use SendRawBunch hook"
-            ));
+            diag::log_line(
+                "engine_hook: body probe sendbunch SKIPPED — called from render thread, use SendRawBunch hook",
+            );
             continue;
         }
-        
+
         // send_cand1, send_cand2, send_cand3 — fallback адреса из профиля или backward scanner.
         // send_cand2 (0x382079) — backward scanner находит SEH prologue, а не стандартный MSVC.
         // Любой body probe на этом пути вызывает GPF в render thread (UCanvas::DrawNormalText).
@@ -6700,7 +6708,7 @@ fn install_body_probes(
                     ));
                     if let Some(entry) =
                         crate::hook::signature_debug::find_function_entry_backward_default(
-                            &layout, rva,
+                            layout, rva,
                         )
                     {
                         diag::log_line(&format!(
@@ -6725,7 +6733,7 @@ fn install_body_probes(
                                 "engine_hook: ENTRY BYTES {} @ 0x{:x}: {} | {}",
                                 probe.label, entry.entry_addr, hex, ascii
                             ));
-                            
+
                             // УЧИМСЯ: сохраняем выученную сигнатуру в кэш
                             crate::hook::scanner::learn_signature_from_backward_scan(
                                 probe_to_sig_name(probe.label).unwrap_or(probe.label),
@@ -6738,13 +6746,13 @@ fn install_body_probes(
                                 probe.label, entry.entry_addr
                             ));
                         }
-                        
+
                         // ПРОБУЕМ ЗАНОВО: ставим хук по реальной точке входа, найденной backward scanner'ом
                         diag::log_line(&format!(
                             "engine_hook: [TRACE4] retrying hook for {} at corrected entry 0x{:x} (rva=0x{:x})",
                             probe.label, entry.entry_addr, entry.entry_rva
                         ));
-                        let corrected_rva = entry.entry_addr.wrapping_sub(layout.base());
+                        let _corrected_rva = entry.entry_addr.wrapping_sub(layout.base());
                         if let Some(bytes) = read_bytes_at_addr(entry.entry_addr, 32) {
                             let hex: String = bytes
                                 .iter()
@@ -6860,10 +6868,11 @@ fn find_engine_images() -> Vec<u32> {
         // исполняемом регионе. `PAGE_*EXECUTE*` — это биты 0x10/0x20/0x40/0x80.
         let executable = info.state == MEM_COMMIT && (info.protect & 0xF0) != 0;
         let allocation_base = info.allocation_base;
-        if executable && checked.insert(allocation_base) {
-            if image_size_at(allocation_base as u32) == Some(ENGINE_IMAGE_SIZE) {
-                images.push(allocation_base as u32);
-            }
+        if executable
+            && checked.insert(allocation_base)
+            && image_size_at(allocation_base as u32) == Some(ENGINE_IMAGE_SIZE)
+        {
+            images.push(allocation_base as u32);
         }
         let next = info.base_address.saturating_add(size);
         if next <= address {
@@ -7404,27 +7413,34 @@ impl EngineBridge {
         diag::log_line("engine_hook: starting scan_engine_bodies");
         diag::flush();
         let scan_results = crate::hook::scanner::scan_engine_bodies(&layout);
-        diag::log_line(&format!("engine_hook: scan complete, {} results", scan_results.len()));
+        diag::log_line(&format!(
+            "engine_hook: scan complete, {} results",
+            scan_results.len()
+        ));
         diag::flush();
-        
+
         // Загружаем кэш выученных сигнатур для send-кандидатов
         let engine_sha256 = crate::hook::signature_cache::current_engine_sha256();
         let profile_version = crate::hook::signature_cache::current_profile_version();
         diag::log_line(&format!(
-            "engine_hook: loading signature cache, expected_sha={}, expected_ver={}", engine_sha256, profile_version
+            "engine_hook: loading signature cache, expected_sha={}, expected_ver={}",
+            engine_sha256, profile_version
         ));
         let signature_cache = SignatureCache::load(&engine_sha256, &profile_version);
         diag::log_line(&format!(
-            "engine_hook: signature cache loaded, count={}, cache_sha={}, cache_ver={}, keys={:?}", 
-            signature_cache.signatures.len(), signature_cache.engine_sha256, signature_cache.profile_version, 
+            "engine_hook: signature cache loaded, count={}, cache_sha={}, cache_ver={}, keys={:?}",
+            signature_cache.signatures.len(),
+            signature_cache.engine_sha256,
+            signature_cache.profile_version,
             signature_cache.signatures.keys().collect::<Vec<_>>()
         ));
         if !signature_cache.signatures.is_empty() {
             diag::log_line(&format!(
-                "engine_hook: loaded {} signatures from cache", signature_cache.signatures.len()
+                "engine_hook: loaded {} signatures from cache",
+                signature_cache.signatures.len()
             ));
         }
-        
+
         // Разрешаем адреса критически важных функций: SignatureCache -> сканер -> fallback на профиль
         diag::log_line("engine_hook: resolving recv addr (ReceivedRawPacket)");
         diag::flush();
@@ -7441,7 +7457,7 @@ impl EngineBridge {
             recv_src
         ));
         diag::flush();
-        
+
         // ПРИОРИТЕТ: SEND_RAW_BUNCH (0x463100) — то, что хукают открытые боты (ciws/L2Bot, xarkes).
         // SEND_BUNCH (0x45DDE0) — внутренний буфер (229k+ hits в v0.1.105, но не player actions).
         // Порядок: SEND_RAW_BUNCH -> SEND_BUNCH -> FlushNet
@@ -7460,7 +7476,7 @@ impl EngineBridge {
             send_src
         ));
         diag::flush();
-        
+
         // Fallback на SendBunch если SendRawBunch не найден
         diag::log_line("engine_hook: resolving send2 addr (SendBunch fallback)");
         diag::flush();
@@ -7481,7 +7497,7 @@ impl EngineBridge {
             send_src2
         ));
         diag::flush();
-        
+
         // Fallback на FlushNet если оба не найдены
         diag::log_line("engine_hook: resolving send3 addr (FlushNet fallback)");
         diag::flush();
@@ -7502,17 +7518,17 @@ impl EngineBridge {
             send_src3
         ));
         diag::flush();
-        
+
         // Тела для inline-хуков — best-effort: отсутствие адреса или пролога не
         // прерывает установку; сокетный слой (IAT recv/sendto) работает
         // независимо и был исторически самым устойчивым.
         let recv_addr = recv_addr_opt.unwrap_or(0);
         let send_addr = send_addr_opt3.unwrap_or(0);
-        
+
         // Вычисляем реальные RVA для корректного логирования ошибок
         let recv_rva = recv_addr.wrapping_sub(base);
         let send_rva = send_addr.wrapping_sub(base);
-        
+
         diag::log_line(&format!(
             "engine_hook: recv_addr=0x{recv_addr:08x} (rva=0x{recv_rva:x}, src={recv_src}) send_addr=0x{send_addr:08x} (rva=0x{send_rva:x}, src={send_src3})"
         ));
@@ -7617,14 +7633,14 @@ impl EngineBridge {
                 "engine_hook: SendRawBunch hook registered for guardian target=0x{target:08x} effective_detour=0x{effective_detour:08x}"
             ));
         }
-        
+
         // WSASend body probe — запасной путь через Engine.dll WSASend wrapper
         // Ищем WSASend body probe в установленных body_hooks
         for (label, hook) in &body_hooks {
             if *label == "wsasend" {
                 let target = hook.target() as usize;
                 let effective_detour = hook.effective_detour() as usize;
-                let _ = WSASend_BODY_PROBE_HOOK.set((target, effective_detour));
+                let _ = WSASEND_BODY_PROBE_HOOK.set((target, effective_detour));
                 diag::log_line(&format!(
                     "engine_hook: WSASend body probe registered for guardian target=0x{:08x} effective_detour=0x{:08x}",
                     target, effective_detour
@@ -7650,10 +7666,10 @@ impl EngineBridge {
                 }
                 // Окно патча: не аллоцируем, пока игровые потоки остановлены.
                 wait_while_frozen();
-                
+
                 // Проверяем и восстанавливаем SendRawBunch хук
-                if let Some(&(target, effective_detour)) = SEND_RAW_BUNCH_HOOK.get() {
-                    if !patch_points_to(target, effective_detour) {
+                if let Some(&(target, effective_detour)) = SEND_RAW_BUNCH_HOOK.get()
+                    && !patch_points_to(target, effective_detour) {
                         diag::log_line(&format!(
                             "hook_guardian: SendRawBunch hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
                             target, effective_detour
@@ -7670,11 +7686,10 @@ impl EngineBridge {
                             std::mem::forget(new_hook);
                         }
                     }
-                }
-                
+
                 // Проверяем и восстанавливаем WSASend body probe хук
-                if let Some(&(target, effective_detour)) = WSASend_BODY_PROBE_HOOK.get() {
-                    if !patch_points_to(target, effective_detour) {
+                if let Some(&(target, effective_detour)) = WSASEND_BODY_PROBE_HOOK.get()
+                    && !patch_points_to(target, effective_detour) {
                         diag::log_line(&format!(
                             "hook_guardian: WSASend body probe hook LOST at 0x{:08x} (expected detour=0x{:08x}), re-applying...", 
                             target, effective_detour
@@ -7689,7 +7704,6 @@ impl EngineBridge {
                             std::mem::forget(new_hook);
                         }
                     }
-                }
 
                 // Обёртка приёма `+0x74` — единственный источник открытого IN.
                 // Если её патч пропал или живой слот vtable указывает уже на
@@ -7870,15 +7884,15 @@ impl EngineBridge {
 
         // Сигнализируем лаунчеру, что сканирование и установка хуков завершены
         let scan_complete_flag = crate::diag::log_path();
-        if !scan_complete_flag.is_empty() {
-            if let Some(parent) = std::path::Path::new(&scan_complete_flag).parent() {
-                let flag_path = parent.join("scan_complete.flag");
-                let _ = std::fs::File::create(&flag_path);
-                diag::log_line(&format!(
-                    "engine_hook: scan_complete.flag created at {}",
-                    flag_path.display()
-                ));
-            }
+        if !scan_complete_flag.is_empty()
+            && let Some(parent) = std::path::Path::new(&scan_complete_flag).parent()
+        {
+            let flag_path = parent.join("scan_complete.flag");
+            let _ = std::fs::File::create(&flag_path);
+            diag::log_line(&format!(
+                "engine_hook: scan_complete.flag created at {}",
+                flag_path.display()
+            ));
         }
 
         let mut inline_hooks: Vec<(bool, InlineHook)> = Vec::new();
@@ -7921,10 +7935,7 @@ impl EngineBridge {
                 .gamecrypt_thunks
                 .iter()
                 .any(|(inbound, hook)| *inbound && hook.verify_patched())
-            || self
-                .recv_probes
-                .iter()
-                .any(ThunkHook::verify_patched)
+            || self.recv_probes.iter().any(ThunkHook::verify_patched)
             || self
                 .iat_hooks
                 .iter()
@@ -8066,10 +8077,10 @@ impl EngineBridge {
         if !restore_encrypt_slot_cell() {
             gamecrypt_failed += 1;
         }
-        if let Some(hook) = &mut self.auth_encrypt_slot {
-            if !hook.restore() {
-                gamecrypt_failed += 1;
-            }
+        if let Some(hook) = &mut self.auth_encrypt_slot
+            && !hook.restore()
+        {
+            gamecrypt_failed += 1;
         }
         self.auth_encrypt_slot = None;
         let mut recv_failed = 0_usize;
@@ -8151,18 +8162,10 @@ impl EngineBridge {
         let mut gamecrypt: Vec<String> = Vec::new();
         // Направление хранится рядом с хуком: при отказе дешифра шифр может
         // оказаться единственным, и индекс уже не фиксирован.
-        if let Some((_, hook)) = self
-            .gamecrypt_thunks
-            .iter()
-            .find(|(inbound, _)| *inbound)
-        {
+        if let Some((_, hook)) = self.gamecrypt_thunks.iter().find(|(inbound, _)| *inbound) {
             gamecrypt.push(format!("dec={}", hook.verify_patched()));
         }
-        if let Some((_, hook)) = self
-            .gamecrypt_thunks
-            .iter()
-            .find(|(inbound, _)| !*inbound)
-        {
+        if let Some((_, hook)) = self.gamecrypt_thunks.iter().find(|(inbound, _)| !*inbound) {
             gamecrypt.push(format!("enc={}", hook.verify_patched()));
         } else if send_encrypt_slot_patched() {
             gamecrypt.push("enc_slot=true".to_owned());
@@ -8302,10 +8305,10 @@ impl EngineBridge {
         if !restore_encrypt_slot_cell() {
             gamecrypt_failed += 1;
         }
-        if let Some(hook) = &mut self.auth_encrypt_slot {
-            if !hook.restore() {
-                gamecrypt_failed += 1;
-            }
+        if let Some(hook) = &mut self.auth_encrypt_slot
+            && !hook.restore()
+        {
+            gamecrypt_failed += 1;
         }
         // Зонды приёма снимаются после GameCrypt: они тоже thunk-хуки и должны
         // вернуть исходные `E9`, чтобы клиент продолжил работать без адаптера.
@@ -8466,7 +8469,7 @@ unsafe extern "thiscall" fn hook_recv(this: *mut c_void, data: *mut u8, len: i32
 /// Раскладка `FOutBunch`: первые байты — поток пакетов L2 (u16 len + opcode + payload),
 /// как и на приёме после расшифровки. Нарезаем через `PacketAssembler` и пушим
 /// в кольцо исходящих с флагом `PKT_DECRYPTED`.
-/// 
+///
 /// ВАЖНО: Используем thiscall — как рабочий hook_recv. В этой сборке SendBunch использует thiscall.
 unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, merge: i32) {
     SEND_HITS.fetch_add(1, Ordering::Relaxed);
@@ -8475,10 +8478,10 @@ unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, mer
     // ВСЕГДА логируем первый вызов + каждый 100-й для диагностики
     static SEND_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
     let call_num = SEND_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-    if call_num == 1 || call_num % 100 == 0 {
+    if call_num == 1 || call_num.is_multiple_of(100) {
         diag::log_line(&format!(
             "hook_send: call #{} this=0x{:08x} bunch=0x{:08x} merge={} | hook_send@0x{:08x}",
-            call_num, this as usize, bunch as usize, merge, hook_send as usize
+            call_num, this as usize, bunch as usize, merge, hook_send as *const () as usize
         ));
     }
 
@@ -8486,7 +8489,7 @@ unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, mer
     if call_num == 1 {
         diag::log_line(&format!(
             "hook_send: ENTERED! hook_send addr=0x{:08x}, this=0x{:08x}, bunch=0x{:08x}",
-            hook_send as usize, this as usize, bunch as usize
+            hook_send as *const () as usize, this as usize, bunch as usize
         ));
     }
 
@@ -8530,20 +8533,20 @@ unsafe extern "thiscall" fn hook_send(this: *mut c_void, bunch: *mut c_void, mer
                         }
                     }
                 }
-            } else if call_num % 100 == 0 {
+            } else if call_num.is_multiple_of(100) {
                 diag::log_line(&format!(
                     "hook_send: call #{} assembled 0 packets from {} bytes",
                     call_num,
                     buf.len()
                 ));
             }
-        } else if call_num % 100 == 0 {
+        } else if call_num.is_multiple_of(100) {
             diag::log_line(&format!(
                 "hook_send: call #{} read_bytes FAILED for bunch=0x{:08x}",
                 call_num, bunch as usize
             ));
         }
-    } else if call_num % 100 == 0 {
+    } else if call_num.is_multiple_of(100) {
         diag::log_line(&format!("hook_send: call #{} bunch=NULL", call_num));
     }
 

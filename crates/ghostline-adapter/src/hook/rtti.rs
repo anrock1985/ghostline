@@ -1156,10 +1156,10 @@ mod tests {
         builder.build()
     }
 
-    fn class_resolution<'a>(
-        report: &'a ResolutionReport,
+    fn class_resolution(
+        report: &ResolutionReport,
         class: SocketClass,
-    ) -> &'a Result<ResolvedClass, Rejection> {
+    ) -> &Result<ResolvedClass, Rejection> {
         &report
             .classes
             .iter()
@@ -1415,7 +1415,7 @@ mod tests {
         // доказан, совпавшие vtable не дают итогового разрешения.
         let image = complete_image(0);
         let report = resolve_socket_classes(&image, BASE, IMAGE_SIZE);
-        let mut client = class_resolution(&report, SocketClass::Client)
+        let client = class_resolution(&report, SocketClass::Client)
             .as_ref()
             .expect("client")
             .clone();
@@ -1424,8 +1424,8 @@ mod tests {
             .expect("dummy")
             .clone();
         let mut dummy = dummy;
+        // Оба класса указывают на одну vtable: набор не должен разрешаться.
         dummy.vtable_rva = client.vtable_rva;
-        client.vtable_rva = dummy.vtable_rva;
         let shared = ResolutionReport {
             classes: vec![
                 ClassResolution {

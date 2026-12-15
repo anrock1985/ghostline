@@ -21,8 +21,8 @@ use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
     CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CharacterCreationResult, CharacterEntry,
-    CharacterState,
-    CharacterTemplate, Command, ControlMessage, LaunchSettings, LoginRequest, SessionEvent, Status,
+    CharacterState, CharacterTemplate, Command, ControlMessage, LaunchSettings, LoginRequest,
+    SessionEvent, Status,
 };
 use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
@@ -963,7 +963,10 @@ impl Runtime {
                 }
             }
             LoginEvent::CharCreateOk => {
-                self.finish_creation(CharacterCreationResult { ok: true, reason: 0 });
+                self.finish_creation(CharacterCreationResult {
+                    ok: true,
+                    reason: 0,
+                });
                 SessionEvent::CharacterCreated {
                     ok: true,
                     reason: 0,
@@ -1382,14 +1385,7 @@ impl Runtime {
     ) -> Outcome {
         if self.create_mode == CreateMode::Direct {
             return self.send_create_frame(
-                name,
-                race,
-                sex,
-                class_id,
-                hair_style,
-                hair_color,
-                face,
-                None,
+                name, race, sex, class_id, hair_style, hair_color, face, None,
             );
         }
         if let Some(template) = self.find_template(race, class_id) {

@@ -7,11 +7,8 @@
 //! - Function boundary detection via prologue scanning
 //! - Module enrichment (which module each frame belongs to)
 
-use crate::{dlog, dlog_bytes};
-use crate::hook::debug_logger::{LogLevel, LogCategory, LogContext};
 use crate::hook::engine::ENGINE_IMAGE_SIZE;
 use crate::hook::runtime::ENGINE_BASE;
-use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 /// Результат разбора кадра стека.
@@ -84,7 +81,10 @@ impl StackTrace {
         let mut out = String::new();
         out.push_str(&format!(
             "StackTrace tid={} esp=0x{:08x} ebp=0x{:08x} frames={}:\n",
-            self.tid, self.initial_esp, self.initial_ebp, self.frames.len()
+            self.tid,
+            self.initial_esp,
+            self.initial_ebp,
+            self.frames.len()
         ));
         for (i, f) in self.frames.iter().enumerate() {
             let module = if f.in_engine { "Engine.dll" } else { "other" };
@@ -132,14 +132,19 @@ impl StackWalker {
 
         for _ in 0..self.config.max_depth {
             let ebp_val = current_ebp as u32;
-            if !self.is_valid_frame_ptr(ebp_val) { break; }
+            if !self.is_valid_frame_ptr(ebp_val) {
+                break;
+            }
 
             // Return address at [ebp+4]
             let ret_addr = unsafe { *current_ebp.add(1) };
-            if ret_addr == 0 { break; }
+            if ret_addr == 0 {
+                break;
+            }
 
             let rva = ret_addr.wrapping_sub(self.config.engine_base);
-            let in_engine = ret_addr >= self.config.engine_base && ret_addr < self.config.engine_end;
+            let in_engine =
+                ret_addr >= self.config.engine_base && ret_addr < self.config.engine_end;
 
             trace.add_frame(StackFrame {
                 ret_addr,
@@ -153,7 +158,9 @@ impl StackWalker {
 
             // Next frame: saved EBP at [ebp]
             let next_ebp = unsafe { *current_ebp as *const u32 };
-            if next_ebp as u32 <= ebp_val { break; } // EBP must grow upward
+            if next_ebp as u32 <= ebp_val {
+                break;
+            } // EBP must grow upward
             current_ebp = next_ebp;
         }
     }
@@ -164,23 +171,32 @@ impl StackWalker {
         let stack_top = 0x7FFF_F000u32; // conservative stack top
 
         for _ in 0..self.config.max_depth * 4 {
-            if esp >= stack_top { break; }
+            if esp >= stack_top {
+                break;
+            }
             let addr = esp as *const u32;
             let val = unsafe { *addr };
             esp = esp.wrapping_add(4);
 
-            if val == 0 { continue; }
-            if val < 0x10000 { continue; } // below user space
-            if val >= 0x8000_0000 { continue; } // kernel space
+            if val == 0 {
+                continue;
+            }
+            if val < 0x10000 {
+                continue;
+            } // below user space
+            if val >= 0x8000_0000 {
+                continue;
+            } // kernel space
 
             let rva = val.wrapping_sub(self.config.engine_base);
             let in_engine = val >= self.config.engine_base && val < self.config.engine_end;
 
             // Heuristic: looks like return address?
-            if in_engine || (val & 0xFFF) != 0 { // not page-aligned (likely code)
+            if in_engine || (val & 0xFFF) != 0 {
+                // not page-aligned (likely code)
                 trace.add_frame(StackFrame {
                     ret_addr: val,
-                    rva: rva,
+                    rva,
                     frame_base: 0,
                     stack_ptr: esp.wrapping_sub(4),
                     depth: *depth,
@@ -193,22 +209,32 @@ impl StackWalker {
 
     /// Проверяет, что указатель похож на валидный frame pointer.
     fn is_valid_frame_ptr(&self, ebp: u32) -> bool {
-        if !self.config.validate_frames { return true; }
+        if !self.config.validate_frames {
+            return true;
+        }
         // Stack range check
-        if ebp < 0x10000 || ebp > 0x7FFF_F000 { return false; }
+        if !(0x10000..=0x7FFF_F000).contains(&ebp) {
+            return false;
+        }
         // 4-byte aligned
-        if ebp & 3 != 0 { return false; }
+        if ebp & 3 != 0 {
+            return false;
+        }
         // Readable memory (basic check)
         true // TODO: VirtualQuery check
     }
 
     /// Попытка найти границу функции (prologue) вниз от адреса.
     pub fn find_function_start(&self, addr: u32) -> Option<u32> {
-        if !self.config.scan_for_prologue { return None; }
+        if !self.config.scan_for_prologue {
+            return None;
+        }
         let mut scan = addr;
         let min_addr = self.config.engine_base.max(addr.saturating_sub(256));
         for _ in 0..256 {
-            if scan <= min_addr { break; }
+            if scan <= min_addr {
+                break;
+            }
             if self.looks_like_prologue(scan) {
                 return Some(scan);
             }
@@ -227,7 +253,7 @@ impl StackWalker {
         bytes[2] == 0xEC &&
         bytes[3] == 0x6A &&     // push -1
         bytes[4] == 0xFF &&
-        bytes[5] == 0x68        // push imm32 (SEH handler)
+        bytes[5] == 0x68 // push imm32 (SEH handler)
     }
 
     /// Дамп стека вокруг ESP для диагностики.

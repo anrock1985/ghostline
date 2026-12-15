@@ -250,9 +250,7 @@ mod imp {
     fn outcome_to_result(outcome: OverlappedOutcome) -> io::Result<u32> {
         match outcome {
             OverlappedOutcome::Transfer(bytes) => Ok(bytes),
-            OverlappedOutcome::NoData => {
-                Err(io::Error::from_raw_os_error(ERROR_NO_DATA as i32))
-            }
+            OverlappedOutcome::NoData => Err(io::Error::from_raw_os_error(ERROR_NO_DATA as i32)),
             OverlappedOutcome::TimedOut => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "overlapped operation deadline reached",
@@ -444,10 +442,7 @@ mod imp {
                     deadline,
                 )
             };
-            let written = match outcome_to_result(outcome) {
-                Ok(written) => written,
-                Err(err) => return Err(err),
-            };
+            let written = outcome_to_result(outcome)?;
             if written as usize == frame.len() {
                 Ok(())
             } else {
@@ -687,12 +682,22 @@ mod imp {
 
     impl Transport for PipeTransport {
         fn send(&mut self, _frame: &[u8], _deadline: Option<Instant>) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "only on Windows"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only on Windows",
+            ))
         }
 
         fn recv(&mut self, _out: &mut Vec<u8>, _deadline: Option<Instant>) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "only on Windows"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only on Windows",
+            ))
         }
+    }
+
+    impl Drop for PipeTransport {
+        fn drop(&mut self) {}
     }
 }
 
@@ -724,7 +729,10 @@ mod tests {
             StartOutcome::Ready(OverlappedOutcome::NoData)
         );
         // Принято асинхронно → ждать.
-        assert_eq!(classify_start(false, 0, ERROR_IO_PENDING), StartOutcome::Pending);
+        assert_eq!(
+            classify_start(false, 0, ERROR_IO_PENDING),
+            StartOutcome::Pending
+        );
         // Прочая ошибка.
         assert_eq!(
             classify_start(false, 0, 5),

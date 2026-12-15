@@ -14,20 +14,44 @@ use crate::{
 /// Событие авторизационного соединения.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginEvent {
-    KeyInit { key: u64 },
-    LoginOk { id1: u32, id2: u32 },
-    ServerList { servers: Vec<ServerInfo> },
-    PlayOk { id1: u32, id2: u32 },
-    CharacterSelection { characters: Vec<CharacterSummary> },
-    CharacterSelected { name: String, object_id: u32 },
+    KeyInit {
+        key: u64,
+    },
+    LoginOk {
+        id1: u32,
+        id2: u32,
+    },
+    ServerList {
+        servers: Vec<ServerInfo>,
+    },
+    PlayOk {
+        id1: u32,
+        id2: u32,
+    },
+    CharacterSelection {
+        characters: Vec<CharacterSummary>,
+    },
+    CharacterSelected {
+        name: String,
+        object_id: u32,
+    },
     /// Сервер прислал базовые характеристики классов (`0x17`, `CharTemplates`).
-    CharTemplates { templates: Vec<CharTemplate> },
+    CharTemplates {
+        templates: Vec<CharTemplate>,
+    },
     /// Персонаж успешно создан (`0x19`, `CharCreateSuccess`).
     CharCreateOk,
     /// Сервер отклонил создание персонажа (`0x1A`, `CharCreateFail`).
-    CharCreateFail { reason: u32 },
-    LoginFailed { reason: u32 },
-    Unknown { opcode: u8, frame: Vec<u8> },
+    CharCreateFail {
+        reason: u32,
+    },
+    LoginFailed {
+        reason: u32,
+    },
+    Unknown {
+        opcode: u8,
+        frame: Vec<u8>,
+    },
 }
 
 /// Базовые характеристики одного класса из `CharTemplates` (`0x17`).
@@ -811,7 +835,9 @@ mod tests {
 
     fn parse_hex(text: &str) -> Vec<u8> {
         text.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let high = (pair[0] as char).to_digit(16).expect("hex");
                 let low = (pair[1] as char).to_digit(16).expect("hex");

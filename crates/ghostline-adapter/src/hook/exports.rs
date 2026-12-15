@@ -87,10 +87,7 @@ fn export_entry_at<M: ImageMemory>(
     if function_rva >= header.dir_rva && function_rva < header.dir_rva + header.dir_size {
         return None;
     }
-    Some(ExportEntry {
-        name,
-        function_rva,
-    })
+    Some(ExportEntry { name, function_rva })
 }
 
 /// Имя и RVA функции по индексу в таблице имён.
@@ -285,7 +282,8 @@ mod tests {
             bytes[thunk_rva as usize + 1..thunk_rva as usize + 5]
                 .copy_from_slice(&(rel as i32).to_le_bytes());
             // Тело: стандартный пролог.
-            bytes[body_rva as usize..body_rva as usize + 4].copy_from_slice(&[0x55, 0x8B, 0xEC, 0x6A]);
+            bytes[body_rva as usize..body_rva as usize + 4]
+                .copy_from_slice(&[0x55, 0x8B, 0xEC, 0x6A]);
             Self { bytes }
         }
     }
@@ -313,7 +311,10 @@ mod tests {
             find_export_rva_by_contains(&image, "SendRawBunch@UNetConnection"),
             Some(0x400)
         );
-        assert_eq!(find_export_rva_by_contains(&image, "ReceivedRawPacket"), None);
+        assert_eq!(
+            find_export_rva_by_contains(&image, "ReceivedRawPacket"),
+            None
+        );
     }
 
     #[test]

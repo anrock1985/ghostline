@@ -105,7 +105,7 @@ pub fn is_alive(pid: u32) -> bool {
         let mut code = 0_u32;
         let ok = GetExitCodeProcess(process, &mut code);
         CloseHandle(process);
-        ok != 0 && code == STILL_ACTIVE as u32
+        ok != 0 && code == STILL_ACTIVE
     }
 }
 

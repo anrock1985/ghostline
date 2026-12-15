@@ -208,8 +208,7 @@ impl PacketRing {
                         // SAFETY: последовательность подтвердила, что запись
                         // завершена; ячейка теперь принадлежит потребителю.
                         let entry = unsafe { (*slot.entry.get()).assume_init_read() };
-                        let next_sequence =
-                            position.wrapping_add(self.mask).wrapping_add(1);
+                        let next_sequence = position.wrapping_add(self.mask).wrapping_add(1);
                         slot.sequence.store(next_sequence, Ordering::Release);
                         return Some(entry);
                     }

@@ -108,4 +108,4 @@ mod platform {
     }
 }
 
-pub use platform::{log_line, log_path, set_log_dir, flush};
+pub use platform::{flush, log_line, log_path, set_log_dir};

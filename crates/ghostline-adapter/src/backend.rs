@@ -158,14 +158,23 @@ mod tests {
 
     #[test]
     fn capabilities_reflect_engine_hook() {
-        assert_eq!(BackendMode::None.capabilities(), CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER);
+        assert_eq!(
+            BackendMode::None.capabilities(),
+            CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER
+        );
         let caps = BackendMode::EnginePacket.capabilities();
         assert_eq!(
             caps,
-            CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN | ghostline_proto::CAP_PACKET_OUT
+            CAP_WINDOW_EVENTS
+                | CAP_VISIBLE_MARKER
+                | CAP_PACKET_IN
+                | ghostline_proto::CAP_PACKET_OUT
         );
         // Сокетный слой отдаёт кадры обоих направлений (dev.20).
-        assert_eq!(caps & ghostline_proto::CAP_PACKET_OUT, ghostline_proto::CAP_PACKET_OUT);
+        assert_eq!(
+            caps & ghostline_proto::CAP_PACKET_OUT,
+            ghostline_proto::CAP_PACKET_OUT
+        );
         assert_eq!(caps & CAP_PACKET_IN, CAP_PACKET_IN);
         assert_eq!(caps & CAP_WINDOW_EVENTS, CAP_WINDOW_EVENTS);
     }
@@ -177,7 +186,10 @@ mod tests {
             packet_in: true,
             ..InstalledHooks::default()
         });
-        assert_eq!(in_only, CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN);
+        assert_eq!(
+            in_only,
+            CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN
+        );
         assert_eq!(in_only & ghostline_proto::CAP_PACKET_OUT, 0);
 
         let out_only = capabilities_for(InstalledHooks {
@@ -195,7 +207,10 @@ mod tests {
             packet_out: true,
             send_packet: true,
         });
-        assert_eq!(send & ghostline_proto::CAP_SEND_PACKET, ghostline_proto::CAP_SEND_PACKET);
+        assert_eq!(
+            send & ghostline_proto::CAP_SEND_PACKET,
+            ghostline_proto::CAP_SEND_PACKET
+        );
 
         // Без хуков остаются только оконные способности.
         assert_eq!(
@@ -217,7 +232,10 @@ mod tests {
             assert_eq!(BackendMode::from_code(mode.to_code()), mode);
         }
         assert_eq!(BackendMode::from_code(0xDEAD), BackendMode::None);
-        assert_eq!(BackendMode::parse_name("engine_packet"), Some(BackendMode::EnginePacket));
+        assert_eq!(
+            BackendMode::parse_name("engine_packet"),
+            Some(BackendMode::EnginePacket)
+        );
         assert_eq!(BackendMode::parse_name("none"), Some(BackendMode::None));
         assert_eq!(BackendMode::parse_name("typo"), None);
     }

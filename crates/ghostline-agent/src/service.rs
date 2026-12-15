@@ -825,17 +825,19 @@ impl ForwardState {
     fn take_warnings(&mut self) -> Vec<ControlMessage> {
         std::mem::take(&mut self.dropped)
             .into_iter()
-            .map(|(session_id, (count, revision))| ControlMessage::SessionEvent {
-                session_id,
-                revision,
-                event: SessionEvent::Error {
-                    code: Status::Busy as u32,
-                    message: format!(
-                        "приложение не читало канал: потеряно событий {count}; \
+            .map(
+                |(session_id, (count, revision))| ControlMessage::SessionEvent {
+                    session_id,
+                    revision,
+                    event: SessionEvent::Error {
+                        code: Status::Busy as u32,
+                        message: format!(
+                            "приложение не читало канал: потеряно событий {count}; \
                          обновите мир через QueryWorld"
-                    ),
+                        ),
+                    },
                 },
-            })
+            )
             .collect()
     }
 }
@@ -875,7 +877,9 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             // без копирования, при нескольких копия нужна только для кадра с
             // подставляемым кодом ошибки.
             let encoded = match Arc::try_unwrap(message) {
-                Ok(owned) => owned.with_error_code().encode_frame_with_flags(0, seq, client_flags),
+                Ok(owned) => owned
+                    .with_error_code()
+                    .encode_frame_with_flags(0, seq, client_flags),
                 Err(shared) if shared.error_details().is_some() => shared
                     .as_ref()
                     .clone()
@@ -927,9 +931,7 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
                                     break;
                                 }
                             } else {
-                                if let Some((session_id, revision)) =
-                                    state.note_dropped(&message)
-                                {
+                                if let Some((session_id, revision)) = state.note_dropped(&message) {
                                     forward_trace.record(format_args!(
                                         "event=control_drop connection={subscriber} session={session_id} revision={revision} reason=queue_full"
                                     ));
@@ -1426,11 +1428,7 @@ mod tests {
         let ControlMessage::SessionEvent {
             session_id,
             revision,
-            event:
-                SessionEvent::Error {
-                    code,
-                    message,
-                },
+            event: SessionEvent::Error { code, message },
         } = &warnings[0]
         else {
             panic!("ожидалось предупреждение BUSY");

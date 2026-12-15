@@ -111,7 +111,10 @@ pub struct GameCrypt {
 impl GameCrypt {
     /// Новое состояние из статического ключа и начального счётчика.
     pub fn new(static_key: [u8; 8], counter: u64) -> Self {
-        Self { static_key, counter }
+        Self {
+            static_key,
+            counter,
+        }
     }
 
     /// Состояние из «эффективного» 16-байтного ключа: первые 8 байт — статический
@@ -370,7 +373,8 @@ fn score_candidate(state: GameCrypt, bodies: &[Vec<u8>], scratch: &mut Vec<u8>) 
 /// Похоже ли тело пакета на расшифрованный L2-пакет: первый байт — известный
 /// опкод. Для расширенного пакета (`0xFE`) хотя бы это значение ожидаемо.
 pub fn looks_like_plaintext_body(body: &[u8]) -> bool {
-    body.first().is_some_and(|opcode| KNOWN_OPCODES.contains(opcode))
+    body.first()
+        .is_some_and(|opcode| KNOWN_OPCODES.contains(opcode))
 }
 
 /// Восстанавливает 16-байтный ключ по известному plaintext и шифртексту.
@@ -480,7 +484,8 @@ mod tests {
     }
 
     #[test]
-    fn counter_drift_breaks_naive_fixed_key_between_packets() {        // Это объясняет прежние «много конфликтов» при восстановлении key[i&15]:
+    fn counter_drift_breaks_naive_fixed_key_between_packets() {
+        // Это объясняет прежние «много конфликтов» при восстановлении key[i&15]:
         // после первого пакета последние 8 байт ключа уже другие. Тот же
         // шифртекст, дешифрованный фиксированным ключом counter=0, даёт мусор.
         let static_key = [0x9a; 8];
@@ -570,18 +575,25 @@ mod tests {
         let static_key = [0x33_u8; 8];
         let mut tx = GameCrypt::new(static_key, 0);
         let mut bodies = Vec::new();
-        for plain in [b"\x0e\x00\x00\x00\x00\x00\x00\x00".to_vec(), b"\x03\x01\x02".to_vec()] {
+        for plain in [
+            b"\x0e\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            b"\x03\x01\x02".to_vec(),
+        ] {
             let mut wire = plain;
             tx.encrypt_in_place(&mut wire);
             bodies.push(wire);
         }
-        assert_eq!(recover_stream_state(&bodies, b"this text was never sent!!"), None);
+        assert_eq!(
+            recover_stream_state(&bodies, b"this text was never sent!!"),
+            None
+        );
         // Слишком короткий известный текст не покрывает все 16 слотов.
         assert_eq!(recover_stream_state(&bodies, b"short"), None);
     }
 
     #[test]
-    fn from_effective_key_reverses_effective_key_and_rewind_undoes_advance() {        let static_key = [0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0f];
+    fn from_effective_key_reverses_effective_key_and_rewind_undoes_advance() {
+        let static_key = [0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0f];
         let crypt = GameCrypt::new(static_key, 0x1122_3344_5566_7788);
         let restored = GameCrypt::from_effective_key(&crypt.effective_key());
         assert_eq!(restored, crypt);

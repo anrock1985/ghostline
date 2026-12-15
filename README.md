@@ -46,4 +46,4 @@
 <a id="быстрая-проверка-локально"></a>
 <a id="версионирование"></a>
 
-Версия исходников **0.1.243** указана в [Cargo.toml](Cargo.toml). Перед сборкой сохраните нужные материалы вне `builds/`. Сборщик очищает этот каталог и артефакты Cargo. Релиз из корня: `./build-release.sh` (в IDEA — Run у файла), проверка готовности — `./build-release.sh --check`. [Локальные проверки](docs/ghostline/06-build-release.md#6-проверка-перед-выпуском) · [Сборка Windows-архива](docs/ghostline/06-build-release.md) · [Скрипты](scripts/README.md) · [Цикл выпуска](docs/release-cycle.md)
+Версия исходников **0.1.284** указана в [Cargo.toml](Cargo.toml). Перед сборкой сохраните нужные материалы вне `builds/`. Сборщик очищает этот каталог и артефакты Cargo. Релиз из корня: `./build-release.sh` (в IDEA — Run у файла), проверка готовности — `./build-release.sh --check`, автотесты сборщика — `./build-release.sh --self-test`. [Локальные проверки](docs/ghostline/06-build-release.md#6-проверка-перед-выпуском) · [Сборка Windows-архива](docs/ghostline/06-build-release.md) · [Скрипты](scripts/README.md) · [Цикл выпуска](docs/release-cycle.md)

@@ -187,14 +187,32 @@ impl ProtoError {
 impl fmt::Display for ProtoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidMagic(m) => write!(f, "{} invalid magic: 0x{m:04x}", self.error_code().as_str()),
-            Self::UnsupportedVersion(v) => write!(f, "{} unsupported version: {v}", self.error_code().as_str()),
-            Self::FrameTooLarge(n) => write!(f, "{} frame too large: {n} bytes", self.error_code().as_str()),
-            Self::ShortFrame { expected, actual } => {
-                write!(f, "{} short frame: expected {expected}, got {actual}", self.error_code().as_str())
+            Self::InvalidMagic(m) => {
+                write!(f, "{} invalid magic: 0x{m:04x}", self.error_code().as_str())
             }
-            Self::UnsupportedKind(k) => write!(f, "{} unsupported kind: 0x{k:04x}", self.error_code().as_str()),
-            Self::InvalidPayload(msg) => write!(f, "{} invalid payload: {msg}", self.error_code().as_str()),
+            Self::UnsupportedVersion(v) => {
+                write!(f, "{} unsupported version: {v}", self.error_code().as_str())
+            }
+            Self::FrameTooLarge(n) => write!(
+                f,
+                "{} frame too large: {n} bytes",
+                self.error_code().as_str()
+            ),
+            Self::ShortFrame { expected, actual } => {
+                write!(
+                    f,
+                    "{} short frame: expected {expected}, got {actual}",
+                    self.error_code().as_str()
+                )
+            }
+            Self::UnsupportedKind(k) => write!(
+                f,
+                "{} unsupported kind: 0x{k:04x}",
+                self.error_code().as_str()
+            ),
+            Self::InvalidPayload(msg) => {
+                write!(f, "{} invalid payload: {msg}", self.error_code().as_str())
+            }
         }
     }
 }
@@ -212,11 +230,18 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    pub fn new(kind: FrameKind, flags: u16, seq: u32, payload_len: usize) -> Result<Self, ProtoError> {
+    pub fn new(
+        kind: FrameKind,
+        flags: u16,
+        seq: u32,
+        payload_len: usize,
+    ) -> Result<Self, ProtoError> {
         if payload_len > MAX_PAYLOAD_LEN {
             // `HEADER_LEN + payload_len` не должно переполнять `usize` на 32-битной
             // цели (шаг 6.4 плана 12).
-            return Err(ProtoError::FrameTooLarge(HEADER_LEN.saturating_add(payload_len)));
+            return Err(ProtoError::FrameTooLarge(
+                HEADER_LEN.saturating_add(payload_len),
+            ));
         }
         Ok(Self {
             magic: MAGIC,
@@ -624,9 +649,8 @@ impl Message {
             } => {
                 for text in [user, password] {
                     let bytes = text.as_bytes();
-                    let len = u16::try_from(bytes.len()).map_err(|_| {
-                        ProtoError::FrameTooLarge(HEADER_LEN + 6 + bytes.len())
-                    })?;
+                    let len = u16::try_from(bytes.len())
+                        .map_err(|_| ProtoError::FrameTooLarge(HEADER_LEN + 6 + bytes.len()))?;
                     payload.extend_from_slice(&len.to_le_bytes());
                     payload.extend_from_slice(bytes);
                 }
@@ -751,7 +775,9 @@ impl Message {
             FrameKind::WindowEvent => {
                 require_exact(p, 12)?;
                 if p[8] > 1 || p[9] > 1 {
-                    return Err(ProtoError::InvalidPayload("boolean flag > 1 in WindowEvent"));
+                    return Err(ProtoError::InvalidPayload(
+                        "boolean flag > 1 in WindowEvent",
+                    ));
                 }
                 Self::WindowEvent {
                     tick_ms: read_u64(p, 0),
@@ -857,9 +883,7 @@ impl Message {
             }
             FrameKind::StopAck => {
                 require_exact(p, 1)?;
-                Self::StopAck {
-                    ok: p[0] != 0,
-                }
+                Self::StopAck { ok: p[0] != 0 }
             }
         };
         Ok((header, msg))
@@ -868,7 +892,9 @@ impl Message {
 
 fn require_exact(p: &[u8], expected: usize) -> Result<(), ProtoError> {
     if p.len() != expected {
-        return Err(ProtoError::InvalidPayload("unexpected fixed payload length"));
+        return Err(ProtoError::InvalidPayload(
+            "unexpected fixed payload length",
+        ));
     }
     Ok(())
 }
@@ -879,13 +905,17 @@ fn require_exact(p: &[u8], expected: usize) -> Result<(), ProtoError> {
 /// при нехватке байт длины/тела или неверной UTF-8.
 fn read_auth_login_string(p: &[u8], offset: usize) -> Result<(String, usize), ProtoError> {
     if offset + 2 > p.len() {
-        return Err(ProtoError::InvalidPayload("auth login string length truncated"));
+        return Err(ProtoError::InvalidPayload(
+            "auth login string length truncated",
+        ));
     }
     let len = read_u16(p, offset) as usize;
     let start = offset + 2;
     let end = start + len;
     if end > p.len() {
-        return Err(ProtoError::InvalidPayload("auth login string body truncated"));
+        return Err(ProtoError::InvalidPayload(
+            "auth login string body truncated",
+        ));
     }
     let text = std::str::from_utf8(&p[start..end])
         .map_err(|_| ProtoError::InvalidPayload("auth login string is not valid utf-8"))?
@@ -895,7 +925,9 @@ fn read_auth_login_string(p: &[u8], offset: usize) -> Result<(String, usize), Pr
 
 fn decode_observed_packet(p: &[u8]) -> Result<(u64, StreamKind, u8, Vec<u8>), ProtoError> {
     if p.len() < 16 {
-        return Err(ProtoError::InvalidPayload("observed packet payload too short"));
+        return Err(ProtoError::InvalidPayload(
+            "observed packet payload too short",
+        ));
     }
     let tick_ms = read_u64(p, 0);
     let stream = StreamKind::from_u8(p[8])?;
@@ -905,7 +937,9 @@ fn decode_observed_packet(p: &[u8]) -> Result<(u64, StreamKind, u8, Vec<u8>), Pr
     // на 32-битной цели сложение с произвольным `u32` могло переполниться
     // (шаг 6.4 плана 12). `raw_len` входит в `usize` без потерь.
     if raw_len != p.len() - 16 {
-        return Err(ProtoError::InvalidPayload("observed packet raw_len mismatch"));
+        return Err(ProtoError::InvalidPayload(
+            "observed packet raw_len mismatch",
+        ));
     }
     Ok((tick_ms, stream, pkt_flags, p[16..].to_vec()))
 }
@@ -952,13 +986,18 @@ mod tests {
             Message::HelloAck {
                 protocol: PROTOCOL_VERSION,
                 abi: ABI_VERSION,
-                capabilities: CAP_WINDOW_EVENTS | CAP_VISIBLE_MARKER | CAP_PACKET_IN | CAP_SEND_PACKET,
+                capabilities: CAP_WINDOW_EVENTS
+                    | CAP_VISIBLE_MARKER
+                    | CAP_PACKET_IN
+                    | CAP_SEND_PACKET,
                 host_pid: 26592,
                 generation: 2,
                 session_id: 0xDEAD_BEEF,
                 hwnd: 0x0012_04A0,
             },
-            Message::Ping { client_tick_ms: 123_456 },
+            Message::Ping {
+                client_tick_ms: 123_456,
+            },
             Message::Pong {
                 client_tick_ms: 123_456,
                 bridge_tick_ms: 123_460,
@@ -1166,8 +1205,14 @@ mod tests {
         const DOC: &str = include_str!("../../../docs/ghostline/04-ipc-v1.md");
         let doc_lower = DOC.to_lowercase();
 
-        assert!(doc_lower.contains(&format!("0x{MAGIC:04x}")), "magic отсутствует в спецификации");
-        assert!(DOC.contains(&format!("| `{PROTOCOL_VERSION}` |")), "версия протокола");
+        assert!(
+            doc_lower.contains(&format!("0x{MAGIC:04x}")),
+            "magic отсутствует в спецификации"
+        );
+        assert!(
+            DOC.contains(&format!("| `{PROTOCOL_VERSION}` |")),
+            "версия протокола"
+        );
         assert!(DOC.contains(&format!("| `{ABI_VERSION}` |")), "версия ABI");
         assert!(DOC.contains(r"\\.\pipe\ghostline-<pid>"), "имя канала");
 
@@ -1193,7 +1238,10 @@ mod tests {
             FrameKind::StopAck,
         ] {
             let code = format!("0x{:04x}", kind as u16);
-            assert!(doc_lower.contains(&code), "тип сообщения {kind:?} ({code}) не описан");
+            assert!(
+                doc_lower.contains(&code),
+                "тип сообщения {kind:?} ({code}) не описан"
+            );
         }
 
         for (value, name) in [
@@ -1201,7 +1249,10 @@ mod tests {
             (PKT_SYNTHETIC, "PKT_SYNTHETIC"),
             (PKT_AUTH_STREAM, "PKT_AUTH_STREAM"),
         ] {
-            assert!(doc_lower.contains(&format!("`0x{value:02x}`")), "флаг {name} без значения");
+            assert!(
+                doc_lower.contains(&format!("`0x{value:02x}`")),
+                "флаг {name} без значения"
+            );
             assert!(DOC.contains(name), "флаг {name} не назван");
         }
 
@@ -1212,10 +1263,12 @@ mod tests {
             (CAP_PACKET_OUT, "CAP_PACKET_OUT"),
             (CAP_SEND_PACKET, "CAP_SEND_PACKET"),
         ] {
-            assert!(doc_lower.contains(&format!("`0x{value:04x}`")), "способность {name} без значения");
+            assert!(
+                doc_lower.contains(&format!("`0x{value:04x}`")),
+                "способность {name} без значения"
+            );
             assert!(DOC.contains(name), "способность {name} не названа");
         }
-
 
         for (phase, text) in [
             (SessionPhase::Disconnected, "`Disconnected`"),
@@ -1225,7 +1278,10 @@ mod tests {
             (SessionPhase::Closing, "`Closing`"),
         ] {
             let value = phase as u8;
-            assert!(DOC.contains(&format!("`{value}={}`", text.trim_matches('`'))), "стадия {text}");
+            assert!(
+                DOC.contains(&format!("`{value}={}`", text.trim_matches('`'))),
+                "стадия {text}"
+            );
         }
 
         for code in [
@@ -1243,7 +1299,11 @@ mod tests {
             ErrorCode::WindowNotFound,
             ErrorCode::Timeout,
         ] {
-            assert!(DOC.contains(code.as_str()), "код {} не описан", code.as_str());
+            assert!(
+                DOC.contains(code.as_str()),
+                "код {} не описан",
+                code.as_str()
+            );
         }
 
         for status in [
@@ -1263,8 +1323,14 @@ mod tests {
     #[test]
     fn backend_mode_names_map_to_codes() {
         assert_eq!(backend_mode_code("none"), Some(BACKEND_MODE_NONE));
-        assert_eq!(backend_mode_code("engine_packet"), Some(BACKEND_MODE_ENGINE_PACKET));
-        assert_eq!(backend_mode_code(" engine_packet "), Some(BACKEND_MODE_ENGINE_PACKET));
+        assert_eq!(
+            backend_mode_code("engine_packet"),
+            Some(BACKEND_MODE_ENGINE_PACKET)
+        );
+        assert_eq!(
+            backend_mode_code(" engine_packet "),
+            Some(BACKEND_MODE_ENGINE_PACKET)
+        );
         assert_eq!(backend_mode_code("engine_call"), None);
         assert_eq!(backend_mode_code("typo"), None);
     }
