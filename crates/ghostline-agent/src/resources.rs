@@ -675,8 +675,8 @@ impl AttemptHandle {
         let dump = self.dump.lock().expect("дамп событий попытки").take();
         if let Some(dump) = dump {
             dump.record(format_args!(
-                "event=attempt_finish session={} launch_id={} reason={reason}",
-                self.session_id, self.launch_id
+                "event=attempt_finish session={} reason={reason}",
+                self.session_id
             ));
             dump.finish(reason);
         }

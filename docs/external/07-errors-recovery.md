@@ -226,12 +226,14 @@ SessionEvent::PhaseChanged { phase = 0 (Disconnected), reason = 1 }
 имён, сообщений чата и текста диалогов.
 
 Обязательный дамп событий создаётся при каждом `LaunchClient` до запуска
-процесса и состоит из нумерованных частей `part-NNNN.log` по 8 МиБ, которые не
-перезаписываются. Проверяйте последовательность `seq` и заголовки частей;
-пропуски отмечаются `event=dump_loss count=... first_seq=... last_seq=...`,
+процесса в формате `schema=2` и состоит из нумерованных частей `part-NNNN.log`
+по 8 МиБ, которые не перезаписываются. Проверяйте последовательность
+`event_seq` (номер запроса — отдельное поле `request_seq`), заголовки частей и
+обязательные `launch_id`/`session` в каждой строке; пропуски отмечаются
+`event=dump_loss count=... first_event_seq=... last_event_seq=...`,
 отказ записи — `event=dump_incomplete reason=write_error` и остановкой
 затронутой сессии. Полнота попытки подтверждается только итоговой строкой
-`event=dump_summary complete=1 lost=0 parts=... last_seq=...`; `complete=0` или
+`event=dump_summary complete=1 lost=0 parts=... last_event_seq=...`; `complete=0` или
 отсутствие `dump_summary` означают неполноту и не доказывают отсутствие
 события. При отказе запуска в дампе есть `event=launch_failed` со стадией,
 признаком запуска клиента и `game_events=0`; если дамп недоступен в начале,

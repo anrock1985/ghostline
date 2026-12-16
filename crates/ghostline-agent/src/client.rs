@@ -1262,7 +1262,7 @@ impl Runtime {
                 if let Some(own) = &snapshot.own {
                     let at = trace::position(own.position);
                     self.record_event(format_args!(
-                        "event=snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} own_id={} position={at} target={}",
+                        "event=snapshot session={} connection={subscriber} request_seq={seq} generation={} revision={} doors_revision={} own_id={} position={at} target={}",
                         self.session_id, snapshot.generation, snapshot.revision, self.world.doors_revision, own.object_id, snapshot.target_id
                     ));
                 }
@@ -1282,7 +1282,7 @@ impl Runtime {
                 // приложения разбирают его по прежним полям.
                 let doors = self.world.door_list();
                 self.record_event(format_args!(
-                    "event=doors_snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} doors={}",
+                    "event=doors_snapshot session={} connection={subscriber} request_seq={seq} generation={} revision={} doors_revision={} doors={}",
                     self.session_id,
                     self.world.generation,
                     self.world.revision,

@@ -3,8 +3,11 @@
 //! Дамп ведётся отдельно от обычной трассы и переносимых журналов: каталог
 //! `<log_dir>/event-dump/<launch_id>/` содержит нумерованные части
 //! `part-0001.log`, `part-0002.log`, ... Части не перезаписываются, поэтому
-//! начало попытки сохраняется при любом числе ротаций. Каждая строка события
-//! получает сквозной `seq` в пределах попытки, а итоговая строка
+//! начало попытки сохраняется при любом числе ротаций. Формат частей —
+//! `schema=2`: каждая строка события получает сквозной `event_seq` в пределах
+//! попытки, а `launch_id` и `session` обязательны в каждой строке, включая
+//! служебные отметки. Номер управляющего запроса в полезной нагрузке
+//! называется `request_seq` и не пересекается с `event_seq`. Итоговая строка
 //! `event=dump_summary` явно сообщает полноту (`complete=1|0`) и число потерь.
 //! При пропуске очереди пишется `event=dump_loss`, при отказе записи —
 //! `event=dump_incomplete` (если доступна запись) и ошибка в
@@ -25,6 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 const DUMP_DIR: &str = "event-dump";
+/// Версия формата частей и строк дампа событий.
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 /// Лимит одной части дампа событий. После него открывается следующая часть;
 /// прежние части остаются на диске.
 pub(crate) const PART_LIMIT: u64 = 8 * 1024 * 1024;
@@ -49,25 +54,26 @@ pub(crate) struct EventDump {
 
 struct DropStats {
     count: u64,
-    first_seq: u64,
-    last_seq: u64,
+    first_event_seq: u64,
+    last_event_seq: u64,
 }
 
 struct DumpShared {
     sender: SyncSender<DumpMessage>,
     dropped: Mutex<DropStats>,
-    next_seq: AtomicU64,
+    next_event_seq: AtomicU64,
     finish_started: AtomicBool,
     failed: AtomicBool,
     error: Mutex<Option<String>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     dir: PathBuf,
     session_id: u32,
+    launch_id: String,
     log_dir: PathBuf,
 }
 
 enum DumpMessage {
-    Event { seq: u64, line: String },
+    Event { event_seq: u64, line: String },
     Finish { reason: String },
 }
 
@@ -98,16 +104,17 @@ impl EventDump {
             sender,
             dropped: Mutex::new(DropStats {
                 count: 0,
-                first_seq: u64::MAX,
-                last_seq: 0,
+                first_event_seq: u64::MAX,
+                last_event_seq: 0,
             }),
-            next_seq: AtomicU64::new(1),
+            next_event_seq: AtomicU64::new(1),
             finish_started: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             worker: Mutex::new(None),
             dir,
             session_id: meta.session_id,
+            launch_id: meta.launch_id.clone(),
             log_dir: log_dir.to_path_buf(),
         });
         let worker_shared = Arc::clone(&shared);
@@ -121,7 +128,7 @@ impl EventDump {
                         tick_ms(),
                         std::process::id(),
                         worker_shared.session_id,
-                        worker_shared.dir.file_name().and_then(|name| name.to_str()).unwrap_or("")
+                        worker_shared.launch_id
                     ));
                     worker_shared.failed.store(true, Ordering::Release);
                     *worker_shared.error.lock().expect("ошибка дампа событий") =
@@ -145,21 +152,22 @@ impl EventDump {
         if self.shared.finish_started.load(Ordering::Acquire) {
             return;
         }
-        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
+        let event_seq = self.shared.next_event_seq.fetch_add(1, Ordering::Relaxed);
         let body = format!("{entry}").replace(['\r', '\n'], " ");
         let line = format!(
-            "seq={seq} t={} pid={} {body}\n",
+            "event_seq={event_seq} t={} pid={} launch_id={} {body}\n",
             tick_ms(),
-            std::process::id()
+            std::process::id(),
+            self.shared.launch_id
         );
         match self
             .shared
             .sender
-            .try_send(DumpMessage::Event { seq, line })
+            .try_send(DumpMessage::Event { event_seq, line })
         {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.shared.note_dropped(seq);
+                self.shared.note_dropped(event_seq);
             }
         }
     }
@@ -198,11 +206,11 @@ impl EventDump {
 }
 
 impl DumpShared {
-    fn note_dropped(&self, seq: u64) {
+    fn note_dropped(&self, event_seq: u64) {
         let mut dropped = self.dropped.lock().expect("потери дампа событий");
         dropped.count = dropped.count.saturating_add(1);
-        dropped.first_seq = dropped.first_seq.min(seq);
-        dropped.last_seq = dropped.last_seq.max(seq);
+        dropped.first_event_seq = dropped.first_event_seq.min(event_seq);
+        dropped.last_event_seq = dropped.last_event_seq.max(event_seq);
     }
 
     fn take_dropped(&self) -> Option<DropStats> {
@@ -212,12 +220,12 @@ impl DumpShared {
         }
         let taken = DropStats {
             count: dropped.count,
-            first_seq: dropped.first_seq,
-            last_seq: dropped.last_seq,
+            first_event_seq: dropped.first_event_seq,
+            last_event_seq: dropped.last_event_seq,
         };
         dropped.count = 0;
-        dropped.first_seq = u64::MAX;
-        dropped.last_seq = 0;
+        dropped.first_event_seq = u64::MAX;
+        dropped.last_event_seq = 0;
         Some(taken)
     }
 }
@@ -281,7 +289,7 @@ impl DumpWriter {
         let mut header = String::new();
         let _ = writeln!(
             header,
-            "# ghostline_event_dump schema=1 agent_version={} control_protocol={CONTROL_VERSION} launch_id={} session={} agent_pid={} part={next:04} part_limit_bytes={} started_ms={} log_dir={}",
+            "# ghostline_event_dump schema={SCHEMA_VERSION} agent_version={} control_protocol={CONTROL_VERSION} launch_id={} session={} agent_pid={} part={next:04} part_limit_bytes={} started_ms={} log_dir={}",
             quote(&self.meta.agent_version),
             quote(&self.meta.launch_id),
             self.meta.session_id,
@@ -336,21 +344,21 @@ fn write_events(
     receiver: &Receiver<DumpMessage>,
     shared: &DumpShared,
 ) -> io::Result<()> {
-    let mut last_seq: Option<u64> = None;
+    let mut last_event_seq: Option<u64> = None;
     let mut total_lost = 0_u64;
     loop {
         match receiver.recv() {
-            Ok(DumpMessage::Event { seq, line }) => {
-                write_pending_loss(writer, shared, &mut total_lost, last_seq)?;
+            Ok(DumpMessage::Event { event_seq, line }) => {
+                write_pending_loss(writer, shared, &mut total_lost, last_event_seq)?;
                 writer.write_line(&line)?;
-                last_seq = Some(seq);
+                last_event_seq = Some(event_seq);
                 let mut finish: Option<String> = None;
                 for _ in 0..WRITE_BATCH - 1 {
                     match receiver.try_recv() {
-                        Ok(DumpMessage::Event { seq, line }) => {
-                            write_pending_loss(writer, shared, &mut total_lost, last_seq)?;
+                        Ok(DumpMessage::Event { event_seq, line }) => {
+                            write_pending_loss(writer, shared, &mut total_lost, last_event_seq)?;
                             writer.write_line(&line)?;
-                            last_seq = Some(seq);
+                            last_event_seq = Some(event_seq);
                         }
                         Ok(DumpMessage::Finish { reason }) => {
                             finish = Some(reason);
@@ -369,7 +377,7 @@ fn write_events(
                         writer,
                         shared,
                         &mut total_lost,
-                        last_seq,
+                        last_event_seq,
                         &reason,
                         reason != "finish_channel_closed",
                     );
@@ -379,23 +387,30 @@ fn write_events(
                 // Забираем всё, что успело попасть в очередь до завершения.
                 loop {
                     match receiver.try_recv() {
-                        Ok(DumpMessage::Event { seq, line }) => {
-                            write_pending_loss(writer, shared, &mut total_lost, last_seq)?;
+                        Ok(DumpMessage::Event { event_seq, line }) => {
+                            write_pending_loss(writer, shared, &mut total_lost, last_event_seq)?;
                             writer.write_line(&line)?;
-                            last_seq = Some(seq);
+                            last_event_seq = Some(event_seq);
                         }
                         Ok(DumpMessage::Finish { .. }) => break,
                         Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                     }
                 }
-                return write_summary(writer, shared, &mut total_lost, last_seq, &reason, true);
+                return write_summary(
+                    writer,
+                    shared,
+                    &mut total_lost,
+                    last_event_seq,
+                    &reason,
+                    true,
+                );
             }
             Err(mpsc::RecvError) => {
                 return write_summary(
                     writer,
                     shared,
                     &mut total_lost,
-                    last_seq,
+                    last_event_seq,
                     "finish_channel_closed",
                     false,
                 );
@@ -408,21 +423,21 @@ fn write_pending_loss(
     writer: &mut DumpWriter,
     shared: &DumpShared,
     total_lost: &mut u64,
-    _last_seq: Option<u64>,
+    _last_event_seq: Option<u64>,
 ) -> io::Result<()> {
     let Some(dropped) = shared.take_dropped() else {
         return Ok(());
     };
     *total_lost = total_lost.saturating_add(dropped.count);
     let line = format!(
-        "t={} pid={} session={} launch_id={} event=dump_loss count={} first_seq={} last_seq={}\n",
+        "t={} pid={} session={} launch_id={} event=dump_loss count={} first_event_seq={} last_event_seq={}\n",
         tick_ms(),
         std::process::id(),
         writer.meta.session_id,
         writer.meta.launch_id,
         dropped.count,
-        dropped.first_seq,
-        dropped.last_seq
+        dropped.first_event_seq,
+        dropped.last_event_seq
     );
     writer.write_line(&line)
 }
@@ -431,21 +446,21 @@ fn write_summary(
     writer: &mut DumpWriter,
     shared: &DumpShared,
     total_lost: &mut u64,
-    last_seq: Option<u64>,
+    last_event_seq: Option<u64>,
     reason: &str,
     finish_requested: bool,
 ) -> io::Result<()> {
-    write_pending_loss(writer, shared, total_lost, last_seq)?;
+    write_pending_loss(writer, shared, total_lost, last_event_seq)?;
     let complete = finish_requested && *total_lost == 0;
-    let last = last_seq
-        .map(|seq| seq.to_string())
+    let last = last_event_seq
+        .map(|event_seq| event_seq.to_string())
         .unwrap_or_else(|| "0".to_owned());
     let reason = reason.replace(['\r', '\n'], " ");
     let session_id = writer.meta.session_id;
     let launch_id = writer.meta.launch_id.clone();
     let build = |parts: u32| {
         format!(
-            "t={} pid={} session={} launch_id={} event=dump_summary complete={} lost={} parts={} last_seq={last} reason={}\n",
+            "t={} pid={} session={} launch_id={} event=dump_summary complete={} lost={} parts={} last_event_seq={last} reason={}\n",
             tick_ms(),
             std::process::id(),
             session_id,
@@ -514,6 +529,19 @@ mod tests {
             .find(|line| line.contains("event=dump_summary"))
     }
 
+    fn field_count(line: &str, key: &str) -> usize {
+        line.split_whitespace()
+            .filter(|field| field.split_once('=').is_some_and(|(name, _)| name == key))
+            .count()
+    }
+
+    fn assert_record_ids(line: &str, launch_id: &str, session: u32) {
+        assert_eq!(field_count(line, "launch_id"), 1, "{line}");
+        assert_eq!(field_count(line, "session"), 1, "{line}");
+        assert!(line.contains(&format!("launch_id={launch_id} ")), "{line}");
+        assert!(line.contains(&format!("session={session}")), "{line}");
+    }
+
     #[test]
     fn preserves_first_record_across_more_than_two_rotations() {
         let root = temp_dir("rotation");
@@ -540,7 +568,7 @@ mod tests {
             let text = fs::read_to_string(path).expect("часть дампа");
             let header = text.lines().next().expect("заголовок");
             assert!(
-                header.starts_with("# ghostline_event_dump schema=1 "),
+                header.starts_with("# ghostline_event_dump schema=2 "),
                 "{header}"
             );
             assert!(
@@ -556,14 +584,17 @@ mod tests {
             assert!(header.contains("session=1"), "{header}");
             let mut part_events = 0;
             for line in text.lines().skip(1) {
-                if line.starts_with("seq=") {
+                if line.starts_with("event_seq=") {
                     let seq = line
                         .split_whitespace()
                         .next()
-                        .and_then(|field| field.strip_prefix("seq="))
+                        .and_then(|field| field.strip_prefix("event_seq="))
                         .and_then(|value| value.parse::<u64>().ok())
-                        .expect("seq события");
+                        .expect("event_seq события");
                     assert_eq!(seq, expected_seq, "порядок событий нарушен: {line}");
+                    assert_record_ids(line, "1000-42-1", 1);
+                    assert_eq!(field_count(line, "seq"), 0, "{line}");
+                    assert_eq!(field_count(line, "event_seq"), 1, "{line}");
                     if seq == 1 {
                         assert!(line.contains("event=test session=1 index=0"), "{line}");
                         first_event_seen = true;
@@ -586,13 +617,15 @@ mod tests {
         assert!(first_event_seen, "первая запись не сохранилась");
         let last_text = fs::read_to_string(files.last().unwrap()).unwrap();
         let summary = summary_line(&last_text).expect("итоговая строка");
+        assert_record_ids(summary, "1000-42-1", 1);
+        assert_eq!(field_count(summary, "event_seq"), 0, "{summary}");
         assert!(summary.contains("complete=1 lost=0"), "{summary}");
         assert!(
             summary.contains(&format!("parts={}", files.len())),
             "{summary}"
         );
         assert!(
-            summary.contains(&format!("last_seq={}", expected_seq - 1)),
+            summary.contains(&format!("last_event_seq={}", expected_seq - 1)),
             "{summary}"
         );
         assert!(summary.contains("reason=\"close\""), "{summary}");
@@ -604,10 +637,10 @@ mod tests {
         let root = temp_dir("loss");
         let dump = EventDump::start(&root, meta(&root, "1000-42-2", 2)).expect("дамп открыт");
         dump.record(format_args!("event=test session=2 index=0"));
-        for seq in 2..=4 {
-            dump.shared.note_dropped(seq);
+        for event_seq in 2..=4 {
+            dump.shared.note_dropped(event_seq);
         }
-        dump.shared.next_seq.store(5, Ordering::Relaxed);
+        dump.shared.next_event_seq.store(5, Ordering::Relaxed);
         dump.record(format_args!("event=test session=2 index=1"));
         dump.finish("close");
 
@@ -618,10 +651,60 @@ mod tests {
             .lines()
             .find(|line| line.contains("event=dump_loss"))
             .unwrap_or_else(|| panic!("нет отметки потери: {text}"));
+        assert_record_ids(loss, "1000-42-2", 2);
+        assert_eq!(field_count(loss, "event_seq"), 0, "{loss}");
         assert!(loss.contains("count=3"), "{loss}");
-        assert!(loss.contains("first_seq=2 last_seq=4"), "{loss}");
+        assert!(
+            loss.contains("first_event_seq=2 last_event_seq=4"),
+            "{loss}"
+        );
         let summary = summary_line(&text).expect("итоговая строка");
+        assert_record_ids(summary, "1000-42-2", 2);
         assert!(summary.contains("complete=0 lost=3"), "{summary}");
+        assert!(summary.contains("last_event_seq=5 "), "{summary}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn schema_two_separates_event_seq_and_request_seq_and_repeats_ids() {
+        let root = temp_dir("schema2");
+        let dump = EventDump::start(&root, meta(&root, "1000-42-9", 7)).expect("дамп открыт");
+        dump.record(format_args!(
+            "event=snapshot session=7 connection=3 request_seq=42 generation=1 revision=2"
+        ));
+        dump.record(format_args!(
+            "event=doors_snapshot session=7 connection=3 request_seq=43 generation=1 revision=2"
+        ));
+        dump.finish("close");
+
+        let text = fs::read_to_string(root.join(DUMP_DIR).join("1000-42-9").join("part-0001.log"))
+            .unwrap();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (index, line) in lines[..2].iter().enumerate() {
+            assert_record_ids(line, "1000-42-9", 7);
+            assert_eq!(
+                field_count(line, "event_seq"),
+                1,
+                "номер события должен быть event_seq: {line}"
+            );
+            assert_eq!(
+                field_count(line, "seq"),
+                0,
+                "номер запроса не должен называться seq: {line}"
+            );
+            assert!(
+                line.starts_with(&format!("event_seq={} ", index + 1)),
+                "{line}"
+            );
+        }
+        assert!(lines[0].contains("request_seq=42"), "{}", lines[0]);
+        assert!(lines[1].contains("request_seq=43"), "{}", lines[1]);
+        let summary = lines[2];
+        assert_record_ids(summary, "1000-42-9", 7);
+        assert_eq!(field_count(summary, "event_seq"), 0, "{summary}");
+        assert!(summary.contains("last_event_seq=2 "), "{summary}");
+        assert!(summary.contains("complete=1 lost=0"), "{summary}");
         fs::remove_dir_all(&root).ok();
     }
 

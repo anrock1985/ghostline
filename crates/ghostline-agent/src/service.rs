@@ -134,9 +134,8 @@ impl Agent {
             PathBuf::from(settings.log_dir.trim())
         };
         let attempt = self.resources.start_attempt(session_id, log_dir.clone());
-        let launch_id = attempt.launch_id().to_owned();
         let meta = EventDumpMeta {
-            launch_id: launch_id.clone(),
+            launch_id: attempt.launch_id().to_owned(),
             session_id,
             agent_pid: std::process::id(),
             agent_version: self.config.version.clone(),
@@ -162,7 +161,7 @@ impl Agent {
             }
         };
         dump.record(format_args!(
-            "event=attempt_start session={session_id} launch_id={launch_id} backend={backend} auto_login={} auto_enter_world={}",
+            "event=attempt_start session={session_id} backend={backend} auto_login={} auto_enter_world={}",
             u8::from(settings.login.is_complete()),
             u8::from(settings.login.auto_enter_world)
         ));
@@ -215,9 +214,7 @@ impl Agent {
                 }
             }
             Err(_) => {
-                dump.record(format_args!(
-                    "event=launch_timeout session={session_id} launch_id={launch_id}"
-                ));
+                dump.record(format_args!("event=launch_timeout session={session_id}"));
                 attempt.finish("launch_timeout");
                 let _ = tx.send(SessionRequest::Stop);
                 ControlMessage::LaunchAck {
@@ -1420,7 +1417,7 @@ mod tests {
         let dump_dir = dir.join("event-dump").join(launch_id);
         let dump = std::fs::read_to_string(dump_dir.join("part-0001.log")).expect("дамп событий");
         let header = dump.lines().next().expect("заголовок дампа");
-        assert!(header.contains("event_dump schema=1"), "{header}");
+        assert!(header.contains("event_dump schema=2"), "{header}");
         assert!(
             header.contains(&format!("launch_id=\"{launch_id}\"")),
             "{header}"
@@ -1430,7 +1427,7 @@ mod tests {
         assert!(header.contains("control_protocol=2"), "{header}");
         assert!(
             dump.contains(&format!(
-                "event=attempt_start session=1 launch_id={launch_id}"
+                "launch_id={launch_id} event=attempt_start session=1"
             )),
             "{dump}"
         );
@@ -1448,16 +1445,32 @@ mod tests {
             "{dump}"
         );
         assert!(dump.contains("reason=\"launch_failed\""), "{dump}");
-        for (expected_seq, line) in
-            (1_u64..).zip(dump.lines().filter(|line| line.starts_with("seq=")))
-        {
-            let seq = line
-                .split_whitespace()
-                .next()
-                .and_then(|field| field.strip_prefix("seq="))
-                .and_then(|value| value.parse::<u64>().ok())
-                .expect("seq");
-            assert_eq!(seq, expected_seq, "нарушен порядок событий: {line}");
+        for (index, line) in dump.lines().enumerate() {
+            assert_eq!(
+                line.split_whitespace()
+                    .filter(|field| field.starts_with("launch_id="))
+                    .count(),
+                1,
+                "в строке должен быть один launch_id: {line}"
+            );
+            assert_eq!(
+                line.split_whitespace()
+                    .filter(|field| field.starts_with("session="))
+                    .count(),
+                1,
+                "в строке должна быть одна session: {line}"
+            );
+            if index == 0 {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("event_seq=") {
+                let seq = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .expect("event_seq");
+                assert_eq!(seq as usize, index, "нарушен порядок событий: {line}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

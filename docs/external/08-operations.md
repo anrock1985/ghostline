@@ -198,18 +198,28 @@ Ghostline и `ghostline.ini` для трассы не нужны.
 следующая. Каждая часть начинается заголовком:
 
 ```text
-# ghostline_event_dump schema=1 agent_version="..." control_protocol=2 launch_id="..." session=<id> agent_pid=<pid> part=NNNN part_limit_bytes=8388608 started_ms=<UTC ms> log_dir="..."
+# ghostline_event_dump schema=2 agent_version="..." control_protocol=2 launch_id="..." session=<id> agent_pid=<pid> part=NNNN part_limit_bytes=8388608 started_ms=<UTC ms> log_dir="..."
 ```
 
-Строки событий имеют сквозной в пределах попытки номер `seq`, время UTC в
-миллисекундах `t`, PID агента и поля события:
+Формат частей и строк отмечен версией `schema`. Каждая строка события имеет
+сквозной в пределах попытки номер `event_seq`, время UTC в миллисекундах `t`,
+PID агента, `launch_id` и поля события:
 
 ```text
-seq=<N> t=<UTC ms> pid=<pid агента> event=<вид> session=<id> ...
+event_seq=<N> t=<UTC ms> pid=<pid агента> launch_id=<launch_id> event=<вид> session=<id> ...
 ```
 
+`launch_id` и `session` обязательны в каждой строке события и в каждой
+служебной строке (`dump_loss`, `dump_incomplete`, `dump_summary`); наследовать
+их из заголовка для формата `schema=2` не требуется. Служебные строки не
+имеют `event_seq`, поскольку не являются событиями. Номер управляющего
+запроса в полезной нагрузке `snapshot` и `doors_snapshot` называется
+`request_seq` и не пересекается с номером события `event_seq`.
+
 Порядок восстанавливается по возрастанию номера части и строк внутри неё;
-`seq` событий строго возрастает. В дамп попадают события жизненного цикла
+`event_seq` написанных строк строго возрастает. При переполнении очереди
+номера пропущенных событий не пишутся, а их диапазон отмечается строкой
+`dump_loss`. В дамп попадают события жизненного цикла
 попытки (`attempt_start`, `client_launched`, `adapter_attached`,
 `session_ready`, `attempt_finish`), отказ запуска и тайм-аут
 (`launch_failed`, `launch_timeout`), ошибки и стадии (`session_error`,
@@ -226,7 +236,7 @@ seq=<N> t=<UTC ms> pid=<pid агента> event=<вид> session=<id> ...
 строкой:
 
 ```text
-event=launch_failed session=<id> stage=<стадия> client_started=<0|1> game_events=0 message="..."
+event_seq=<N> t=<UTC ms> pid=<pid агента> launch_id=<launch_id> event=launch_failed session=<id> stage=<стадия> client_started=<0|1> game_events=0 message="..."
 ```
 
 Стадии: `config`, `resolve`, `start_client` (`client_started=0`, процесс не
@@ -237,33 +247,59 @@ event=launch_failed session=<id> stage=<стадия> client_started=<0|1> game_
 `launch_timeout` и `attempt_finish` с причиной `launch_timeout`.
 
 **Потери и полнота.** Очередь записи ограничена. Если событие не поместилось,
-его `seq` остаётся пропуском, а перед следующей записью или итогом появляется
-отметка:
+его `event_seq` остаётся пропуском, а перед следующей записью или итогом
+появляется отметка:
 
 ```text
-event=dump_loss count=<N> first_seq=<N> last_seq=<N>
+t=<UTC ms> pid=<pid агента> session=<id> launch_id=<launch_id> event=dump_loss count=<N> first_event_seq=<N> last_event_seq=<N>
 ```
 
 Перед `CloseAck` и выходом агента при штатном закрытии, остановке, разрыве
 канала, ошибке запуска или отказе записи один раз пишется итог попытки:
 
 ```text
-event=dump_summary complete=<0|1> lost=<N> parts=<N> last_seq=<N> reason="..."
+t=<UTC ms> pid=<pid агента> session=<id> launch_id=<launch_id> event=dump_summary complete=<0|1> lost=<N> parts=<N> last_event_seq=<N> reason="..."
 ```
 
 `complete=1` означает штатное завершение без потерь; `lost` — число
-пропущенных событий, `parts` — число частей попытки, `last_seq` — последний
-записанный `seq`, `reason` — причина завершения. `complete=0`, отсутствие
-`dump_summary` или обрыв дампа означают неполноту: такой дамп не доказывает
-отсутствие события. Принудительное завершение процесса и авария итоговую
-строку не гарантируют.
+пропущенных событий, `parts` — число частей попытки, `last_event_seq` —
+последний записанный `event_seq`, `reason` — причина завершения. `complete=0`,
+отсутствие `dump_summary` или обрыв дампа означают неполноту: такой дамп не
+доказывает отсутствие события. Принудительное завершение процесса и авария
+итоговую строку не гарантируют.
 
 **Отказ записи.** При ошибке записи или открытия следующей части доступная
 часть сохраняется, в неё по возможности дописывается
-`event=dump_incomplete reason=write_error`, затронутая сессия
-останавливается с `end_reason=dump_write_failed`, а причина пишется в
-`ghostline-agent.log`; итоговая строка после этого может отсутствовать.
-Ошибка записи не перезаписывает уже сохранённые части.
+`t=<UTC ms> pid=<pid агента> session=<id> launch_id=<launch_id> event=dump_incomplete reason=write_error`,
+затронутая сессия останавливается с `end_reason=dump_write_failed`, а причина
+пишется в `ghostline-agent.log`; итоговая строка после этого может
+отсутствовать. Ошибка записи не перезаписывает уже сохранённые части.
+
+**Версия схемы и чтение ранее записанных частей.** Версия формата указана в
+заголовке каждой части как `schema=<N>`; читатель определяет её по заголовку,
+а не по имени файла или версии агента. `schema=2` — текущая версия: номер
+события называется `event_seq`, номер запроса — `request_seq`, `launch_id` и
+`session` обязательны в каждой строке, а поля потерь и итога называются
+`first_event_seq`, `last_event_seq` и `last_event_seq`.
+
+Части, записанные API IG 0.1.297 с заголовком `schema=1`, остаются читаемыми
+по следующим правилам:
+
+- `launch_id` и `session` гарантированы в заголовке части; в строках событий
+  `schema=1` поле `launch_id` могло отсутствовать. Если его нет в строке,
+  значение наследуется из заголовка части и не означает другую попытку.
+- Номер события — первый ключ `seq` в начале строки события. В строках
+  `snapshot` и `doors_snapshot` после `connection=<N>` присутствует второй
+  ключ `seq=<N>` — это номер запроса, а не номер события; при разборе
+  `schema=1` его нельзя выбирать как номер события или сохранять как
+  последнее значение ключа `seq`.
+- В `schema=1` отметка потерь содержит `first_seq` и `last_seq`, а итог
+  попытки — `last_seq`; эти значения относятся к номеру события. В
+  `schema=2` они переименованы в `first_event_seq` и `last_event_seq`, а номер
+  запроса — в `request_seq`.
+
+Новые записи всегда ведутся в `schema=2`. При разборе смешанного архива
+выбирайте правила по `schema` из заголовка каждой части.
 
 **Хранение и передача.** Дамп локальный: он лежит в отдельном подкаталоге
 `event-dump` каталога журналов и не входит в переносимую обезличенную папку
