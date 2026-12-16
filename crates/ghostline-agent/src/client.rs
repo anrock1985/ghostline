@@ -7,6 +7,7 @@
 
 use crate::diag;
 use crate::event::EventBus;
+use crate::event_dump::{self, EventDump};
 use crate::launch;
 use crate::movement::{CommandOrigin, MovementEpoch, adapter_clock_ms, confirms_position};
 use crate::packet_dump::{Direction, PacketDump};
@@ -29,6 +30,7 @@ use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
     StreamKind,
 };
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -77,6 +79,8 @@ pub struct SessionConfig {
     /// Способ отправки кадра создания персонажа (см. [`CreateMode`]).
     pub create_mode: CreateMode,
     pub(crate) trace: Trace,
+    /// Обязательный локальный дамп событий попытки.
+    pub(crate) dump: EventDump,
     /// Попытка для замеров ресурсов и итоговой записи журнала.
     pub(crate) attempt: AttemptHandle,
 }
@@ -234,9 +238,20 @@ fn run_session(
     let settings = settings.normalized();
     let (transport, pid, already_attached) = match connect_process(session_id, &settings, &config) {
         Ok(connected) => connected,
-        Err(message) => {
+        Err(failure) => {
             shared.set_phase(SessionPhase::Disconnected);
+            record_event(
+                &config.trace,
+                &config.dump,
+                format_args!(
+                    "event=launch_failed session={session_id} stage={} client_started={} game_events=0 message={}",
+                    failure.stage,
+                    u8::from(failure.client_started),
+                    event_dump::quote(&failure.message)
+                ),
+            );
             attempt.finish("launch_failed");
+            let message = failure.message;
             let _ = ready.send(Err(message.clone()));
             // Код и текст ошибки попадут в журнал при отправке `LaunchAck`:
             // запись на месте ответа исключает дубль одной и той же ошибки.
@@ -253,15 +268,28 @@ fn run_session(
     };
     shared.set_pid(pid);
     attempt.set_client_pid(pid);
-    config.trace.record(format_args!(
-        "event=session_ready session={session_id} client_pid={pid} backend={}",
-        config.backend
-    ));
+    record_event(
+        &config.trace,
+        &config.dump,
+        format_args!(
+            "event=session_ready session={session_id} client_pid={pid} backend={}",
+            config.backend
+        ),
+    );
 
     if !already_attached {
         let flag = session_log_dir(&config, session_id).join("scan_complete.flag");
         if !launch::wait_scan_complete(&flag, Duration::from_secs(60)) {
             let message = "адаптер не сообщил о завершении сканирования за 60 с";
+            record_event(
+                &config.trace,
+                &config.dump,
+                format_args!(
+                    "event=session_error session={session_id} code={} message={}",
+                    Status::NotReady as u32,
+                    event_dump::quote(message)
+                ),
+            );
             diag::log_error(&config.log_dir, session_id, Status::NotReady, message);
             bus.publish(&ControlMessage::SessionEvent {
                 session_id,
@@ -281,6 +309,7 @@ fn run_session(
         shared,
         log_dir: config.log_dir.clone(),
         trace: config.trace.clone(),
+        dump: config.dump.clone(),
         packet_dump: PacketDump::start_if_enabled(&config.log_dir, session_id, pid),
         world: World::default(),
         movement_epoch: None,
@@ -312,16 +341,53 @@ fn run_session(
     runtime.run(requests);
 }
 
+struct LaunchFailure {
+    stage: &'static str,
+    client_started: bool,
+    message: String,
+}
+
+impl LaunchFailure {
+    fn before_client(stage: &'static str, message: String) -> Self {
+        Self {
+            stage,
+            client_started: false,
+            message,
+        }
+    }
+
+    fn after_client(stage: &'static str, message: String) -> Self {
+        Self {
+            stage,
+            client_started: true,
+            message,
+        }
+    }
+}
+
 fn connect_process(
     session_id: u32,
     settings: &LaunchSettings,
     config: &SessionConfig,
-) -> Result<(PipeTransport, u32, bool), String> {
+) -> Result<(PipeTransport, u32, bool), LaunchFailure> {
     if settings.game_path.trim().is_empty() {
-        return Err("не задан game_path: укажите каталог system или путь к l2.exe".to_owned());
+        return Err(LaunchFailure::before_client(
+            "config",
+            "не задан game_path: укажите каталог system или путь к l2.exe".to_owned(),
+        ));
     }
-    let exe = launch::resolve_game_exe(std::path::Path::new(&settings.game_path))?;
-    let launched = launch::launch_client(&exe, settings.deelevate_client)?;
+    let exe = launch::resolve_game_exe(std::path::Path::new(&settings.game_path))
+        .map_err(|message| LaunchFailure::before_client("resolve", message))?;
+    let launched = launch::launch_client(&exe, settings.deelevate_client)
+        .map_err(|message| LaunchFailure::before_client("start_client", message))?;
+    record_event(
+        &config.trace,
+        &config.dump,
+        format_args!(
+            "event=client_launched session={session_id} client_pid={}",
+            launched.pid
+        ),
+    );
     let log_dir = session_log_dir(config, session_id);
     let _ = std::fs::create_dir_all(&log_dir);
     let _ = std::fs::remove_file(log_dir.join("scan_complete.flag"));
@@ -335,22 +401,46 @@ fn connect_process(
         Ok(report) => report,
         Err(message) => {
             let _ = launch::terminate_process(launched.pid, Duration::from_secs(5));
-            return Err(message);
+            return Err(LaunchFailure::after_client("attach", message));
         }
     };
+    record_event(
+        &config.trace,
+        &config.dump,
+        format_args!(
+            "event=adapter_attached session={session_id} client_pid={} already_attached={}",
+            launched.pid, report.already_attached
+        ),
+    );
 
     if !launch::wait_pipe_ready(&report.pipe, Duration::from_secs(15)) {
         let _ = launch::terminate_process(launched.pid, Duration::from_secs(5));
-        return Err(format!("канал {} не появился за 15 с", report.pipe));
+        return Err(LaunchFailure::after_client(
+            "pipe_ready",
+            format!("канал {} не появился за 15 с", report.pipe),
+        ));
     }
 
-    let mut transport = PipeTransport::connect(launched.pid, Duration::from_secs(10))
-        .map_err(|error| format!("подключение к адаптеру: {error}"))?;
+    let mut transport = match PipeTransport::connect(launched.pid, Duration::from_secs(10)) {
+        Ok(transport) => transport,
+        Err(error) => {
+            let _ = launch::terminate_process(launched.pid, Duration::from_secs(5));
+            return Err(LaunchFailure::after_client(
+                "connect_pipe",
+                format!("подключение к адаптеру: {error}"),
+            ));
+        }
+    };
     if let Err(message) = handshake(&mut transport, launched.pid) {
         let _ = launch::terminate_process(launched.pid, Duration::from_secs(5));
-        return Err(message);
+        return Err(LaunchFailure::after_client("handshake", message));
     }
     Ok((transport, launched.pid, report.already_attached))
+}
+
+fn record_event(trace: &Trace, dump: &EventDump, entry: fmt::Arguments<'_>) {
+    trace.record(entry);
+    dump.record(entry);
 }
 
 fn session_log_dir(config: &SessionConfig, session_id: u32) -> PathBuf {
@@ -402,6 +492,7 @@ struct Runtime {
     /// уходит приложению.
     log_dir: PathBuf,
     trace: Trace,
+    dump: EventDump,
     packet_dump: Option<PacketDump>,
     world: World,
     movement_epoch: Option<MovementEpoch>,
@@ -451,8 +542,24 @@ struct PendingCreation {
 }
 
 impl Runtime {
+    fn record_event(&self, entry: fmt::Arguments<'_>) {
+        record_event(&self.trace, &self.dump, entry);
+    }
+
     fn run(mut self, requests: Receiver<SessionRequest>) {
         loop {
+            if let Some(error) = self.dump.failure() {
+                self.publish_error(
+                    Status::NotReady,
+                    format!("запись дампа событий прервана: {error}"),
+                );
+                let pid = self.shared.pid();
+                if pid != 0 {
+                    let _ = launch::terminate_process(pid, Duration::from_secs(5));
+                }
+                self.finish("dump_write_failed");
+                return;
+            }
             while let Ok(request) = requests.try_recv() {
                 if self.handle_request(request) {
                     self.finish(self.end_reason);
@@ -550,7 +657,7 @@ impl Runtime {
                 reason_code,
                 tick_ms,
             } => {
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=adapter_state session={} adapter_seq={} adapter_tick={tick_ms} state={state:?} reason={reason_code}",
                     self.session_id, header.seq
                 ));
@@ -563,7 +670,7 @@ impl Runtime {
                 raw,
             } => {
                 let fields = trace::packet_fields(stream, pkt_flags, &raw, true);
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=packet_in session={} adapter_seq={} adapter_tick={tick_ms} own_id={} {fields}",
                     self.session_id, header.seq, self.world.own_id
                 ));
@@ -582,7 +689,7 @@ impl Runtime {
                 raw,
             } => {
                 let fields = trace::packet_fields(stream, pkt_flags, &raw, false);
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=packet_out session={} adapter_seq={} adapter_tick={tick_ms} own_id={} {fields}",
                     self.session_id, header.seq, self.world.own_id
                 ));
@@ -616,7 +723,7 @@ impl Runtime {
                 status,
                 bridge_tick_ms,
             } => {
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=adapter_send_ack session={} adapter_seq={} adapter_tick={bridge_tick_ms} status={status}",
                     self.session_id, header.seq
                 ));
@@ -819,7 +926,7 @@ impl Runtime {
                         },
                         CLIENT_FLAG_DOOR_EVENTS | CLIENT_FLAG_DOORS_REVISION,
                     );
-                    self.trace.record(format_args!(
+                    self.record_event(format_args!(
                         "event=door_removed session={} object={} door={} revision={} doors_revision={} subscribers={removed_subscribers}",
                         self.session_id,
                         door.object_id,
@@ -828,7 +935,7 @@ impl Runtime {
                         self.world.doors_revision
                     ));
                 }
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=world_applied session={} adapter_seq={adapter_seq} generation={} revision={} own_id={} world_event={event_name} queued={} subscribers={subscribers} filtered={filtered}{details}",
                     self.session_id, self.world.generation, self.world.revision, self.world.own_id, subscribers > 0
                 ));
@@ -839,7 +946,7 @@ impl Runtime {
     }
 
     fn trace_decode_result(&self, adapter_seq: u32, result: &str) {
-        self.trace.record(format_args!(
+        self.record_event(format_args!(
             "event=decode session={} adapter_seq={adapter_seq} result={result}",
             self.session_id
         ));
@@ -917,7 +1024,10 @@ impl Runtime {
                     {
                         self.shared.set_phase(phase);
                         self.world.set_phase(phase as u8);
-                        let _ = reason;
+                        self.record_event(format_args!(
+                            "event=phase session={} phase={} reason={reason}",
+                            self.session_id, phase as u8
+                        ));
                     }
                     self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
@@ -997,6 +1107,22 @@ impl Runtime {
             }
             _ => return,
         };
+        let description = match &session_event {
+            SessionEvent::CharacterList { characters } => {
+                format!("kind=CharacterList count={}", characters.len())
+            }
+            SessionEvent::CharacterTemplates { templates } => {
+                format!("kind=CharacterTemplates count={}", templates.len())
+            }
+            SessionEvent::CharacterCreated { ok, reason } => {
+                format!("kind=CharacterCreated ok={ok} reason={reason}")
+            }
+            _ => "kind=session_event".to_owned(),
+        };
+        self.record_event(format_args!(
+            "event=login_event session={} {description}",
+            self.session_id
+        ));
         self.bus.publish(&ControlMessage::SessionEvent {
             session_id: self.session_id,
             revision: self.world.revision,
@@ -1013,6 +1139,10 @@ impl Runtime {
     }
 
     fn publish_phase(&self, phase: SessionPhase, reason: u32) {
+        self.record_event(format_args!(
+            "event=phase session={} phase={} reason={reason}",
+            self.session_id, phase as u8
+        ));
         self.bus.publish(&ControlMessage::SessionEvent {
             session_id: self.session_id,
             revision: self.world.revision,
@@ -1024,6 +1154,12 @@ impl Runtime {
     }
 
     fn publish_error(&self, status: Status, message: String) {
+        self.record_event(format_args!(
+            "event=session_error session={} code={} message={}",
+            self.session_id,
+            status as u32,
+            event_dump::quote(&message)
+        ));
         diag::log_error(&self.log_dir, self.session_id, status, &message);
         self.bus.publish(&ControlMessage::SessionEvent {
             session_id: self.session_id,
@@ -1057,7 +1193,7 @@ impl Runtime {
         } = &message
         {
             let fields = trace::packet_fields(*stream, *pkt_flags, raw, false);
-            self.trace.record(format_args!(
+            self.record_event(format_args!(
                 "event=adapter_send session={} adapter_seq={adapter_seq} own_id={} sent={} {fields}",
                 self.session_id, self.world.own_id, result.is_ok()
             ));
@@ -1085,7 +1221,7 @@ impl Runtime {
                 reply,
             } => {
                 let details = trace::command_fields(&command);
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=command session={} command_id={command_id} generation={} revision={} own_id={}{details}",
                     self.session_id, self.world.generation, self.world.revision, self.world.own_id
                 ));
@@ -1125,7 +1261,7 @@ impl Runtime {
                 let snapshot = self.world.snapshot(tick_ms());
                 if let Some(own) = &snapshot.own {
                     let at = trace::position(own.position);
-                    self.trace.record(format_args!(
+                    self.record_event(format_args!(
                         "event=snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} own_id={} position={at} target={}",
                         self.session_id, snapshot.generation, snapshot.revision, self.world.doors_revision, own.object_id, snapshot.target_id
                     ));
@@ -1145,7 +1281,7 @@ impl Runtime {
                 // Снимок дверей не входит в `WorldSnapshot`: старые
                 // приложения разбирают его по прежним полям.
                 let doors = self.world.door_list();
-                self.trace.record(format_args!(
+                self.record_event(format_args!(
                     "event=doors_snapshot session={} connection={subscriber} seq={seq} generation={} revision={} doors_revision={} doors={}",
                     self.session_id,
                     self.world.generation,

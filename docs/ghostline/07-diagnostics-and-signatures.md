@@ -32,12 +32,25 @@
 
 ```text
 <log_dir>/ghostline-agent.log
+<log_dir>/event-dump/<launch_id>/part-NNNN.log
 <log_dir>/session-<id>/ghostline-adapter-<pid>.log
 <log_dir>/session-<id>/scan_complete.flag
 ```
 
 `scan_complete.flag` появляется, когда сканирование завершено. Агент ждёт его
 до 60 секунд, но тайм-аут не прерывает сессию: вход может начаться по кадрам.
+
+Обязательный дамп событий создаётся при каждом `LaunchClient` до запуска
+процесса в отдельном каталоге `<log_dir>/event-dump/<launch_id>/`; части
+`part-NNNN.log` по 8 МиБ нумеруются и не перезаписываются. Заголовок части
+содержит `ghostline_event_dump schema=1`, версии, `launch_id`, сессию и PID
+агента; события имеют сквозной `seq` и время UTC в мс. Потери очереди
+отмечаются `event=dump_loss`, отказ записи — `event=dump_incomplete`, полнота и
+причина завершения — `event=dump_summary complete=0|1 lost=... parts=...
+last_seq=... reason=...`. Отсутствие итоговой строки или `complete=0` означает
+неполноту. Дамп локальный, не содержит паролей, ключей и сырых кадров и не
+входит в переносимую папку журналов. Формат и порядок разбора — в
+[публичной документации эксплуатации](../external/08-operations.md#обязательный-дамп-событий).
 
 В `ghostline-agent.log` также пишутся автоматические замеры ресурсов попыток
 (`event=resource_sample`, `event=resource_summary`) с полем `scope=process`,

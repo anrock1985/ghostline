@@ -11,6 +11,7 @@ use crate::client::{
 };
 use crate::diag;
 use crate::event::{BusMessage, EventBus};
+use crate::event_dump::{EventDump, EventDumpMeta};
 use crate::resources::{AttemptHandle, ResourceMonitor};
 use crate::tools::Tools;
 use crate::trace::{self, Trace};
@@ -133,12 +134,46 @@ impl Agent {
             PathBuf::from(settings.log_dir.trim())
         };
         let attempt = self.resources.start_attempt(session_id, log_dir.clone());
+        let launch_id = attempt.launch_id().to_owned();
+        let meta = EventDumpMeta {
+            launch_id: launch_id.clone(),
+            session_id,
+            agent_pid: std::process::id(),
+            agent_version: self.config.version.clone(),
+            log_dir: log_dir.clone(),
+            started_ms: crate::client::tick_ms(),
+        };
+        let dump = match EventDump::start(&log_dir, meta) {
+            Ok(dump) => dump,
+            Err(error) => {
+                diag::log_error(
+                    &log_dir,
+                    session_id,
+                    Status::LaunchFailed,
+                    &format!("дамп событий недоступен: {error}"),
+                );
+                attempt.finish("dump_failed");
+                return ControlMessage::LaunchAck {
+                    session_id: 0,
+                    status: Status::LaunchFailed as u32,
+                    pid: 0,
+                    message: format!("дамп событий недоступен: {error}"),
+                };
+            }
+        };
+        dump.record(format_args!(
+            "event=attempt_start session={session_id} launch_id={launch_id} backend={backend} auto_login={} auto_enter_world={}",
+            u8::from(settings.login.is_complete()),
+            u8::from(settings.login.auto_enter_world)
+        ));
+        attempt.set_event_dump(dump.clone());
         let config = Arc::new(SessionConfig {
             tools: self.config.tools.clone(),
             log_dir,
             backend,
             create_mode: self.config.create_mode,
             trace: self.trace.clone(),
+            dump: dump.clone(),
             attempt: attempt.clone(),
         });
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -180,6 +215,9 @@ impl Agent {
                 }
             }
             Err(_) => {
+                dump.record(format_args!(
+                    "event=launch_timeout session={session_id} launch_id={launch_id}"
+                ));
                 attempt.finish("launch_timeout");
                 let _ = tx.send(SessionRequest::Stop);
                 ControlMessage::LaunchAck {
@@ -1374,6 +1412,100 @@ mod tests {
         assert!(ends[0].contains("end_reason=launch_failed"), "{log}");
         assert!(ends[0].contains("unavailable="), "{log}");
         assert!(log.contains("ERR-GL-026"), "{log}");
+
+        let launch_id = start
+            .split(' ')
+            .find_map(|field| field.strip_prefix("launch_id="))
+            .expect("launch_id начального замера");
+        let dump_dir = dir.join("event-dump").join(launch_id);
+        let dump = std::fs::read_to_string(dump_dir.join("part-0001.log")).expect("дамп событий");
+        let header = dump.lines().next().expect("заголовок дампа");
+        assert!(header.contains("event_dump schema=1"), "{header}");
+        assert!(
+            header.contains(&format!("launch_id=\"{launch_id}\"")),
+            "{header}"
+        );
+        assert!(header.contains("session=1"), "{header}");
+        assert!(header.contains("agent_version=\"test\""), "{header}");
+        assert!(header.contains("control_protocol=2"), "{header}");
+        assert!(
+            dump.contains(&format!(
+                "event=attempt_start session=1 launch_id={launch_id}"
+            )),
+            "{dump}"
+        );
+        assert!(
+            dump.contains(
+                "event=launch_failed session=1 stage=resolve client_started=0 game_events=0"
+            ),
+            "{dump}"
+        );
+        assert!(!dump.contains("event=packet_in"), "{dump}");
+        assert!(!dump.contains("event=world_applied"), "{dump}");
+        assert!(dump.contains("event=attempt_finish session=1"), "{dump}");
+        assert!(
+            dump.contains("event=dump_summary complete=1 lost=0 parts=1"),
+            "{dump}"
+        );
+        assert!(dump.contains("reason=\"launch_failed\""), "{dump}");
+        for (expected_seq, line) in
+            (1_u64..).zip(dump.lines().filter(|line| line.starts_with("seq=")))
+        {
+            let seq = line
+                .split_whitespace()
+                .next()
+                .and_then(|field| field.strip_prefix("seq="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("seq");
+            assert_eq!(seq, expected_seq, "нарушен порядок событий: {line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_event_dump_refuses_launch_and_keeps_reason() {
+        let dir = std::env::temp_dir().join(format!(
+            "ghostline-event-dump-unavailable-{}-{}",
+            std::process::id(),
+            crate::client::tick_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+        std::fs::write(dir.join("event-dump"), b"blocked").expect("препятствие дампу");
+
+        let config = AgentConfig {
+            version: "test".to_owned(),
+            tools: Tools::from_dir(std::env::temp_dir()),
+            log_dir: dir.clone(),
+            backend: 0,
+            pipe_name: r"\\.\pipe\ghostline-test".to_owned(),
+            create_mode: CreateMode::Client,
+        };
+        let agent = Agent::new(config);
+        let reply = agent.launch(LaunchSettings {
+            game_path: dir.join("missing").display().to_string(),
+            ..LaunchSettings::default()
+        });
+        let ControlMessage::LaunchAck {
+            session_id,
+            status,
+            message,
+            ..
+        } = reply
+        else {
+            panic!("ожидался LaunchAck, получено {reply:?}");
+        };
+        assert_eq!(session_id, 0);
+        assert_eq!(status, Status::LaunchFailed as u32);
+        assert!(message.contains("дамп событий недоступен"), "{message}");
+        match agent.list() {
+            ControlMessage::ListSessionsAck { sessions } => assert!(sessions.is_empty()),
+            other => panic!("ожидался список сессий, получено {other:?}"),
+        }
+        let log = std::fs::read_to_string(dir.join("ghostline-agent.log")).expect("журнал");
+        assert!(log.contains("ERR-GL-106"), "{log}");
+        assert!(log.contains("дамп событий недоступен"), "{log}");
+        assert!(log.contains("end_reason=dump_failed"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

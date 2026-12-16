@@ -7,6 +7,7 @@
 //! ОС и не меняет результат сценария.
 
 use crate::client::tick_ms;
+use crate::event_dump::EventDump;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -629,17 +630,32 @@ struct ActiveAttempt {
 pub(crate) struct AttemptHandle {
     shared: Arc<MonitorShared>,
     key: u64,
+    session_id: u32,
+    launch_id: String,
+    dump: Arc<Mutex<Option<EventDump>>>,
 }
 
 impl std::fmt::Debug for AttemptHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AttemptHandle")
             .field("key", &self.key)
+            .field("session_id", &self.session_id)
             .finish()
     }
 }
 
 impl AttemptHandle {
+    /// Идентификатор попытки, совпадающий с `launch_id` в журнале замеров.
+    pub(crate) fn launch_id(&self) -> &str {
+        &self.launch_id
+    }
+
+    /// Привязывает к попытке обязательный дамп событий. Его итог будет
+    /// записан при первом `finish` этой попытки.
+    pub(crate) fn set_event_dump(&self, dump: EventDump) {
+        *self.dump.lock().expect("дамп событий попытки") = Some(dump);
+    }
+
     /// Обновляет PID клиента в последующих замерах и итоге попытки.
     pub(crate) fn set_client_pid(&self, pid: u32) {
         let mut state = self.shared.state.lock().expect("замеры ресурсов");
@@ -648,13 +664,22 @@ impl AttemptHandle {
         }
     }
 
-    /// Записывает последний замер и итог один раз. Повторный вызов ничего не
-    /// делает: исходный результат сценария и закрытие попытки не меняются.
+    /// Записывает последний замер, итог и завершает дамп событий один раз.
+    /// Повторный вызов ничего не делает: исходный результат сценария и
+    /// закрытие попытки не меняются.
     pub(crate) fn finish(&self, reason: &str) {
         let mut state = self.shared.state.lock().expect("замеры ресурсов");
         finish_one(&mut state, self.key, reason);
         drop(state);
         self.shared.wake.notify_all();
+        let dump = self.dump.lock().expect("дамп событий попытки").take();
+        if let Some(dump) = dump {
+            dump.record(format_args!(
+                "event=attempt_finish session={} launch_id={} reason={reason}",
+                self.session_id, self.launch_id
+            ));
+            dump.finish(reason);
+        }
     }
 }
 
@@ -715,6 +740,7 @@ impl ResourceMonitor {
         for attempt in state.attempts.values_mut() {
             attempt.stats.note_active_sessions(active_sessions);
         }
+        let handle_launch_id = launch_id.clone();
         let mut stats = AttemptStats::new(launch_id, session_id, self.shared.agent_pid, t_ms);
         let lines = stats.sample(t_ms, 0, active_sessions, &raw);
         let attempt = ActiveAttempt {
@@ -732,6 +758,9 @@ impl ResourceMonitor {
         AttemptHandle {
             shared: Arc::clone(&self.shared),
             key,
+            session_id,
+            launch_id: handle_launch_id,
+            dump: Arc::new(Mutex::new(None)),
         }
     }
 

@@ -7,7 +7,7 @@
 | [service](service.rs) и [event](event.rs) | Диспетчеризация, подписчики, ограниченная очередь записи и доставка адресного снимка |
 | [client](client.rs) и [session](session.rs) | Обработка входов одной сессии и переходы по стадиям |
 | [world](world.rs) и [movement](movement.rs) | Наблюдаемые объекты и источники позиции |
-| [diag](diag.rs), [trace](trace.rs), [packet_dump](packet_dump.rs) | Причины ошибок, трасса решений и отдельный локальный дамп |
+| [diag](diag.rs), [trace](trace.rs), [packet_dump](packet_dump.rs), [event_dump](event_dump.rs) | Причины ошибок, трасса решений, опциональный дамп кадров и обязательный локальный дамп событий попытки |
 
 [Путь события и восстановление](../../../docs/architecture/implementation.md) · [Сборка](../README.md)
 

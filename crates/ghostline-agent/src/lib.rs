@@ -11,6 +11,7 @@
 
 pub mod diag;
 pub mod event;
+mod event_dump;
 pub mod launch;
 mod movement;
 mod packet_dump;
