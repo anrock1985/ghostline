@@ -10,6 +10,7 @@ use crate::event::EventBus;
 use crate::launch;
 use crate::movement::{CommandOrigin, MovementEpoch, adapter_clock_ms, confirms_position};
 use crate::packet_dump::{Direction, PacketDump};
+use crate::resources::AttemptHandle;
 use crate::session::{LoginAction, LoginMachine};
 use crate::tools::Tools;
 use crate::trace::{self, Trace};
@@ -76,6 +77,8 @@ pub struct SessionConfig {
     /// Способ отправки кадра создания персонажа (см. [`CreateMode`]).
     pub create_mode: CreateMode,
     pub(crate) trace: Trace,
+    /// Попытка для замеров ресурсов и итоговой записи журнала.
+    pub(crate) attempt: AttemptHandle,
 }
 
 /// Состояние, которое читают управляющие соединения без обращения к потоку.
@@ -203,7 +206,7 @@ pub enum SessionRequest {
 }
 
 /// Запускает поток сессии и возвращает канал управления.
-pub fn start_session(
+pub(crate) fn start_session(
     settings: LaunchSettings,
     config: Arc<SessionConfig>,
     bus: Arc<EventBus>,
@@ -227,11 +230,13 @@ fn run_session(
     ready: Sender<Result<u32, String>>,
     requests: Receiver<SessionRequest>,
 ) {
+    let attempt = config.attempt.clone();
     let settings = settings.normalized();
     let (transport, pid, already_attached) = match connect_process(session_id, &settings, &config) {
         Ok(connected) => connected,
         Err(message) => {
             shared.set_phase(SessionPhase::Disconnected);
+            attempt.finish("launch_failed");
             let _ = ready.send(Err(message.clone()));
             // Код и текст ошибки попадут в журнал при отправке `LaunchAck`:
             // запись на месте ответа исключает дубль одной и той же ошибки.
@@ -247,6 +252,7 @@ fn run_session(
         }
     };
     shared.set_pid(pid);
+    attempt.set_client_pid(pid);
     config.trace.record(format_args!(
         "event=session_ready session={session_id} client_pid={pid} backend={}",
         config.backend
@@ -291,6 +297,8 @@ fn run_session(
         seq: 1,
         buffer: Vec::with_capacity(ghostline_proto::MAX_FRAME_LEN),
         closing: false,
+        end_reason: "disconnected",
+        attempt,
     };
 
     if settings.login.is_complete() {
@@ -420,6 +428,10 @@ struct Runtime {
     seq: u32,
     buffer: Vec<u8>,
     closing: bool,
+    /// Причина завершения попытки для итоговой записи ресурсов.
+    end_reason: &'static str,
+    /// Регистрация попытки для замеров ресурсов и итога в журнале.
+    attempt: AttemptHandle,
 }
 
 /// Параметры создания персонажа, ожидающего таблицу классов.
@@ -443,12 +455,12 @@ impl Runtime {
         loop {
             while let Ok(request) = requests.try_recv() {
                 if self.handle_request(request) {
-                    self.finish();
+                    self.finish(self.end_reason);
                     return;
                 }
             }
             if self.closing {
-                self.finish();
+                self.finish(self.end_reason);
                 return;
             }
 
@@ -459,7 +471,7 @@ impl Runtime {
             {
                 Ok(0) => {
                     self.report_disconnected("адаптер закрыл канал");
-                    self.finish();
+                    self.finish("disconnected");
                     return;
                 }
                 Ok(read) => {
@@ -470,7 +482,7 @@ impl Runtime {
                     if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
                 Err(error) => {
                     self.report_disconnected(&format!("ошибка канала адаптера: {error}"));
-                    self.finish();
+                    self.finish("transport_error");
                     return;
                 }
             }
@@ -478,7 +490,8 @@ impl Runtime {
         }
     }
 
-    fn finish(&self) {
+    fn finish(&self, reason: &str) {
+        self.attempt.finish(reason);
         self.shared.set_phase(SessionPhase::Disconnected);
     }
 
@@ -1186,7 +1199,9 @@ impl Runtime {
                 {
                     outcome = Outcome::error(Status::Transport, message);
                 }
+                self.attempt.finish("close");
                 let _ = reply.send(outcome);
+                self.end_reason = "close";
                 self.closing = true;
                 true
             }
@@ -1194,6 +1209,8 @@ impl Runtime {
                 if self.shared.pid() != 0 {
                     let _ = launch::terminate_process(self.shared.pid(), Duration::from_secs(5));
                 }
+                self.attempt.finish("stop");
+                self.end_reason = "stop";
                 self.closing = true;
                 true
             }

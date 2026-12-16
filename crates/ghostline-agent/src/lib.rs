@@ -14,6 +14,7 @@ pub mod event;
 pub mod launch;
 mod movement;
 mod packet_dump;
+mod resources;
 pub mod session;
 pub mod tools;
 mod trace;

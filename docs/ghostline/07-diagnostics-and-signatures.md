@@ -39,6 +39,15 @@
 `scan_complete.flag` появляется, когда сканирование завершено. Агент ждёт его
 до 60 секунд, но тайм-аут не прерывает сессию: вход может начаться по кадрам.
 
+В `ghostline-agent.log` также пишутся автоматические замеры ресурсов попыток
+(`event=resource_sample`, `event=resource_summary`) с полем `scope=process`,
+временем UTC в миллисекундах и идентификатором `launch_id`. Измеряется
+процесс `ghostline-agent.exe`; процесс игры и загруженный в него адаптер в
+показатели не входят. При нескольких сессиях общие показатели помечаются
+`shared=1`. Недоступный счётчик даёт `unavailable=<группа>:ERR-GL-026` и
+диагностическую строку с пояснением, не меняя результат сценария. Поля,
+единицы и границы — в [публичной документации эксплуатации](../external/08-operations.md#замеры-ресурсов-по-попыткам).
+
 ### 1.3. Probe и лаунчер
 
 `ghostline-probe watch` пишет дамп (по умолчанию
@@ -218,6 +227,9 @@ scan_engine_bodies(layout)
 | `lost` | Сводка | Потерянные события |
 | `errors` | Сводка | Ошибки разбора/канала |
 | `scan_time_ms` | Результат сканирования | Время поиска тела функции |
+| `cpu_pct`, `cpu_machine_pct` | `ghostline-agent.log`, `resource_sample` | Нагрузка процесса агента за интервал: % одного логического CPU и доля машины |
+| `working_set_bytes`, `private_bytes` | `ghostline-agent.log`, `resource_sample` | Рабочий набор и частная память процесса агента, байты |
+| `handles`, `io_read_bytes`, `io_write_bytes` | `ghostline-agent.log`, `resource_sample` | Открытые дескрипторы и ввод-вывод процесса за интервал |
 
 Источник адреса виден по записи в `addresses_cache.json` (`engine_sha256`,
 `profile_version`); отдельной метрики попадания в кэш нет. Глубины очереди
@@ -225,6 +237,13 @@ scan_engine_bodies(layout)
 
 В норме `lost=0`, `errors=0`; рост `lost` означает переполнение очереди, рост
 `errors` — проблему разбора или канала.
+
+Замеры ресурсов попыток собирает один фоновый поток на процесс через WinAPI
+(`GetProcessTimes`, `GetProcessMemoryInfo` с `PROCESS_MEMORY_COUNTERS_EX`,
+`GetProcessIoCounters`, `GetProcessHandleCount`, `GetActiveProcessorCount`).
+Он хранит активные попытки под общей блокировкой, считает интервальные
+дельты CPU и ввода-вывода относительно предыдущего замера и однократно пишет
+`resource_summary` при завершении попытки.
 
 ## 8. Диагностические режимы
 

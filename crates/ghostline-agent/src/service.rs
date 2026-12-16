@@ -11,6 +11,7 @@ use crate::client::{
 };
 use crate::diag;
 use crate::event::{BusMessage, EventBus};
+use crate::resources::{AttemptHandle, ResourceMonitor};
 use crate::tools::Tools;
 use crate::trace::{self, Trace};
 use ghostline_proto::control::{
@@ -64,6 +65,7 @@ struct SessionEntry {
     settings: LaunchSettings,
     shared: Arc<SessionShared>,
     tx: Sender<SessionRequest>,
+    attempt: AttemptHandle,
 }
 
 /// Состояние агента: сессии и шина событий.
@@ -71,6 +73,7 @@ pub struct Agent {
     config: AgentConfig,
     bus: Arc<EventBus>,
     trace: Trace,
+    resources: ResourceMonitor,
     sessions: Mutex<BTreeMap<u32, SessionEntry>>,
     next_id: AtomicU32,
     shutting_down: AtomicBool,
@@ -79,10 +82,12 @@ pub struct Agent {
 impl Agent {
     pub fn new(config: AgentConfig) -> Arc<Self> {
         let trace = Trace::start(&config.log_dir);
+        let resources = ResourceMonitor::start(std::process::id(), crate::client::tick_ms());
         Arc::new(Self {
             config,
             bus: Arc::new(EventBus::new()),
             trace,
+            resources,
             sessions: Mutex::new(BTreeMap::new()),
             next_id: AtomicU32::new(1),
             shutting_down: AtomicBool::new(false),
@@ -127,12 +132,14 @@ impl Agent {
         } else {
             PathBuf::from(settings.log_dir.trim())
         };
+        let attempt = self.resources.start_attempt(session_id, log_dir.clone());
         let config = Arc::new(SessionConfig {
             tools: self.config.tools.clone(),
             log_dir,
             backend,
             create_mode: self.config.create_mode,
             trace: self.trace.clone(),
+            attempt: attempt.clone(),
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let tx = start_session(
@@ -153,6 +160,7 @@ impl Agent {
                         settings,
                         shared,
                         tx,
+                        attempt,
                     },
                 );
                 ControlMessage::LaunchAck {
@@ -162,13 +170,17 @@ impl Agent {
                     message: String::new(),
                 }
             }
-            Ok(Err(message)) => ControlMessage::LaunchAck {
-                session_id: 0,
-                status: Status::LaunchFailed as u32,
-                pid: 0,
-                message,
-            },
+            Ok(Err(message)) => {
+                attempt.finish("launch_failed");
+                ControlMessage::LaunchAck {
+                    session_id: 0,
+                    status: Status::LaunchFailed as u32,
+                    pid: 0,
+                    message,
+                }
+            }
             Err(_) => {
+                attempt.finish("launch_timeout");
                 let _ = tx.send(SessionRequest::Stop);
                 ControlMessage::LaunchAck {
                     session_id: 0,
@@ -181,7 +193,16 @@ impl Agent {
     }
 
     pub fn close(&self, session_id: u32) -> ControlMessage {
+        let attempt = self
+            .sessions
+            .lock()
+            .expect("сессии")
+            .get(&session_id)
+            .map(|entry| entry.attempt.clone());
         let outcome = self.request_session(session_id, |reply| SessionRequest::Close { reply });
+        if let Some(attempt) = attempt {
+            attempt.finish("close");
+        }
         // Поток сессии завершается на любом ответе на `Close`; запись без
         // владельца не должна оставаться в списке. PID и причина ошибки уже
         // переданы приложению в `CloseAck`.
@@ -206,7 +227,7 @@ impl Agent {
     }
 
     pub fn relogin(&self, session_id: u32, request: LoginRequest) -> ControlMessage {
-        let (settings, tx) = {
+        let (settings, tx, attempt) = {
             let sessions = self.sessions.lock().expect("сессии");
             let Some(entry) = sessions.get(&session_id) else {
                 return ControlMessage::ReloginAck {
@@ -216,11 +237,16 @@ impl Agent {
                     message: format!("сессия {session_id} не найдена"),
                 };
             };
-            (entry.settings.clone(), entry.tx.clone())
+            (
+                entry.settings.clone(),
+                entry.tx.clone(),
+                entry.attempt.clone(),
+            )
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         let _ = tx.send(SessionRequest::Close { reply: reply_tx });
         let _ = reply_rx.recv_timeout(Duration::from_secs(10));
+        attempt.finish("close");
         let _ = tx.send(SessionRequest::Stop);
         self.sessions.lock().expect("сессии").remove(&session_id);
 
@@ -450,6 +476,9 @@ impl Agent {
     /// завершение процессов выполняется здесь же по известным PID.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
+        // Итог каждой активной попытки пишется до выхода процесса и до того,
+        // как `Stop` в потоке сессии может завершить попытку другой причиной.
+        self.resources.finish_all("shutdown");
         let entries: Vec<(Sender<SessionRequest>, u32)> = self
             .sessions
             .lock()
@@ -1293,6 +1322,59 @@ mod tests {
             },
         );
         assert!(matches!(reply, Some(ControlMessage::Error { .. })));
+    }
+
+    /// `TASK-EID-0021`: ошибка после старта попытки сохраняет исходный
+    /// результат запуска, доступные замеры, итог и явную причину
+    /// недоступности счётчиков.
+    #[test]
+    fn failed_launch_keeps_result_and_resource_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "ghostline-resources-launch-failed-{}-{}",
+            std::process::id(),
+            crate::client::tick_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог теста");
+
+        let config = AgentConfig {
+            version: "test".to_owned(),
+            tools: Tools::from_dir(std::env::temp_dir()),
+            log_dir: dir.clone(),
+            backend: 0,
+            pipe_name: r"\\.\pipe\ghostline-test".to_owned(),
+            create_mode: CreateMode::Client,
+        };
+        let agent = Agent::new(config);
+        let reply = agent.launch(LaunchSettings {
+            game_path: dir.join("missing").display().to_string(),
+            ..LaunchSettings::default()
+        });
+        let ControlMessage::LaunchAck {
+            session_id, status, ..
+        } = reply
+        else {
+            panic!("ожидался LaunchAck, получено {reply:?}");
+        };
+        assert_eq!(session_id, 0);
+        assert_eq!(status, Status::LaunchFailed as u32);
+
+        let log = std::fs::read_to_string(dir.join("ghostline-agent.log")).expect("журнал");
+        let start = log
+            .lines()
+            .find(|line| line.contains("event=resource_sample"))
+            .unwrap_or_else(|| panic!("нет начального замера: {log}"));
+        assert!(start.contains("launch_id="), "{start}");
+        assert!(start.contains("scope=process"), "{start}");
+        let ends = log
+            .lines()
+            .filter(|line| line.contains("event=resource_summary"))
+            .collect::<Vec<_>>();
+        assert_eq!(ends.len(), 1, "журнал: {log}");
+        assert!(ends[0].contains("end_reason=launch_failed"), "{log}");
+        assert!(ends[0].contains("unavailable="), "{log}");
+        assert!(log.contains("ERR-GL-026"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
