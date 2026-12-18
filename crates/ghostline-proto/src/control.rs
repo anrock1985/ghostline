@@ -16,7 +16,7 @@ use ghostline_l2::interlude_events::{
 };
 use ghostline_l2::{
     Actor, ActorKind, AttackHit, CharTemplate, Door, InventoryChange, InventoryEntry, Item,
-    Position, ServerInfo, WorldEvent,
+    Position, ServerInfo, SummonKind, WorldEvent,
 };
 use std::fmt;
 
@@ -45,6 +45,8 @@ pub const AGENT_CAP_CLIENT_MOVEMENT: u32 = 0x0200;
 pub const AGENT_CAP_DOORS: u32 = 0x0400;
 /// Расширение снимков и уведомлений полем `doors_revision`.
 pub const AGENT_CAP_DOORS_REVISION: u32 = 0x0800;
+/// Расширение `Actor` полем `summon_kind` по флагу `CLIENT_FLAG_SUMMON_KIND`.
+pub const AGENT_CAP_SUMMON_KIND: u32 = 0x1000;
 
 /// Бит `client_flags` в `Hello`: приложение принимает `DoorEvent`.
 ///
@@ -53,6 +55,8 @@ pub const CLIENT_FLAG_DOOR_EVENTS: u32 = 0x0001;
 /// Бит `client_flags` в `Hello`: приложение принимает расширенные кадры
 /// с `doors_revision` и удалением двери.
 pub const CLIENT_FLAG_DOORS_REVISION: u32 = 0x0002;
+/// Бит `client_flags` в `Hello`: расширенный `Actor` с полем `summon_kind`.
+pub const CLIENT_FLAG_SUMMON_KIND: u32 = 0x0004;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1066,7 +1070,7 @@ impl ControlMessage {
     }
 
     fn encode_payload(&self, client_flags: u32) -> Result<Vec<u8>, ControlError> {
-        let mut writer = Writer::default();
+        let mut writer = Writer::new(client_flags);
         match self {
             Self::Hello {
                 client_protocol,
@@ -1300,7 +1304,7 @@ impl ControlMessage {
             });
         }
         let payload = &bytes[CONTROL_HEADER_LEN..];
-        let mut reader = Reader::new(payload);
+        let mut reader = Reader::new(payload, client_flags);
         let message = match header.kind {
             ControlKind::Hello => Self::Hello {
                 client_protocol: reader.u16()?,
@@ -1481,12 +1485,19 @@ impl ControlMessage {
     }
 }
 
-#[derive(Default)]
 struct Writer {
     bytes: Vec<u8>,
+    client_flags: u32,
 }
 
 impl Writer {
+    fn new(client_flags: u32) -> Self {
+        Self {
+            bytes: Vec::new(),
+            client_flags,
+        }
+    }
+
     fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
@@ -1722,6 +1733,9 @@ impl Writer {
         self.bool(actor.dead);
         self.bool(actor.running);
         self.bool(actor.attackable);
+        if self.client_flags & CLIENT_FLAG_SUMMON_KIND != 0 {
+            self.u8(actor.summon_kind as u8);
+        }
         Ok(())
     }
 
@@ -2347,11 +2361,16 @@ impl Writer {
 struct Reader<'a> {
     data: &'a [u8],
     offset: usize,
+    client_flags: u32,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, offset: 0 }
+    fn new(data: &'a [u8], client_flags: u32) -> Self {
+        Self {
+            data,
+            offset: 0,
+            client_flags,
+        }
     }
 
     fn remaining(&self) -> usize {
@@ -2569,6 +2588,13 @@ impl<'a> Reader<'a> {
         let dead = self.bool()?;
         let running = self.bool()?;
         let attackable = self.bool()?;
+        let summon_kind = if self.client_flags & CLIENT_FLAG_SUMMON_KIND != 0 {
+            SummonKind::from_u8(self.u8()?).ok_or_else(|| {
+                ControlError::InvalidPayload("неизвестный вид спутника".to_owned())
+            })?
+        } else {
+            SummonKind::None
+        };
         Ok(Actor {
             object_id,
             kind,
@@ -2586,6 +2612,7 @@ impl<'a> Reader<'a> {
             dead,
             running,
             attackable,
+            summon_kind,
         })
     }
 
@@ -3175,6 +3202,7 @@ mod tests {
             dead: false,
             running: true,
             attackable: false,
+            summon_kind: SummonKind::None,
         }
     }
 
@@ -3792,6 +3820,66 @@ mod tests {
     }
 
     #[test]
+    fn summon_kind_extension_is_gated_by_client_flag() {
+        let mut actor = sample_actor();
+        actor.summon_kind = SummonKind::Unknown;
+        let event = ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 43,
+            event: SessionEvent::World(WorldEvent::NpcInfo {
+                actor: actor.clone(),
+            }),
+        };
+        let old = event.encode_frame(0, 1).expect("старый кадр");
+        let (_, decoded) = ControlMessage::decode_frame(&old).expect("старый декодер");
+        let ControlMessage::SessionEvent {
+            event: SessionEvent::World(WorldEvent::NpcInfo { actor }),
+            ..
+        } = decoded
+        else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(actor.summon_kind, SummonKind::None);
+
+        let extended = event
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_SUMMON_KIND)
+            .expect("расширенный кадр");
+        assert_eq!(extended.len(), old.len() + 1);
+        let (_, decoded) =
+            ControlMessage::decode_frame_with_flags(&extended, CLIENT_FLAG_SUMMON_KIND)
+                .expect("расширенный декодер");
+        assert_eq!(decoded, event);
+
+        let snapshot = ControlMessage::WorldSnapshot {
+            session_id: 1,
+            snapshot: WorldSnapshot {
+                actors: vec![actor],
+                ..WorldSnapshot::default()
+            },
+            doors_revision: 0,
+        };
+        let old_snapshot = snapshot.encode_frame(0, 2).expect("прежний снимок");
+        let extended_snapshot = snapshot
+            .encode_frame_with_flags(0, 2, CLIENT_FLAG_SUMMON_KIND)
+            .expect("расширенный снимок");
+        assert_eq!(extended_snapshot.len(), old_snapshot.len() + 1);
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&extended_snapshot, CLIENT_FLAG_SUMMON_KIND)
+                .expect("расширенный снимок прочитан")
+                .1,
+            snapshot
+        );
+
+        // Неизвестное значение поля отвергается, а не трактуется как обычный объект.
+        let mut bad = extended.clone();
+        *bad.last_mut().unwrap() = 99;
+        assert!(matches!(
+            ControlMessage::decode_frame_with_flags(&bad, CLIENT_FLAG_SUMMON_KIND),
+            Err(ControlError::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
     fn wrong_magic_and_truncation_are_errors() {
         let frame = ControlMessage::ListSessions
             .encode_frame(0, 1)
@@ -3841,8 +3929,9 @@ mod tests {
             | AGENT_CAP_SERVER_LIST
             | AGENT_CAP_CLIENT_MOVEMENT
             | AGENT_CAP_DOORS
-            | AGENT_CAP_DOORS_REVISION;
-        assert_eq!(all.count_ones(), 12);
+            | AGENT_CAP_DOORS_REVISION
+            | AGENT_CAP_SUMMON_KIND;
+        assert_eq!(all.count_ones(), 13);
     }
 
     #[test]

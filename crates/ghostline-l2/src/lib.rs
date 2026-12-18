@@ -53,6 +53,40 @@ impl ActorKind {
     }
 }
 
+/// Вид спутника (питомца или призванного существа) для объекта мира.
+///
+/// Значение `Unavailable` отличается от `None`: оно означает, что кадр не
+/// содержал признак или его раскладка не подтверждена, поэтому объект нельзя
+/// считать заведомо обычным NPC или игроком.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SummonKind {
+    /// Обычный объект: игрок, NPC или предмет на земле; не спутник.
+    #[default]
+    None = 0,
+    /// Питомец.
+    Pet = 1,
+    /// Призванное существо (сервитор, саммон).
+    Servitor = 2,
+    /// Спутник, но питомец это или призванное существо — не определено.
+    Unknown = 3,
+    /// Признак не получен: кадр не содержит его или раскладка не подтверждена.
+    Unavailable = 4,
+}
+
+impl SummonKind {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Pet),
+            2 => Some(Self::Servitor),
+            3 => Some(Self::Unknown),
+            4 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
 /// Наблюдаемое состояние объекта мира.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
@@ -72,6 +106,12 @@ pub struct Actor {
     pub dead: bool,
     pub running: bool,
     pub attackable: bool,
+    /// Вид спутника по признаку сервера.
+    ///
+    /// Для не-`NpcInfo` объектов остаётся `SummonKind::None`; для `NpcInfo`
+    /// без надёжно прочитанного признака декодер выставляет
+    /// `SummonKind::Unavailable`.
+    pub summon_kind: SummonKind,
 }
 
 impl Actor {
@@ -93,6 +133,7 @@ impl Actor {
             dead: false,
             running: false,
             attackable: false,
+            summon_kind: SummonKind::None,
         }
     }
 }

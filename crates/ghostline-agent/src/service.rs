@@ -19,8 +19,8 @@ use ghostline_proto::control::{
     AGENT_CAP_CHARACTER_STATE, AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS,
     AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS, AGENT_CAP_DOORS_REVISION, AGENT_CAP_LAUNCH,
     AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
-    AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage, LaunchSettings,
-    LoginRequest, SessionEvent, SessionSummary, Status,
+    AGENT_CAP_SUMMON_KIND, AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage,
+    LaunchSettings, LoginRequest, SessionEvent, SessionSummary, Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -59,6 +59,7 @@ impl AgentConfig {
             | AGENT_CAP_CLIENT_MOVEMENT
             | AGENT_CAP_DOORS
             | AGENT_CAP_DOORS_REVISION
+            | AGENT_CAP_SUMMON_KIND
     }
 }
 
@@ -1330,6 +1331,7 @@ mod tests {
             Some(ControlMessage::HelloAck { capabilities, .. }) => {
                 assert_ne!(capabilities & AGENT_CAP_DOORS, 0);
                 assert_ne!(capabilities & AGENT_CAP_DOORS_REVISION, 0);
+                assert_ne!(capabilities & AGENT_CAP_SUMMON_KIND, 0);
             }
             other => panic!("ожидался HelloAck, получено {other:?}"),
         }

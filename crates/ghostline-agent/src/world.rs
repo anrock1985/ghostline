@@ -4,7 +4,7 @@
 //! персонаж, где находятся объекты, что в инвентаре. Снимок мира отдаётся
 //! внешнему приложению по запросу и не требует повторного разбора пакетов.
 
-use ghostline_l2::{Actor, ActorKind, Door, InventoryChange, Item, WorldEvent};
+use ghostline_l2::{Actor, ActorKind, Door, InventoryChange, Item, SummonKind, WorldEvent};
 use ghostline_proto::control::{Status, WorldSnapshot};
 use std::collections::BTreeMap;
 
@@ -448,6 +448,11 @@ impl World {
                 existing.karma = actor.karma;
                 existing.dead = actor.dead;
                 existing.attackable = actor.attackable;
+                // `Unavailable` означает отсутствие надёжно прочитанного
+                // признака: он не должен затирать уже известный вид спутника.
+                if actor.summon_kind != SummonKind::Unavailable {
+                    existing.summon_kind = actor.summon_kind;
+                }
                 // Режим бега сохраняем: кадры появления его пока не декодируют.
             }
             None => {
@@ -509,6 +514,60 @@ mod tests {
         assert_eq!(world.phase, 3);
         assert_eq!(world.own().unwrap().name, "Pawn");
         assert!(applied.forward.is_some());
+    }
+
+    #[test]
+    fn summon_kind_survives_partial_refresh_and_clears_on_removal() {
+        let mut world = World::default();
+        world.apply(user_info(7), 100);
+        let mut npc = Actor::new(42, ActorKind::Npc);
+        npc.name = "Wolf".to_owned();
+        npc.position = Position::new(10, 20, 30);
+        npc.summon_kind = SummonKind::Unknown;
+        world.apply(WorldEvent::NpcInfo { actor: npc.clone() }, 200);
+        assert_eq!(
+            world.actors.get(&42).unwrap().summon_kind,
+            SummonKind::Unknown
+        );
+
+        // Неподтверждённая раскладка не затирает уже известный признак.
+        let mut unparsed = npc.clone();
+        unparsed.summon_kind = SummonKind::Unavailable;
+        unparsed.position = Position::new(11, 20, 30);
+        world.apply(WorldEvent::NpcInfo { actor: unparsed }, 300);
+        let known = world.actors.get(&42).unwrap();
+        assert_eq!(known.summon_kind, SummonKind::Unknown);
+        assert_eq!(known.position, Position::new(11, 20, 30));
+
+        // Повторный кадр с явным isSummoned=0 снимает признак спутника.
+        let mut plain = npc.clone();
+        plain.summon_kind = SummonKind::None;
+        world.apply(WorldEvent::NpcInfo { actor: plain }, 400);
+        assert_eq!(world.actors.get(&42).unwrap().summon_kind, SummonKind::None);
+
+        // После удаления прежние сведения не переходят к новому объекту с тем же ID.
+        world.apply(WorldEvent::Removed { object_id: 42 }, 500);
+        assert!(!world.actors.contains_key(&42));
+        let mut reappeared = Actor::new(42, ActorKind::Npc);
+        reappeared.summon_kind = SummonKind::Unknown;
+        world.apply(WorldEvent::NpcInfo { actor: reappeared }, 600);
+        assert_eq!(
+            world.actors.get(&42).unwrap().summon_kind,
+            SummonKind::Unknown
+        );
+        assert!(world.actors.get(&42).unwrap().name.is_empty());
+
+        // Телепорт сохраняет признак объекта.
+        world.apply(
+            WorldEvent::Teleported {
+                object_id: 42,
+                position: Position::new(99, 98, 97),
+            },
+            700,
+        );
+        let moved = world.actors.get(&42).unwrap();
+        assert_eq!(moved.summon_kind, SummonKind::Unknown);
+        assert_eq!(moved.position, Position::new(99, 98, 97));
     }
 
     #[test]

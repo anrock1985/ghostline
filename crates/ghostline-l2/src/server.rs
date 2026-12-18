@@ -8,7 +8,7 @@ use crate::interlude_events::{self, InterludeEvent};
 use crate::wire::{DecodeError, Reader, body};
 use crate::{
     Actor, ActorKind, AttackHit, CharacterSummary, InventoryChange, InventoryEntry, Item, Position,
-    ServerInfo,
+    ServerInfo, SummonKind,
 };
 
 /// Событие авторизационного соединения.
@@ -375,6 +375,31 @@ pub fn decode_login(frame: &[u8]) -> Result<LoginEvent, DecodeError> {
     }
 }
 
+/// Читает `isSummoned` из `NpcInfo` только при подтверждённой раскладке.
+///
+/// В живых кадрах LS [x10] после 18 `u32` идут 4 `f64`, затем 3 `u32` и
+/// пять байт флагов: `nameabove`, `running`, `inCombat`, `alikeDead`,
+/// `isSummoned`. Раскладка L2J с 5 `f64` сдвигает хвост на 8 байт, поэтому
+/// перед чтением проверяем `nameabove == 1`. При нехватке байт или
+/// несовпадении признак остаётся `Unavailable`: угадывать сдвиг нельзя.
+fn npc_info_summon_kind(reader: &mut Reader) -> SummonKind {
+    // От конца `heading` до `nameabove` — 88 байт, затем 5 байт флагов.
+    if reader.remaining() < 88 + 5 || reader.skip(88).is_err() {
+        return SummonKind::Unavailable;
+    }
+    let Ok(flags) = reader.take(5) else {
+        return SummonKind::Unavailable;
+    };
+    if flags[0] != 1 {
+        return SummonKind::Unavailable;
+    }
+    if flags[4] == 0 {
+        SummonKind::None
+    } else {
+        SummonKind::Unknown
+    }
+}
+
 /// Разбирает серверный кадр игрового соединения.
 pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
     let body = body(frame)?;
@@ -430,6 +455,7 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             actor.position = position;
             actor.heading = heading;
             actor.attackable = attackable;
+            actor.summon_kind = npc_info_summon_kind(&mut reader);
             Ok(WorldEvent::NpcInfo { actor })
         }
         0x0B => {
@@ -1143,6 +1169,72 @@ mod tests {
         assert!(actor.attackable);
         assert_eq!(actor.position, Position::new(0x79a8, 0x35a8, -0xe60));
         assert_eq!(actor.heading, 0x2ef5);
+        // Короткий кадр не содержит подтверждённой раскладки признака.
+        assert_eq!(actor.summon_kind, SummonKind::Unavailable);
+    }
+
+    fn npc_info_payload(is_summoned: u8) -> Vec<u8> {
+        // Полная раскладка живого кадра LS [x10]: 18 u32, 4 f64, 3 u32,
+        // 5 байт флагов, затем строки и хвост.
+        let mut payload = vec![0u8; 183];
+        payload[0..4].copy_from_slice(&0x1000_2c9bu32.to_le_bytes());
+        payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+        payload[12..16].copy_from_slice(&0x79a8i32.to_le_bytes());
+        payload[16..20].copy_from_slice(&0x35a8i32.to_le_bytes());
+        payload[20..24].copy_from_slice(&(-0xe60i32).to_le_bytes());
+        payload[24..28].copy_from_slice(&0x2ef5i32.to_le_bytes());
+        payload[116] = 1; // nameabove
+        payload[117] = 1; // running
+        payload[120] = is_summoned;
+        payload
+    }
+
+    #[test]
+    fn npc_info_reads_summon_kind_from_confirmed_layout() {
+        for (raw, expected) in [
+            (0, SummonKind::None),
+            (1, SummonKind::Unknown),
+            (2, SummonKind::Unknown),
+        ] {
+            let payload = npc_info_payload(raw);
+            let frame = crate::frame(0x16, &payload).unwrap();
+            assert_eq!(frame.len(), 186);
+            let WorldEvent::NpcInfo { actor } = decode_world(&frame).unwrap() else {
+                panic!("ожидался NpcInfo");
+            };
+            assert_eq!(actor.summon_kind, expected, "isSummoned={raw}");
+        }
+    }
+
+    #[test]
+    fn npc_info_from_live_frame_reads_summoned_flag() {
+        let frame = parse_hex(
+            "ba001698e8f810e6890f00010000008d700000e12b000078efffffac050000000000004d010000100100003600000015000000360000001500000036000000150000003600000015000000000000000000f03f00000060435eef3f00000000000024400000000000002e400000000000000000000000000101000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024400000000000002e400000000000000000",
+        );
+        let WorldEvent::NpcInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(actor.object_id, 0x10f8_e898);
+        assert_eq!(actor.summon_kind, SummonKind::Unknown);
+    }
+
+    #[test]
+    fn npc_info_does_not_guess_shifted_or_truncated_layout() {
+        // Раскладка L2J с 5 f64 сдвигает хвост: на месте nameabove — chest = 0.
+        let mut shifted = npc_info_payload(2);
+        shifted[116] = 0;
+        let frame = crate::frame(0x16, &shifted).unwrap();
+        let WorldEvent::NpcInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(actor.summon_kind, SummonKind::Unavailable);
+
+        // Обрезанный кадр короче пяти байт флагов.
+        let short = crate::frame(0x16, &npc_info_payload(2)[..120]).unwrap();
+        let WorldEvent::NpcInfo { actor } = decode_world(&short).unwrap() else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(actor.summon_kind, SummonKind::Unavailable);
     }
 
     #[test]

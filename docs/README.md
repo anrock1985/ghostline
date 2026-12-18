@@ -1,6 +1,6 @@
 # Документация ghostline
 
-[Имена файлов и идентификаторы](requirements/infrastructure/naming.md) · [Протокол выполнения плана](requirements/integration/plan-execution.md) · [Цикл выпуска](release-cycle.md) · [Решения по результатам прогона](requirements/integration/plan-execution.md#5-выбрать-следующее-действие)
+[Имена файлов и идентификаторы](requirements/infrastructure/naming.md) · [Протокол выполнения плана](requirements/integration/plan-execution.md) · [Цикл выпуска](release-cycle.md) · [Решения по результатам прогона](requirements/integration/plan-execution.md#5-выбрать-следующее-действие) · [Иконка приложения](branding/README.md)
 
 [Планы и статус этапов](plans/README.md) · [Инструкция оператора](ghostline/INSTRUCTIONS.md) · [Материалы проверок](ghostline/results/README.md)
 
