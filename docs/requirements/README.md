@@ -1,5 +1,7 @@
 # Требования Ghostline
 
+[Правила выпуска и допуск по задачам](infrastructure/release.md) · [Матрица подготовки](infrastructure/preflight.md) · [Порядок сборки](../release-cycle.md)
+
 [Как формировать имена и идентификаторы](infrastructure/naming.md) · [Пример требования проекта](project/README.md#requirement-gl-ig-01)
 
 [Покрытие проекта](project/coverage.md) · [Общие проверки](integration/coverage.md) · [Готовность к выпуску и статусы](infrastructure/preflight.md)

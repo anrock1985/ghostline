@@ -15,9 +15,9 @@
 | <a id="requirement-doc-01"></a>`DOC-01` | [REQUIREMENT-INFRA-DOC-01](requirements/infrastructure/README.md#requirement-infra-doc-01) |
 | <a id="requirement-doc-02"></a>`DOC-02` | [REQUIREMENT-INFRA-DOC-02](requirements/infrastructure/README.md#requirement-infra-doc-02) |
 | <a id="requirement-doc-03"></a>`DOC-03` | [REQUIREMENT-INFRA-DOC-03](requirements/infrastructure/README.md#requirement-infra-doc-03) · [REQUIREMENT-GL-DOC-03](requirements/project/README.md#requirement-gl-doc-03) |
-| <a id="requirement-doc-05"></a>`DOC-05` | [REQUIREMENT-INFRA-DOC-05](requirements/infrastructure/README.md#requirement-infra-doc-05) · [REQUIREMENT-GL-DOC-05](requirements/project/README.md#requirement-gl-doc-05) |
+| <a id="requirement-doc-05"></a>`DOC-05` | [REQUIREMENT-INFRA-RELEASE-04](requirements/infrastructure/release.md#requirement-infra-release-04) · [REQUIREMENT-GL-DOC-05](requirements/project/README.md#requirement-gl-doc-05) |
 | <a id="requirement-doc-06"></a>`DOC-06` | [REQUIREMENT-INFRA-DOC-06](requirements/infrastructure/README.md#requirement-infra-doc-06) · [REQUIREMENT-GL-DOC-06](requirements/project/README.md#requirement-gl-doc-06) |
-| <a id="requirement-doc-07"></a>`DOC-07` | [REQUIREMENT-INFRA-DOC-07](requirements/infrastructure/README.md#requirement-infra-doc-07) · [REQUIREMENT-GL-DOC-07](requirements/project/README.md#requirement-gl-doc-07) |
+| <a id="requirement-doc-07"></a>`DOC-07` | [REQUIREMENT-INFRA-RELEASE-05](requirements/infrastructure/release.md#requirement-infra-release-05) · [REQUIREMENT-GL-DOC-07](requirements/project/README.md#requirement-gl-doc-07) |
 | <a id="requirement-gl-01"></a>`GL-01` | [REQUIREMENT-INFRA-TEST-01](requirements/infrastructure/README.md#requirement-infra-test-01) |
 | <a id="requirement-gl-02"></a>`GL-02` | [REQUIREMENT-INFRA-TEST-02](requirements/infrastructure/README.md#requirement-infra-test-02) |
 | <a id="requirement-gl-03"></a>`GL-03` | [REQUIREMENT-INFRA-TEST-03](requirements/infrastructure/README.md#requirement-infra-test-03) |

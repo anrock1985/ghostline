@@ -93,6 +93,33 @@ class PairTests(unittest.TestCase):
         second.article(name, pair.HEADING)
         self.assertEqual(second.result, first.result)
 
+    def test_release_rules_are_shared_as_one_document(self):
+        name = "requirements/infrastructure/release.md"
+        original = "# Выпуск\n\n### REQUIREMENT-INFRA-RELEASE-01\n\nПравило\n"
+        trees = [{name: original}, {name: original}]
+        baseline = pair.Pair(trees, {})
+        baseline.release_rules()
+
+        changed = original.replace("# Выпуск", "# Общий выпуск")
+        trees[1][name] = changed
+        update = pair.Pair(trees, baseline.result)
+        update.release_rules()
+        self.assertEqual(trees[0][name], changed)
+
+        trees[0][name] += "Новое условие\n"
+        repeat = pair.Pair(trees, update.result)
+        repeat.release_rules()
+        self.assertEqual(trees[1][name], trees[0][name])
+
+        trees[0][name] += "А"
+        trees[1][name] += "Б"
+        with self.assertRaisesRegex(ValueError, "конфликт"):
+            pair.Pair(trees, repeat.result).release_rules()
+
+        del trees[0][name]
+        with self.assertRaisesRegex(ValueError, "отсутствует"):
+            pair.Pair(trees, repeat.result).release_rules()
+
     def test_opt_in_only(self):
         name = pair.SOURCES[0]
         key = name + "### Общие"

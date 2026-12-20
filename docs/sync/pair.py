@@ -240,8 +240,16 @@ class Pair:
             raise ValueError(f"Отсутствует общий материал {min(missing)}")
         return self.result
 
+    def release_rules(self):
+        name = "requirements/infrastructure/release.md"
+        versions = self.files(name)
+        if not all(versions):
+            raise ValueError(f"{name}: отсутствует общий документ выпуска")
+        self.store(name, self.transfer(name, versions))
+
     def articles(self):
         self.rule()
+        self.release_rules()
         for name in REQUIREMENTS:
             self.article(name, HEADING)
         for name in SOURCES:
