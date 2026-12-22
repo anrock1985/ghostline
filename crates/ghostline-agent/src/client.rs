@@ -330,15 +330,22 @@ fn run_session(
         attempt,
     };
 
-    if settings.login.is_complete() {
-        let mut machine = LoginMachine::new(settings.login.clone(), Instant::now());
-        let actions = machine.start(Instant::now());
-        runtime.machine = Some(machine);
-        runtime.apply_actions(actions);
-    }
+    let (machine, actions) = start_login_machine(&settings.login);
+    runtime.machine = Some(machine);
+    runtime.apply_actions(actions);
 
     let _ = ready.send(Ok(pid));
     runtime.run(requests);
+}
+
+/// Запуск сессии всегда создаёт машину входа: с пустыми реквизитами она
+/// объявляет `Login` и ничего не отправляет, чтобы стадия не осталась
+/// `Disconnected` до первого ручного действия.
+fn start_login_machine(request: &LoginRequest) -> (LoginMachine, Vec<LoginAction>) {
+    let now = Instant::now();
+    let mut machine = LoginMachine::new(request.clone(), now);
+    let actions = machine.start(now);
+    (machine, actions)
 }
 
 struct LaunchFailure {
@@ -1231,13 +1238,18 @@ impl Runtime {
             }
             SessionRequest::Login { request, reply } => {
                 if let Some(machine) = self.machine.as_ref() {
-                    let message = if machine.failed() {
-                        "вход завершился на выборе персонажа: используйте Relogin"
-                    } else {
-                        "вход уже выполняется для этой сессии"
-                    };
-                    let _ = reply.send(Outcome::error(Status::Busy, message));
-                    return false;
+                    let can_start = machine.waiting_for_manual_login();
+                    if !can_start {
+                        let message = if machine.failed() {
+                            "вход завершился на выборе персонажа: используйте Relogin"
+                        } else if machine.has_empty_credentials() {
+                            "клиент уже прошёл авторизацию: используйте Relogin"
+                        } else {
+                            "вход уже выполняется для этой сессии"
+                        };
+                        let _ = reply.send(Outcome::error(Status::Busy, message));
+                        return false;
+                    }
                 }
                 if !request.is_complete() {
                     let _ = reply.send(Outcome::error(
@@ -1248,8 +1260,7 @@ impl Runtime {
                 }
                 self.shared.set_account(&request.user);
                 self.shared.set_server_id(u32::from(request.server_id));
-                let mut machine = LoginMachine::new(request, Instant::now());
-                let actions = machine.start(Instant::now());
+                let (machine, actions) = start_login_machine(&request);
                 self.machine = Some(machine);
                 self.apply_actions(actions);
                 let _ = reply.send(Outcome::ok());
@@ -1783,5 +1794,19 @@ mod tests {
     #[test]
     fn missing_template_is_none() {
         assert!(class_template_for(&[], 4, 53).is_none());
+    }
+
+    #[test]
+    fn empty_launch_credentials_announce_login_phase() {
+        let (machine, actions) = start_login_machine(&LoginRequest::default());
+        assert_eq!(machine.phase(), SessionPhase::Login);
+        assert!(machine.waiting_for_manual_login());
+        assert!(matches!(
+            actions.as_slice(),
+            [LoginAction::Phase(SessionEvent::PhaseChanged {
+                phase: 1,
+                reason: 0
+            })]
+        ));
     }
 }

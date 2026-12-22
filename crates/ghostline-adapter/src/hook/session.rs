@@ -137,9 +137,19 @@ impl SessionTracker {
                     SessionPhase::Login
                 }
             }
-            StreamKind::Game => opcode
-                .and_then(|opcode| self.markers.classify(opcode))
-                .unwrap_or(SessionPhase::InGame),
+            StreamKind::Game => match opcode.and_then(|opcode| self.markers.classify(opcode)) {
+                Some(next) => next,
+                // На экране выбора персонажа сервер присылает и служебные
+                // кадры вне таблицы маркеров (`CharTemplates 0x17`, ответы
+                // создания `0x19`/`0x1A`). Они не означают вход в мир: иначе
+                // гейт отправки увидел бы `InGame` и отклонил `CharCreate
+                // 0x0B`. Из `CharSelect` выводит только маркер `CharSelected`.
+                None if self.phase == SessionPhase::CharSelect => self.phase,
+                // При подключении к уже идущему сеансу история кадров
+                // неизвестна: расшифрованный игровой кадр без маркера
+                // считается признаком мира.
+                None => SessionPhase::InGame,
+            },
             StreamKind::Unknown => self.phase,
         };
 
@@ -326,6 +336,34 @@ mod tests {
         let _ = tracker.observe(PKT_DECRYPTED | PKT_AUTH_STREAM, &packet(0x00));
         assert_eq!(tracker.phase(), SessionPhase::InGame);
         assert!(!tracker.world_ready());
+    }
+
+    #[test]
+    fn char_select_service_frames_do_not_enter_world() {
+        let mut tracker = SessionTracker::new(calibrated_markers());
+        assert_eq!(
+            tracker.observe(PKT_DECRYPTED | PKT_AUTH_STREAM, &packet(0x00)),
+            Some(SessionPhase::Login)
+        );
+        assert_eq!(
+            tracker.observe(PKT_DECRYPTED, &packet(0x00)),
+            Some(SessionPhase::CharSelect)
+        );
+        // Список персонажей разрешает создание.
+        assert_eq!(tracker.observe(PKT_DECRYPTED, &packet(0x13)), None);
+        assert!(tracker.char_list_ready());
+        // Таблица классов (0x17) и ответы создания (0x19/0x1A) приходят на
+        // экране выбора персонажа и не должны переводить стадию в `InGame`.
+        for opcode in [0x17, 0x19, 0x1a] {
+            assert_eq!(tracker.observe(PKT_DECRYPTED, &packet(opcode)), None);
+            assert_eq!(tracker.phase(), SessionPhase::CharSelect);
+            assert!(tracker.char_list_ready());
+        }
+        // После `CharSelected` стадия по-прежнему переходит в `InGame`.
+        assert_eq!(
+            tracker.observe(PKT_DECRYPTED, &packet(0x15)),
+            Some(SessionPhase::InGame)
+        );
     }
 
     #[test]

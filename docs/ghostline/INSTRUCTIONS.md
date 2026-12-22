@@ -258,11 +258,15 @@ recv_probe client: live body 0x02520e60 prologue=83 ec 08 55 8b 6c …
   оконная гонка старта. Если `0x00`-кадры IN видны дальше по дампу или идут
   парные `0x01`/`0x00` для OUT, приложите `logs/`.
 
-**Гейт входа в мир и отправка.** `SendPacket(game)` до первого кадра мира после
-`CharSelected` отвечает `ERR-GL-011` и пишет
-`send_packet: rejected, character has not entered the world yet`; probe
-повторяет попытку, поэтому кадр уходит после загрузки мира. `SendPacket(login)`
-работает только на стадии `Login`. События и стадии публикуются каждые ~5 мс.
+**Гейт входа в мир и отправка.** `SendPacket(game)` до списка персонажей или
+вне разрешённых кадров отвечает `ERR-GL-011`. На `CharSelect` после
+`CharSelectionInfo 0x13` проходят `CharacterSelected 0x0d`, `NewCharacter 0x0e`
+и `CharCreate 0x0b`. После `CharSelected` до первого кадра мира проходят
+`0xD0 0x0008` и `EnterWorld 0x03`; прочие кадры до первого кадра мира
+отклоняются `ERR-GL-011` с записью
+`send_packet: rejected, character has not entered the world yet`, и probe
+повторяет попытку. `SendPacket(login)` работает только на стадии `Login`.
+События и стадии публикуются каждые ~5 мс.
 
 **Пакетный автовход.** Probe просит адаптер вызвать клиентский
 `UNetworkHandler::RequestAuthLogin` из игрового потока. Паузы адаптивные, а не по
@@ -306,6 +310,9 @@ recv_probe client: live body 0x02520e60 prologue=83 ec 08 55 8b 6c …
 * `InGame` публикуется, когда свой персонаж уже есть в модели мира;
 * неудачный вход возвращает стадию `Login` и `Error`: процесс жив, повторный
   `Login` не требует перезапуска;
+* без реквизитов (`login.user` или `login.password` пусты) автовход не
+  начинается: публикуется `PhaseChanged { Login }`, `ListSessionsAck.phase=1`,
+  ошибка не приходит;
 * выход в выбор персонажа (`Logout`, исчезновение своего объекта) публикует
   `CharSelect`;
 * событие мира `24` — `CharacterSelected` (имя и `object_id`);
@@ -458,9 +465,12 @@ UTF-16LE. Для реального теста берите кадр из сво
 отклонил кадр (неверная длина, расхождение `stream` и `PKT_AUTH_STREAM`, очередь
 полна) — смотрите текст ошибки.
 
-`SendPacket(stream=Game)` работает только в мире (`SessionState=InGame`) и
-только после первого кадра мира, а `SendPacket(stream=Login)` — только на
-стадии `Login`; иначе адаптер отвечает `ERR-GL-011`.
+`SendPacket(stream=Game)` работает в мире (`SessionState=InGame`) после первого
+кадра мира, а до него — только для кадров входа и создания персонажа
+(`CharacterSelected 0x0d`, `NewCharacter 0x0e`, `CharCreate 0x0b` на `CharSelect`
+после `0x13`; `0xD0 0x0008`, `EnterWorld 0x03` после `CharSelected`).
+`SendPacket(stream=Login)` работает только на стадии `Login`; иначе адаптер
+отвечает `ERR-GL-011`.
 
 **Почему `game`-кадр ждёт мир.** Синтетический `Say2` до клиентского
 `EnterWorld` сервер отбрасывает и эха не присылает. Поэтому адаптер ждёт первый
@@ -649,6 +659,38 @@ probe ограничивается выбором персонажа и вход
 ожидание `PhaseChanged { InGame }`, `QueryWorld`, команда и `CloseClient`.
 Контракт и примеры — в документации проекта `ghostline`
 (`docs/external/03-control-protocol.md`, `docs/external/06-integration-guide.md`).
+
+**Проверка создания персонажа на `CharSelect`.** Запустите сценарий внешнего
+приложения с `auto_enter_world = false`, дождитесь `PhaseChanged { CharSelect }`
+и `CharacterList`, затем отправьте `CreateCharacter` при непустом списке.
+
+- В режиме `client` (по умолчанию) должны прийти `CharacterTemplates`, затем
+  `CharacterCreated` с `ok = true` и обновлённый `CharacterList`; в режиме
+  `direct` — `CharacterCreated` без `CharacterTemplates`.
+- После `SelectCharacter` и `EnterWorld` стадия переходит в `InGame` в том же
+  `session_id`. В журнале адаптера нет строки `send_packet: rejected, character
+  has not entered the world yet` для кадров создания.
+- Прежний сбой выглядел иначе: `CommandAck.status=0`, но `CharacterTemplates` и
+  `CharacterCreated` не приходили, а ошибка отправки появлялась отдельно как
+  `SessionEvent::Error` с сообщением об ожидании входа в мир (в том числе после
+  восстановления канала).
+
+Для разбора верните ID попытки, версию сборки и журналы из раздела 4.
+
+**Проверка стадии `Login` без реквизитов.** Запустите сценарий внешнего
+приложения с пустыми `login.user` и `login.password`, не входя в игру вручную.
+
+- При запуске публикуется `SessionEvent::PhaseChanged` с `phase = 1` (`Login`,
+  `reason = 0`). После успешного `LaunchAck` `ListSessionsAck.phase` для того же
+  `session_id` и PID равен `1` (`Login`).
+- До ручного входа автовход не начинается, `SessionEvent::Error` не приходит,
+  в том числе после 120 с. Повторное чтение `ListSessions` сохраняет `Login`.
+- После явного `Login` с реквизитами или ручного входа в окне клиента сессия
+  проходит `CharSelect` и `InGame` как обычно.
+- Прежний сбой выглядел иначе: `ListSessionsAck.phase` был `0`
+  (`Disconnected`), а перехода в `Login` не было в полном дампе.
+- Для повторной проверки нужен выпуск после `0.1.314`; архив `0.1.314`
+  содержит прежнее поведение.
 
 ---
 

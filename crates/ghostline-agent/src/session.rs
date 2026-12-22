@@ -115,6 +115,22 @@ impl LoginMachine {
         self.failed
     }
 
+    /// Машина запущена с пустыми реквизитами и ждёт ручного входа:
+    /// кадры не отправляются, общий предел входа не применяется.
+    /// После ручного `PlayOk` стадия уже `CharSelect`, поэтому вход
+    /// с реквизитами требует `Relogin`.
+    pub fn waiting_for_manual_login(&self) -> bool {
+        !self.request.is_complete()
+            && self.phase == SessionPhase::Login
+            && !self.failed
+            && !self.entered_world
+    }
+
+    /// Сессия запущена без реквизитов: машина только наблюдает стадию.
+    pub fn has_empty_credentials(&self) -> bool {
+        !self.request.is_complete()
+    }
+
     pub fn character_object_id(&self) -> u32 {
         self.character_object_id
     }
@@ -123,21 +139,19 @@ impl LoginMachine {
     ///
     /// `AuthLogin` вызывает клиентский обработчик, который сам открывает
     /// auth-соединение и проходит GameGuard. Если реквизитов нет, сессия ждёт
-    /// ручного входа; машина не отправляет ничего.
+    /// ручного входа; машина не отправляет ничего, но объявляет стадию
+    /// `Login`, чтобы приложение могло её наблюдать.
     pub fn start(&mut self, now: Instant) -> Vec<LoginAction> {
         let mut actions = Vec::new();
-        if !self.request.is_complete() {
-            actions.push(LoginAction::Phase(SessionEvent::PhaseChanged {
-                phase: SessionPhase::Login as u8,
-                reason: 0,
-            }));
-            return actions;
-        }
         self.phase = SessionPhase::Login;
         actions.push(LoginAction::Phase(SessionEvent::PhaseChanged {
             phase: SessionPhase::Login as u8,
             reason: 0,
         }));
+        if !self.request.is_complete() {
+            let _ = now;
+            return actions;
+        }
         actions.push(LoginAction::AuthLogin {
             user: self.request.user.clone(),
             password: self.request.password.clone(),
@@ -151,8 +165,15 @@ impl LoginMachine {
         if self.failed {
             return Vec::new();
         }
+        // Без реквизитов автовход не начинается: ручной вход ведёт сам
+        // клиент, машина не шлёт синтетические кадры и не выбирает
+        // персонажа сама. Обновляется только наблюдаемая стадия.
+        let manual = !self.request.is_complete();
         match event {
             LoginEvent::LoginOk { id1, id2 } => {
+                if manual {
+                    return Vec::new();
+                }
                 if self.login_ids.is_none() {
                     self.login_ids = Some((*id1, *id2));
                     if self.request.synthetic_server_list {
@@ -163,6 +184,9 @@ impl LoginMachine {
             }
             LoginEvent::ServerList { servers } => {
                 self.cancel_pending_login();
+                if manual {
+                    return Vec::new();
+                }
                 // Список миров публикуется наружу: приложение проверяет, что
                 // нужный мир доступен, и подтверждает выбор по `selected_id`.
                 let mut actions = vec![LoginAction::Phase(SessionEvent::Servers {
@@ -212,6 +236,9 @@ impl LoginMachine {
                 })]
             }
             LoginEvent::CharacterSelection { characters } => {
+                if manual {
+                    return Vec::new();
+                }
                 // Вход без автоматического выбора: приложение само решает,
                 // когда выбрать персонажа (команда `SelectCharacter`), поэтому
                 // машина останавливается на стадии выбора и ничего не шлёт.
@@ -258,6 +285,9 @@ impl LoginMachine {
                 Vec::new()
             }
             LoginEvent::LoginFailed { reason } => {
+                if manual {
+                    return Vec::new();
+                }
                 self.fail(format!("сервер отклонил вход (reason={reason})"))
             }
             LoginEvent::KeyInit { .. }
@@ -371,6 +401,11 @@ impl LoginMachine {
         if self.entered_world || self.failed {
             return Vec::new();
         }
+        // Пустые реквизиты: автовход не начинается, потерю соединения
+        // клиент переживает в ручном режиме — это не ошибка машины.
+        if !self.request.is_complete() {
+            return Vec::new();
+        }
         let is_initial_announcement = !self.initial_state_announced;
         self.initial_state_announced = true;
         if phase == SessionPhase::Disconnected {
@@ -391,6 +426,9 @@ impl LoginMachine {
 
     /// Ближайший срок, когда машине нужно проснуться.
     pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.request.is_complete() {
+            return None;
+        }
         let pending = self.pending.as_ref().map(|pending| pending.due);
         let fallback = self.fallback_deadline();
         let timeout = self.started_at + LOGIN_TIMEOUT;
@@ -402,7 +440,9 @@ impl LoginMachine {
 
     /// Выполняет отложенные шаги и проверяет тайм-ауты.
     pub fn tick(&mut self, now: Instant) -> Vec<LoginAction> {
-        if self.failed {
+        if self.failed || !self.request.is_complete() {
+            // Пустые реквизиты: машина ждёт ручного входа, предел входа не
+            // применяется.
             return Vec::new();
         }
         if let Some(pending) = self.pending.as_ref()
@@ -641,11 +681,86 @@ mod tests {
         let mut machine = LoginMachine::new(LoginRequest::default(), now);
         let actions = machine.start(now);
         assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            LoginAction::Phase(SessionEvent::PhaseChanged {
+                phase: 1,
+                reason: 0
+            })
+        ));
+        assert_eq!(machine.phase(), SessionPhase::Login);
+        assert!(machine.waiting_for_manual_login());
         assert!(
             !actions
                 .iter()
                 .any(|action| matches!(action, LoginAction::AuthLogin { .. }))
         );
+        // Ручной вход не ограничивается общим пределом автовхода: машина
+        // остаётся в ожидании без ошибки и без назначенных сроков.
+        assert!(machine.next_deadline().is_none());
+        let later = machine.tick(now + LOGIN_TIMEOUT * 2);
+        assert!(later.is_empty());
+        assert!(!machine.failed());
+        assert_eq!(machine.phase(), SessionPhase::Login);
+    }
+
+    #[test]
+    fn manual_login_with_empty_credentials_does_not_send_or_select() {
+        let now = Instant::now();
+        let mut machine = LoginMachine::new(LoginRequest::default(), now);
+        machine.start(now);
+
+        // Шаги ручного входа приходят от клиента, но машина не шлёт
+        // синтетических кадров и не завершает вход ошибкой.
+        assert!(machine.on_login_event(&login_ok(), now).is_empty());
+        assert!(machine.next_deadline().is_none());
+        assert!(machine.on_login_event(&server_list(), now).is_empty());
+        assert!(machine.next_deadline().is_none());
+        // Повторное состояние `Disconnected` в ручном режиме не ошибка.
+        assert!(
+            machine
+                .on_session_state(SessionPhase::Disconnected, 0, now)
+                .is_empty()
+        );
+        assert!(
+            machine
+                .on_session_state(SessionPhase::Disconnected, 0, now)
+                .is_empty()
+        );
+        assert!(!machine.failed());
+        assert_eq!(machine.phase(), SessionPhase::Login);
+        assert!(machine.waiting_for_manual_login());
+        let play = machine.on_login_event(&LoginEvent::PlayOk { id1: 1, id2: 2 }, now);
+        assert!(matches!(
+            play.as_slice(),
+            [LoginAction::Phase(SessionEvent::PhaseChanged {
+                phase: 2,
+                reason: 0
+            })]
+        ));
+        assert_eq!(machine.phase(), SessionPhase::CharSelect);
+        assert!(!machine.waiting_for_manual_login());
+
+        let actions = machine.on_login_event(
+            &LoginEvent::CharacterSelection {
+                characters: vec![CharacterSummary {
+                    slot: 0,
+                    name: "Pawn".to_owned(),
+                    object_id: 77,
+                    login_name: "account".to_owned(),
+                }],
+            },
+            now,
+        );
+        assert!(actions.is_empty());
+        assert!(!machine.failed());
+        assert!(machine.next_deadline().is_none());
+        assert!(
+            machine
+                .on_login_event(&LoginEvent::LoginFailed { reason: 7 }, now)
+                .is_empty()
+        );
+        assert!(!machine.failed());
     }
 
     #[test]

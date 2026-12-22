@@ -92,6 +92,11 @@ ghostline-agent.exe --pipe \\.\pipe\myapp-agent --log-dir C:\myapp\logs
 `LaunchAck` приходит после подключения к клиенту и завершения первичного
 сканирования, но **до** входа в мир. Не считайте его готовностью персонажа.
 
+Если `login.user` или `login.password` пусты, автовход не начинается: сразу
+после запуска приходит `PhaseChanged { Login }`, а `ListSessionsAck.phase`
+сессии равен `1` (`Login`). Это не ошибка; реквизиты можно передать позже
+командой `Login`.
+
 ### Ожидание мира
 
 Читайте `SessionEvent` и фильтруйте по `session_id`. Ждите:

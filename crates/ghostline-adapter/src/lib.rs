@@ -1200,11 +1200,14 @@ mod win {
         } else {
             SessionPhase::InGame
         };
-        // Кадры входа в мир проходят без `world_ready`, иначе автовход упирается
-        // в собственный гейт: `EnterWorld` нужен до появления первого кадра
-        // мира. Порядок жёсткий: `CharacterSelected 0x0d` — только после списка
-        // персонажей (`CharSelectionInfo 0x13`), `0xD0 0x0008` и `0x03` — уже
-        // после `CharSelected`.
+        // Кадры входа в мир и создания персонажа проходят без `world_ready`,
+        // иначе автовход и создание упираются в собственный гейт:
+        // `EnterWorld` нужен до появления первого кадра мира, а
+        // `NewCharacter`/`CharCreate` — ещё на выборе персонажа. Порядок
+        // жёсткий: `CharacterSelected 0x0d`, `NewCharacter 0x0e` и
+        // `CharCreate 0x0b` — только после списка персонажей
+        // (`CharSelectionInfo 0x13`) на стадии `CharSelect`, `0xD0 0x0008` и
+        // `0x03` — уже после `CharSelected`.
         let gate = evaluate_send_gate(
             auth_stream,
             phase,
@@ -1695,8 +1698,9 @@ enum SendGate {
 /// Проверяет, можно ли отправить кадр в текущем состоянии сессии.
 ///
 /// Обычный игровой кадр требует `InGame` и первого кадра мира. Кадры входа
-/// (`CharacterSelected`, `0xD0 0x0008`, `EnterWorld`) — исключение: они и
-/// создают мир, поэтому проходят раньше `world_ready`, но строго по порядку —
+/// (`CharacterSelected`, `0xD0 0x0008`, `EnterWorld`) и создания персонажа
+/// (`NewCharacter`, `CharCreate`) — исключение: они и создают мир или
+/// персонажа, поэтому проходят раньше `world_ready`, но строго по порядку —
 /// после списка персонажей и на своей стадии.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn evaluate_send_gate(
@@ -1720,14 +1724,15 @@ fn evaluate_send_gate(
             SendGate::WrongStage
         };
     }
-    let entry_opcode = matches!(opcode, Some(0x0d | 0xd0 | 0x03));
-    if entry_opcode {
+    let char_select_opcode = matches!(opcode, Some(0x0d | 0x0b | 0x0e));
+    let enter_world_opcode = matches!(opcode, Some(0xd0 | 0x03));
+    if char_select_opcode || enter_world_opcode {
         if !char_list_ready {
             return SendGate::CharacterListNotReady;
         }
-        return match opcode {
-            Some(0x0d) if phase == SessionPhase::CharSelect => SendGate::Allowed,
-            Some(0xd0 | 0x03) if phase == SessionPhase::InGame => SendGate::Allowed,
+        return match (opcode, phase) {
+            (Some(0x0d | 0x0b | 0x0e), SessionPhase::CharSelect) => SendGate::Allowed,
+            (Some(0xd0 | 0x03), SessionPhase::InGame) => SendGate::Allowed,
             _ => SendGate::EntryNotAllowed,
         };
     }
@@ -1763,6 +1768,22 @@ mod tests {
             evaluate_send_gate(false, SessionPhase::InGame, Some(0x0d), false, true),
             SendGate::EntryNotAllowed
         );
+        // Создание персонажа на CharSelect после списка: запрос таблицы
+        // классов `NewCharacter` и кадр `CharCreate` проходят до мира.
+        for opcode in [0x0e, 0x0b] {
+            assert_eq!(
+                evaluate_send_gate(false, SessionPhase::CharSelect, Some(opcode), false, false),
+                SendGate::CharacterListNotReady
+            );
+            assert_eq!(
+                evaluate_send_gate(false, SessionPhase::CharSelect, Some(opcode), false, true),
+                SendGate::Allowed
+            );
+            assert_eq!(
+                evaluate_send_gate(false, SessionPhase::InGame, Some(opcode), false, true),
+                SendGate::EntryNotAllowed
+            );
+        }
         // 0xD0 и EnterWorld — уже после CharSelected, но до кадра мира.
         assert_eq!(
             evaluate_send_gate(false, SessionPhase::InGame, Some(0xd0), false, true),
@@ -1780,6 +1801,37 @@ mod tests {
         // После кадра мира допустима любая игровая команда.
         assert_eq!(
             evaluate_send_gate(false, SessionPhase::InGame, Some(0x38), true, true),
+            SendGate::Allowed
+        );
+    }
+
+    #[test]
+    fn char_templates_keep_char_select_and_allow_create_frame() {
+        // Регрессия 0.1.314: после `CharTemplates` (0x17) на экране выбора
+        // стадия не должна становиться `InGame`, иначе гейт отклоняет
+        // `CharCreate` (0x0b) как команду входа в мире.
+        let mut tracker = hook::session::SessionTracker::new(hook::profile::PHASE_MARKERS);
+        let _ = tracker.observe(
+            ghostline_proto::PKT_DECRYPTED | ghostline_proto::PKT_AUTH_STREAM,
+            &[3, 0, 0x00],
+        );
+        let _ = tracker.observe(ghostline_proto::PKT_DECRYPTED, &[3, 0, 0x00]);
+        let _ = tracker.observe(ghostline_proto::PKT_DECRYPTED, &[3, 0, 0x13]);
+        assert!(tracker.char_list_ready());
+        assert_eq!(
+            tracker.observe(ghostline_proto::PKT_DECRYPTED, &[3, 0, 0x17]),
+            None
+        );
+        assert_eq!(tracker.phase(), SessionPhase::CharSelect);
+        assert!(tracker.char_list_ready());
+        assert_eq!(
+            evaluate_send_gate(
+                false,
+                tracker.phase(),
+                Some(0x0b),
+                tracker.world_ready(),
+                tracker.char_list_ready(),
+            ),
             SendGate::Allowed
         );
     }
