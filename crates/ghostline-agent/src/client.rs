@@ -9,7 +9,9 @@ use crate::diag;
 use crate::event::EventBus;
 use crate::event_dump::{self, EventDump};
 use crate::launch;
-use crate::movement::{CommandOrigin, MovementEpoch, adapter_clock_ms, confirms_position};
+use crate::movement::{
+    CommandOrigin, MovementEpoch, StopGuard, adapter_clock_ms, confirms_position,
+};
 use crate::packet_dump::{Direction, PacketDump};
 use crate::resources::AttemptHandle;
 use crate::session::{LoginAction, LoginMachine};
@@ -22,9 +24,9 @@ use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent, WorldEvent};
 use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
-    CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CharacterCreationResult, CharacterEntry,
-    CharacterState, CharacterTemplate, Command, ControlMessage, LaunchSettings, LoginRequest,
-    SessionEvent, Status,
+    CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CLIENT_FLAG_PARTY_EVENTS,
+    CharacterCreationResult, CharacterEntry, CharacterState, CharacterTemplate, Command,
+    ControlMessage, LaunchSettings, LoginRequest, PartyChange, SessionEvent, Status,
 };
 use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
@@ -200,6 +202,10 @@ pub enum SessionRequest {
         subscriber: u64,
         seq: u32,
     },
+    QueryParty {
+        subscriber: u64,
+        seq: u32,
+    },
     QueryCharacters {
         reply: Sender<CharacterState>,
     },
@@ -314,6 +320,7 @@ fn run_session(
         world: World::default(),
         movement_epoch: None,
         command_origin: CommandOrigin::default(),
+        stop_guard: StopGuard::default(),
         machine: None,
         templates: Vec::new(),
         characters: Vec::new(),
@@ -504,6 +511,8 @@ struct Runtime {
     world: World,
     movement_epoch: Option<MovementEpoch>,
     command_origin: CommandOrigin,
+    /// Защита `StopMovement` от более позднего ручного или нового движения.
+    stop_guard: StopGuard,
     machine: Option<LoginMachine>,
     /// Последняя таблица классов `CharTemplates` (`0x17`) текущей сессии.
     templates: Vec<CharTemplate>,
@@ -710,8 +719,18 @@ impl Runtime {
                     .current_movement_epoch()
                     .and_then(|epoch| epoch.observe(stream, pkt_flags, tick_ms, &raw))
                 {
-                    if let SessionEvent::ClientPositionReported { position, .. } = &event {
-                        self.command_origin.client_position(tick_ms, *position);
+                    match &event {
+                        SessionEvent::ClientPositionReported { position, .. } => {
+                            self.command_origin.client_position(tick_ms, *position);
+                        }
+                        SessionEvent::MoveToObserved {
+                            adapter_tick_ms,
+                            synthetic,
+                            ..
+                        } => {
+                            self.stop_guard.note_observed(*adapter_tick_ms, *synthetic);
+                        }
+                        _ => {}
                     }
                     self.publish_movement(event, None);
                 }
@@ -760,6 +779,9 @@ impl Runtime {
             self.world.set_phase(SessionPhase::Disconnected as u8);
             self.shared.set_phase(SessionPhase::Disconnected);
             self.publish_phase(SessionPhase::Disconnected, reason);
+        }
+        if state == SessionPhase::Disconnected {
+            self.stop_guard.reset();
         }
     }
 
@@ -847,6 +869,7 @@ impl Runtime {
                     WorldEvent::Removed { object_id } => self.world.door(*object_id),
                     _ => None,
                 };
+                let party_revision_before = self.world.party_revision;
                 let applied = self.world.apply(event, tick_ms());
                 if self.world.entered_world
                     && (applied.entered_world
@@ -860,8 +883,12 @@ impl Runtime {
                     });
                     self.command_origin = CommandOrigin::default();
                     self.command_origin.server_position(adapter_tick_ms);
+                    self.stop_guard.reset();
                 } else if own_position {
                     self.command_origin.server_position(adapter_tick_ms);
+                }
+                if applied.left_world || !self.world.entered_world {
+                    self.stop_guard.reset();
                 }
                 if applied.entered_world
                     && let Some(own) = self.world.own()
@@ -912,6 +939,41 @@ impl Runtime {
                         },
                         CLIENT_FLAG_DOOR_EVENTS,
                     ),
+                    Some(WorldEvent::PartyAll { .. }) => {
+                        if self.world.party_revision != party_revision_before {
+                            self.publish_party_event(PartyChange::Snapshot)
+                        } else {
+                            0
+                        }
+                    }
+                    Some(WorldEvent::PartyAdd { .. }) => {
+                        if self.world.party_revision != party_revision_before {
+                            self.publish_party_event(PartyChange::MemberAdded)
+                        } else {
+                            0
+                        }
+                    }
+                    Some(WorldEvent::PartyMemberUpdate { .. }) => {
+                        if self.world.party_revision != party_revision_before {
+                            self.publish_party_event(PartyChange::MemberUpdated)
+                        } else {
+                            0
+                        }
+                    }
+                    Some(WorldEvent::PartyDeleted { .. }) => {
+                        if self.world.party_revision != party_revision_before {
+                            self.publish_party_event(PartyChange::MemberRemoved)
+                        } else {
+                            0
+                        }
+                    }
+                    Some(WorldEvent::PartyCleared) => {
+                        if self.world.party_revision != party_revision_before {
+                            self.publish_party_event(PartyChange::Cleared)
+                        } else {
+                            0
+                        }
+                    }
                     Some(forward) => self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
                         revision: self.world.revision,
@@ -962,6 +1024,39 @@ impl Runtime {
     fn current_movement_epoch(&self) -> Option<MovementEpoch> {
         self.movement_epoch
             .filter(|epoch| epoch.matches(&self.world))
+    }
+
+    fn publish_party_event(&self, change: PartyChange) -> usize {
+        let party = self.world.party_view();
+        let member_count = party.members.len();
+        let subscribers = self.bus.publish_flagged(
+            &ControlMessage::PartyEvent {
+                session_id: self.session_id,
+                generation: self.world.generation,
+                revision: self.world.revision,
+                party_revision: party.party_revision,
+                change,
+                state: party.state,
+                leader_id: party.leader_id,
+                distribution: party.distribution,
+                own_included: party.own_included,
+                members: party.members,
+            },
+            CLIENT_FLAG_PARTY_EVENTS,
+        );
+        self.record_event(format_args!(
+            "event=party_event session={} change={} generation={} revision={} party_revision={} state={} leader={} own_included={} members={} subscribers={subscribers}",
+            self.session_id,
+            change as u8,
+            self.world.generation,
+            self.world.revision,
+            party.party_revision,
+            party.state as u8,
+            party.leader_id,
+            party.own_included,
+            member_count
+        ));
+        subscribers
     }
 
     fn publish_movement(&mut self, event: SessionEvent, subscriber: Option<u64>) {
@@ -1315,6 +1410,40 @@ impl Runtime {
                 );
                 false
             }
+            SessionRequest::QueryParty { subscriber, seq } => {
+                // Снимок группы не входит в `WorldSnapshot`: старые
+                // приложения разбирают его по прежним полям.
+                let party = self.world.party_view();
+                self.record_event(format_args!(
+                    "event=party_snapshot session={} connection={subscriber} request_seq={seq} generation={} revision={} party_revision={} state={} leader={} own_included={} members={}",
+                    self.session_id,
+                    self.world.generation,
+                    self.world.revision,
+                    party.party_revision,
+                    party.state as u8,
+                    party.leader_id,
+                    party.own_included,
+                    party.members.len()
+                ));
+                self.bus.publish_to(
+                    subscriber,
+                    seq,
+                    &ControlMessage::PartyAck {
+                        session_id: self.session_id,
+                        status: Status::Ok as u32,
+                        generation: self.world.generation,
+                        revision: self.world.revision,
+                        party_revision: party.party_revision,
+                        state: party.state,
+                        leader_id: party.leader_id,
+                        distribution: party.distribution,
+                        own_included: party.own_included,
+                        members: party.members,
+                        message: String::new(),
+                    },
+                );
+                false
+            }
             SessionRequest::QueryCharacters { reply } => {
                 let _ = reply.send(CharacterState {
                     characters: self.characters.clone(),
@@ -1383,6 +1512,18 @@ impl Runtime {
                 origin,
                 destination,
             } => self.request_move(destination, origin, subscriber, command_id),
+            Command::StopMovement {
+                generation,
+                object_id,
+                expected_move_tick_ms,
+            } => self.request_stop(
+                generation,
+                object_id,
+                expected_move_tick_ms,
+                origin,
+                subscriber,
+                command_id,
+            ),
             Command::Attack { object_id } => self.send_game(client::attack(object_id, origin, 0)),
             Command::Action {
                 object_id,
@@ -1515,8 +1656,61 @@ impl Runtime {
         if outcome.is_ok()
             && let (Some(epoch), Some(adapter_tick_ms)) = (epoch, requested_tick)
         {
+            self.stop_guard.note_requested(adapter_tick_ms);
             self.publish_movement(
                 SessionEvent::MoveToRequested {
+                    command_id,
+                    generation: epoch.generation,
+                    object_id: epoch.object_id,
+                    adapter_tick_ms,
+                },
+                Some(subscriber),
+            );
+        }
+        outcome
+    }
+
+    /// Посылает `CannotMoveAnymore` для текущего движения, если оно ещё не
+    /// заменено более поздним ручным направлением или новой командой.
+    fn request_stop(
+        &mut self,
+        generation: u32,
+        object_id: u32,
+        expected_move_tick_ms: u64,
+        position: Position,
+        subscriber: u64,
+        command_id: u32,
+    ) -> Outcome {
+        let Some(epoch) = self.current_movement_epoch() else {
+            return Outcome::error(Status::NotReady, "сессия не в игровом мире");
+        };
+        if epoch.generation != generation || epoch.object_id != object_id {
+            return Outcome::error(
+                Status::Rejected,
+                "поколение или объект не совпадают с текущим миром",
+            );
+        }
+        if expected_move_tick_ms == 0 {
+            return Outcome::error(
+                Status::InvalidRequest,
+                "нужен ненулевой expected_move_tick_ms исходного движения",
+            );
+        }
+        if let Err(message) = self
+            .stop_guard
+            .check(expected_move_tick_ms, epoch.since_tick_ms)
+        {
+            return Outcome::error(Status::Rejected, message.to_owned());
+        }
+        let heading = self.world.own().map_or(0, |actor| actor.heading);
+        let frame = client::cannot_move_anymore(position, heading);
+        let requested_tick = adapter_clock_ms();
+        let outcome = self.send_game(frame);
+        if outcome.is_ok()
+            && let Some(adapter_tick_ms) = requested_tick
+        {
+            self.publish_movement(
+                SessionEvent::StopMovementRequested {
                     command_id,
                     generation: epoch.generation,
                     object_id: epoch.object_id,

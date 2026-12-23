@@ -275,6 +275,29 @@ pub(crate) fn world_fields(event: &WorldEvent) -> String {
         }
         ItemList { items } => format!(" items={}", items.len()),
         InventoryUpdate { entries } => format!(" entries={}", entries.len()),
+        PartyAll {
+            leader_id,
+            distribution,
+            members,
+        } => format!(
+            " leader={leader_id} distribution={distribution} members={}",
+            members.len()
+        ),
+        PartyAdd {
+            member,
+            leader_hint,
+        } => match leader_hint {
+            Some(leader_id) => format!(
+                " object={} level={} leader_hint={leader_id}",
+                member.object_id, member.level
+            ),
+            None => format!(" object={} level={}", member.object_id, member.level),
+        },
+        PartyMemberUpdate { member } => {
+            format!(" object={} level={}", member.object_id, member.level)
+        }
+        PartyDeleted { object_id, .. } => format!(" object={object_id}"),
+        PartyCleared => String::new(),
         NpcDialog {
             dialog_id, actions, ..
         } => {
@@ -312,6 +335,11 @@ pub(crate) fn world_name(event: &WorldEvent) -> &'static str {
         QuestList { .. } => "QuestList",
         DoorInfo { .. } => "DoorInfo",
         DoorStatus { .. } => "DoorStatus",
+        PartyAll { .. } => "PartyAll",
+        PartyAdd { .. } => "PartyAdd",
+        PartyDeleted { .. } => "PartyDeleted",
+        PartyCleared => "PartyCleared",
+        PartyMemberUpdate { .. } => "PartyMemberUpdate",
         Interlude(_) => "Interlude",
         Moved { .. } => "Moved",
         MovedToPawn { .. } => "MovedToPawn",
@@ -356,6 +384,13 @@ pub(crate) fn command_fields(command: &Command) -> String {
             " command=MoveToFrom origin={} requested={}",
             position(*origin),
             position(*destination)
+        ),
+        Command::StopMovement {
+            generation,
+            object_id,
+            expected_move_tick_ms,
+        } => format!(
+            " command=StopMovement generation={generation} object={object_id} expected_move_tick={expected_move_tick_ms}"
         ),
         Command::TargetSelect { object_id } => format!(" command=TargetSelect target={object_id}"),
         Command::Attack { object_id } => format!(" command=Attack target={object_id}"),
@@ -443,6 +478,35 @@ pub(crate) fn control_fields(message: &ControlMessage) -> String {
         ),
         ControlMessage::SessionEvent {
             revision,
+            event:
+                SessionEvent::StopMovementRequested {
+                    command_id,
+                    generation,
+                    object_id,
+                    adapter_tick_ms,
+                },
+            ..
+        } => format!(
+            " revision={revision} event_kind=StopMovementRequested command_id={command_id} generation={generation} object={object_id} adapter_tick={adapter_tick_ms}"
+        ),
+        ControlMessage::SessionEvent {
+            revision,
+            event:
+                SessionEvent::StopMovementObserved {
+                    generation,
+                    object_id,
+                    adapter_tick_ms,
+                    synthetic,
+                    position: observed,
+                    ..
+                },
+            ..
+        } => format!(
+            " revision={revision} event_kind=StopMovementObserved generation={generation} object={object_id} adapter_tick={adapter_tick_ms} synthetic={synthetic} position={}",
+            position(*observed)
+        ),
+        ControlMessage::SessionEvent {
+            revision,
             event: SessionEvent::World(WorldEvent::Interlude(event)),
             ..
         } => format!(
@@ -501,6 +565,40 @@ pub(crate) fn control_fields(message: &ControlMessage) -> String {
             ..
         } => format!(
             " generation={generation} revision={revision} doors_revision={doors_revision} object={object_id} door={door_id} open={open:?} present={present}"
+        ),
+        ControlMessage::QueryParty { .. } => String::new(),
+        ControlMessage::PartyAck {
+            status,
+            generation,
+            revision,
+            party_revision,
+            state,
+            leader_id,
+            distribution,
+            own_included,
+            members,
+            ..
+        } => format!(
+            " status={status} generation={generation} revision={revision} party_revision={party_revision} state={} leader={leader_id} distribution={distribution} own_included={own_included} members={}",
+            *state as u8,
+            members.len()
+        ),
+        ControlMessage::PartyEvent {
+            generation,
+            revision,
+            party_revision,
+            change,
+            state,
+            leader_id,
+            distribution,
+            own_included,
+            members,
+            ..
+        } => format!(
+            " generation={generation} revision={revision} party_revision={party_revision} change={} state={} leader={leader_id} distribution={distribution} own_included={own_included} members={}",
+            *change as u8,
+            *state as u8,
+            members.len()
         ),
         ControlMessage::Command {
             command_id,

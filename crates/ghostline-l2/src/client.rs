@@ -41,6 +41,16 @@ pub fn observed_move_to(raw: &[u8]) -> Option<(Position, Position)> {
     Some((read_position(&mut reader)?, read_position(&mut reader)?))
 }
 
+/// Исходящий `CannotMoveAnymore` (`0x36`): координаты и направление остановки.
+pub fn observed_cannot_move_anymore(raw: &[u8]) -> Option<(Position, i32)> {
+    let body = body(raw).ok()?;
+    if body.len() != 17 || body[0] != 0x36 {
+        return None;
+    }
+    let mut reader = Reader::new(&body[1..]);
+    Some((read_position(&mut reader)?, reader.i32().ok()?))
+}
+
 /// Исходящий `ValidatePosition`: координаты и направление, сообщённые клиентом.
 pub fn observed_validate_position(raw: &[u8]) -> Option<(Position, i32)> {
     let body = body(raw).ok()?;
@@ -144,6 +154,19 @@ pub fn restart() -> Result<Vec<u8>, DecodeError> {
 /// `RequestRestartPoint` (`0x6D`).
 pub fn restart_point(point: u32) -> Result<Vec<u8>, DecodeError> {
     build(0x6D, &point.to_le_bytes())
+}
+
+/// `CannotMoveAnymore` (`0x36` в Interlude, `0x47` в High Five): текущий
+/// клиент сообщает серверу координаты и направление остановки.
+///
+/// Полей движения, цели или идентификатора команды в кадре нет; сервер
+/// останавливает движение по своему состоянию. Агент собирает кадр профиля
+/// Interlude.
+pub fn cannot_move_anymore(position: Position, heading: i32) -> Result<Vec<u8>, DecodeError> {
+    let mut body = Vec::with_capacity(16);
+    put_position(&mut body, position);
+    body.extend_from_slice(&heading.to_le_bytes());
+    build(0x36, &body)
 }
 
 /// `ValidatePosition` (`0x48`): подтверждение позиции после движения.
@@ -307,6 +330,17 @@ mod tests {
             hex(&frame[3..]),
             "b06e0000bd2a00005defffffa86e0000a82a000077efffff01000000"
         );
+    }
+
+    #[test]
+    fn cannot_move_anymore_uses_interlude_opcode_and_four_fields() {
+        let frame = cannot_move_anymore(Position::new(1, -2, 3), 0x1234).unwrap();
+        assert_eq!(hex(&frame), "13003601000000feffffff0300000034120000");
+        assert_eq!(
+            observed_cannot_move_anymore(&frame),
+            Some((Position::new(1, -2, 3), 0x1234))
+        );
+        assert!(observed_cannot_move_anymore(&frame[..frame.len() - 1]).is_none());
     }
 
     #[test]

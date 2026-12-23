@@ -101,6 +101,28 @@ pub struct Actor {
     pub max_hp: u32,
     pub mp: u32,
     pub max_mp: u32,
+    /// Текущий запас CP; `None` — значение ещё не подтверждено сервером.
+    pub cp: Option<u32>,
+    /// Максимальный запас CP; `None` — значение ещё не подтверждено сервером.
+    pub max_cp: Option<u32>,
+    /// Активный идентификатор класса из хвоста `CharInfo`/`UserInfo`.
+    ///
+    /// `None` означает отсутствие подтверждённого значения; `Some(0)` —
+    /// подтверждённый Human Fighter.
+    pub class_id: Option<u32>,
+    /// Номер появления записи объекта в текущем поколении мира.
+    ///
+    /// Назначается агентом при первом появлении объекта и меняется только
+    /// после удаления и повторного появления того же `object_id` (или смены
+    /// поколения). `0` — значение не заполнено (например, вне агента).
+    pub incarnation: u32,
+    /// Ревизия подтверждённой позиции объекта в текущем поколении мира.
+    ///
+    /// Растёт только при обновлении позиции или направления этого объекта
+    /// серверным событием. `0` — значение не заполнено.
+    pub position_revision: u32,
+    /// Время агента в миллисекундах, когда позиция объекта была подтверждена.
+    pub position_tick_ms: u64,
     pub pvp_flag: u8,
     pub karma: i32,
     pub dead: bool,
@@ -128,6 +150,12 @@ impl Actor {
             max_hp: 0,
             mp: 0,
             max_mp: 0,
+            cp: None,
+            max_cp: None,
+            class_id: None,
+            incarnation: 0,
+            position_revision: 0,
+            position_tick_ms: 0,
             pvp_flag: 0,
             karma: 0,
             dead: false,
@@ -182,6 +210,30 @@ pub struct Door {
     pub object_id: u32,
     pub door_id: u32,
     pub open: Option<bool>,
+}
+
+/// Участник игровой группы из пакетов `PartySmallWindow*`.
+///
+/// Значения CP/HP/MP и класс приходят в кадре группы; синтезированная
+/// агентом запись собственного персонажа заполняет только известные из
+/// `UserInfo` поля, а остальные оставляет нулевыми.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PartyMember {
+    pub object_id: u32,
+    pub name: String,
+    /// `None` — значение неизвестно (возможно только у синтезированной
+    /// собственной записи, пока оно не пришло в кадре или `StatusUpdate`).
+    pub cp: Option<u32>,
+    /// `None` — значение неизвестно.
+    pub max_cp: Option<u32>,
+    pub hp: u32,
+    pub max_hp: u32,
+    pub mp: u32,
+    pub max_mp: u32,
+    pub level: u32,
+    /// `None` — активный класс ещё не подтверждён; `Some(0)` — подтверждённый
+    /// Human Fighter.
+    pub class_id: Option<u32>,
 }
 
 /// Изменение одной ячейки инвентаря.

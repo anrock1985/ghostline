@@ -169,6 +169,32 @@ mod tests {
         );
         assert!(flagged.try_recv().is_ok());
         assert!(plain.try_recv().is_err());
+
+        // События группы также доставляются только подписчикам с флагом.
+        let party = ControlMessage::PartyEvent {
+            session_id: 1,
+            generation: 1,
+            revision: 3,
+            party_revision: 1,
+            change: ghostline_proto::control::PartyChange::Cleared,
+            state: ghostline_proto::control::PartyState::None,
+            leader_id: 0,
+            distribution: 0,
+            own_included: false,
+            members: Vec::new(),
+        };
+        assert_eq!(
+            bus.publish_flagged(&party, ghostline_proto::control::CLIENT_FLAG_PARTY_EVENTS,),
+            0
+        );
+        assert!(flagged.try_recv().is_err());
+        let (party_id, party_sub) = bus.subscribe();
+        bus.set_flags(party_id, ghostline_proto::control::CLIENT_FLAG_PARTY_EVENTS);
+        assert_eq!(
+            bus.publish_flagged(&party, ghostline_proto::control::CLIENT_FLAG_PARTY_EVENTS,),
+            1
+        );
+        assert!(party_sub.try_recv().is_ok());
     }
 
     #[test]

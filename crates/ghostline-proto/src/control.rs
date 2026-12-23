@@ -16,7 +16,7 @@ use ghostline_l2::interlude_events::{
 };
 use ghostline_l2::{
     Actor, ActorKind, AttackHit, CharTemplate, Door, InventoryChange, InventoryEntry, Item,
-    Position, ServerInfo, SummonKind, WorldEvent,
+    PartyMember, Position, ServerInfo, SummonKind, WorldEvent,
 };
 use std::fmt;
 
@@ -47,6 +47,16 @@ pub const AGENT_CAP_DOORS: u32 = 0x0400;
 pub const AGENT_CAP_DOORS_REVISION: u32 = 0x0800;
 /// Расширение `Actor` полем `summon_kind` по флагу `CLIENT_FLAG_SUMMON_KIND`.
 pub const AGENT_CAP_SUMMON_KIND: u32 = 0x1000;
+/// Снимок игровой группы (`QueryParty`) и события `PartyEvent`.
+pub const AGENT_CAP_PARTY: u32 = 0x2000;
+/// Расширение `Actor` и `PartyMember` полями CP/max CP/класса с признаком
+/// наличия по флагу `CLIENT_FLAG_ACTOR_CP_CLASS`.
+pub const AGENT_CAP_ACTOR_CP_CLASS: u32 = 0x4000;
+/// Расширение `Actor` метаданными появления и подтверждённой позиции по
+/// флагу `CLIENT_FLAG_ACTOR_POSITION`.
+pub const AGENT_CAP_ACTOR_POSITION: u32 = 0x8000;
+/// Команда `StopMovement` и события её запроса и исходящего кадра.
+pub const AGENT_CAP_STOP_MOVEMENT: u32 = 0x10000;
 
 /// Бит `client_flags` в `Hello`: приложение принимает `DoorEvent`.
 ///
@@ -57,6 +67,14 @@ pub const CLIENT_FLAG_DOOR_EVENTS: u32 = 0x0001;
 pub const CLIENT_FLAG_DOORS_REVISION: u32 = 0x0002;
 /// Бит `client_flags` в `Hello`: расширенный `Actor` с полем `summon_kind`.
 pub const CLIENT_FLAG_SUMMON_KIND: u32 = 0x0004;
+/// Бит `client_flags` в `Hello`: приложение принимает `PartyEvent`.
+pub const CLIENT_FLAG_PARTY_EVENTS: u32 = 0x0008;
+/// Бит `client_flags` в `Hello`: расширенные `Actor` и `PartyMember` с полями
+/// CP/max CP/активного класса и признаком их наличия.
+pub const CLIENT_FLAG_ACTOR_CP_CLASS: u32 = 0x0010;
+/// Бит `client_flags` в `Hello`: расширенный `Actor` с `incarnation`,
+/// `position_revision` и `position_tick_ms`.
+pub const CLIENT_FLAG_ACTOR_POSITION: u32 = 0x0020;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +153,60 @@ impl Status {
     }
 }
 
+/// Состояние состава игровой группы.
+///
+/// `Unknown` означает, что сервер ещё не присылал данных группы в этом
+/// игровом поколении; это не то же самое, что подтверждённое отсутствие
+/// группы (`None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PartyState {
+    #[default]
+    Unknown = 0,
+    None = 1,
+    Active = 2,
+}
+
+impl PartyState {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::None),
+            2 => Some(Self::Active),
+            _ => None,
+        }
+    }
+}
+
+/// Вид изменения состава группы для `PartyEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PartyChange {
+    /// Полный снимок (`0x4E`).
+    Snapshot = 0,
+    /// Участник добавлен или обновлён (`0x4F`).
+    MemberAdded = 1,
+    /// Характеристики участника обновлены (`0x52`).
+    MemberUpdated = 2,
+    /// Участник удалён (`0x51`), в том числе собственный персонаж.
+    MemberRemoved = 3,
+    /// Группа очищена или распущена (`0x50`).
+    Cleared = 4,
+}
+
+impl PartyChange {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Snapshot),
+            1 => Some(Self::MemberAdded),
+            2 => Some(Self::MemberUpdated),
+            3 => Some(Self::MemberRemoved),
+            4 => Some(Self::Cleared),
+            _ => None,
+        }
+    }
+}
+
 /// Вид управляющего кадра.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -169,6 +241,11 @@ pub enum ControlKind {
     DoorsAck = 0x0057,
     /// Изменение двери; приходит только по запросу `CLIENT_FLAG_DOOR_EVENTS`.
     DoorEvent = 0x0058,
+    /// Снимок состава игровой группы.
+    QueryParty = 0x0059,
+    PartyAck = 0x005A,
+    /// Изменение состава группы; приходит только по флагу `CLIENT_FLAG_PARTY_EVENTS`.
+    PartyEvent = 0x005B,
 }
 
 impl ControlKind {
@@ -197,6 +274,9 @@ impl ControlKind {
             0x0056 => Ok(Self::QueryDoors),
             0x0057 => Ok(Self::DoorsAck),
             0x0058 => Ok(Self::DoorEvent),
+            0x0059 => Ok(Self::QueryParty),
+            0x005A => Ok(Self::PartyAck),
+            0x005B => Ok(Self::PartyEvent),
             other => Err(ControlError::UnsupportedKind(other)),
         }
     }
@@ -506,6 +586,17 @@ pub enum Command {
         origin: Position,
         destination: Position,
     },
+    /// Досрочная остановка текущего движения собственного персонажа.
+    ///
+    /// `expected_move_tick_ms` — отметка адаптера исходного движения из
+    /// `MoveToRequested` или `MoveToObserved`. Если после неё уже наблюдалось
+    /// более позднее ручное направление или новая команда движения, агент
+    /// отказывает, чтобы не прервать более позднее действие.
+    StopMovement {
+        generation: u32,
+        object_id: u32,
+        expected_move_tick_ms: u64,
+    },
 }
 
 /// Событие сессии или мира.
@@ -534,6 +625,22 @@ pub enum SessionEvent {
         generation: u32,
         object_id: u32,
         adapter_tick_ms: u64,
+        position: Position,
+        heading: i32,
+    },
+    /// `StopMovement` принят агентом и передан клиенту; исхода у сервера нет.
+    StopMovementRequested {
+        command_id: u32,
+        generation: u32,
+        object_id: u32,
+        adapter_tick_ms: u64,
+    },
+    /// Наблюдаемый исходящий `CannotMoveAnymore` собственного клиента.
+    StopMovementObserved {
+        generation: u32,
+        object_id: u32,
+        adapter_tick_ms: u64,
+        synthetic: bool,
         position: Position,
         heading: i32,
     },
@@ -818,6 +925,48 @@ pub enum ControlMessage {
         present: bool,
         doors_revision: u32,
     },
+    /// Запрос состава игровой группы сессии.
+    ///
+    /// Состав группы не входит в `WorldSnapshot`: старые приложения
+    /// разбирают снимок по прежним полям.
+    QueryParty {
+        session_id: u32,
+    },
+    /// Снимок состава игровой группы.
+    ///
+    /// `state = Unknown` при `status = OK` означает, что сервер ещё не
+    /// присылал данных группы; `state = None` — подтверждённое отсутствие
+    /// группы. `members` отсортированы по `object_id`, собственный персонаж
+    /// при известности входит в список.
+    PartyAck {
+        session_id: u32,
+        status: u32,
+        generation: u32,
+        revision: u32,
+        party_revision: u32,
+        state: PartyState,
+        leader_id: u32,
+        distribution: u32,
+        own_included: bool,
+        members: Vec<PartyMember>,
+        message: String,
+    },
+    /// Изменение состава игровой группы.
+    ///
+    /// Несёт полный снимок после изменения и доставляется только
+    /// соединениям с [`CLIENT_FLAG_PARTY_EVENTS`].
+    PartyEvent {
+        session_id: u32,
+        generation: u32,
+        revision: u32,
+        party_revision: u32,
+        change: PartyChange,
+        state: PartyState,
+        leader_id: u32,
+        distribution: u32,
+        own_included: bool,
+        members: Vec<PartyMember>,
+    },
 }
 
 impl ControlMessage {
@@ -846,6 +995,9 @@ impl ControlMessage {
             Self::QueryDoors { .. } => ControlKind::QueryDoors,
             Self::DoorsAck { .. } => ControlKind::DoorsAck,
             Self::DoorEvent { .. } => ControlKind::DoorEvent,
+            Self::QueryParty { .. } => ControlKind::QueryParty,
+            Self::PartyAck { .. } => ControlKind::PartyAck,
+            Self::PartyEvent { .. } => ControlKind::PartyEvent,
         }
     }
 
@@ -871,7 +1023,10 @@ impl ControlMessage {
             | Self::QueryCharacters { session_id }
             | Self::QueryDoors { session_id }
             | Self::DoorsAck { session_id, .. }
-            | Self::DoorEvent { session_id, .. } => *session_id,
+            | Self::DoorEvent { session_id, .. }
+            | Self::QueryParty { session_id }
+            | Self::PartyAck { session_id, .. }
+            | Self::PartyEvent { session_id, .. } => *session_id,
             Self::Hello { .. }
             | Self::HelloAck { .. }
             | Self::Error { .. }
@@ -907,6 +1062,9 @@ impl ControlMessage {
                 status, message, ..
             }
             | Self::DoorsAck {
+                status, message, ..
+            }
+            | Self::PartyAck {
                 status, message, ..
             } => (*status, message.as_str()),
             Self::SessionEvent {
@@ -1021,6 +1179,31 @@ impl ControlMessage {
                 revision,
                 doors_revision,
                 doors,
+                message: describe(status, &message),
+            },
+            Self::PartyAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                party_revision,
+                state,
+                leader_id,
+                distribution,
+                own_included,
+                members,
+                message,
+            } => Self::PartyAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                party_revision,
+                state,
+                leader_id,
+                distribution,
+                own_included,
+                members,
                 message: describe(status, &message),
             },
             Self::SessionEvent {
@@ -1274,6 +1457,55 @@ impl ControlMessage {
                     writer.u32(*doors_revision);
                 }
             }
+            Self::QueryParty { session_id } => writer.u32(*session_id),
+            Self::PartyAck {
+                session_id,
+                status,
+                generation,
+                revision,
+                party_revision,
+                state,
+                leader_id,
+                distribution,
+                own_included,
+                members,
+                message,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*status);
+                writer.u32(*generation);
+                writer.u32(*revision);
+                writer.u32(*party_revision);
+                writer.u8(*state as u8);
+                writer.u32(*leader_id);
+                writer.u32(*distribution);
+                writer.bool(*own_included);
+                writer.party_members(members)?;
+                writer.string(message)?;
+            }
+            Self::PartyEvent {
+                session_id,
+                generation,
+                revision,
+                party_revision,
+                change,
+                state,
+                leader_id,
+                distribution,
+                own_included,
+                members,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*generation);
+                writer.u32(*revision);
+                writer.u32(*party_revision);
+                writer.u8(*change as u8);
+                writer.u8(*state as u8);
+                writer.u32(*leader_id);
+                writer.u32(*distribution);
+                writer.bool(*own_included);
+                writer.party_members(members)?;
+            }
         }
         Ok(writer.bytes)
     }
@@ -1471,6 +1703,65 @@ impl ControlMessage {
                     open,
                     present,
                     doors_revision,
+                }
+            }
+            ControlKind::QueryParty => Self::QueryParty {
+                session_id: reader.u32()?,
+            },
+            ControlKind::PartyAck => {
+                let session_id = reader.u32()?;
+                let status = reader.u32()?;
+                let generation = reader.u32()?;
+                let revision = reader.u32()?;
+                let party_revision = reader.u32()?;
+                let state = PartyState::from_u8(reader.u8()?).ok_or_else(|| {
+                    ControlError::InvalidPayload("неизвестное состояние группы".to_owned())
+                })?;
+                let leader_id = reader.u32()?;
+                let distribution = reader.u32()?;
+                let own_included = reader.bool()?;
+                let members = reader.party_members()?;
+                let message = reader.string()?;
+                Self::PartyAck {
+                    session_id,
+                    status,
+                    generation,
+                    revision,
+                    party_revision,
+                    state,
+                    leader_id,
+                    distribution,
+                    own_included,
+                    members,
+                    message,
+                }
+            }
+            ControlKind::PartyEvent => {
+                let session_id = reader.u32()?;
+                let generation = reader.u32()?;
+                let revision = reader.u32()?;
+                let party_revision = reader.u32()?;
+                let change = PartyChange::from_u8(reader.u8()?).ok_or_else(|| {
+                    ControlError::InvalidPayload("неизвестный вид изменения группы".to_owned())
+                })?;
+                let state = PartyState::from_u8(reader.u8()?).ok_or_else(|| {
+                    ControlError::InvalidPayload("неизвестное состояние группы".to_owned())
+                })?;
+                let leader_id = reader.u32()?;
+                let distribution = reader.u32()?;
+                let own_included = reader.bool()?;
+                let members = reader.party_members()?;
+                Self::PartyEvent {
+                    session_id,
+                    generation,
+                    revision,
+                    party_revision,
+                    change,
+                    state,
+                    leader_id,
+                    distribution,
+                    own_included,
+                    members,
                 }
             }
         };
@@ -1712,6 +2003,16 @@ impl Writer {
                 self.position(*origin);
                 self.position(*destination);
             }
+            Command::StopMovement {
+                generation,
+                object_id,
+                expected_move_tick_ms,
+            } => {
+                self.u16(25);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*expected_move_tick_ms);
+            }
         }
         Ok(())
     }
@@ -1736,6 +2037,26 @@ impl Writer {
         if self.client_flags & CLIENT_FLAG_SUMMON_KIND != 0 {
             self.u8(actor.summon_kind as u8);
         }
+        if self.client_flags & CLIENT_FLAG_ACTOR_CP_CLASS != 0 {
+            let presence = u8::from(actor.cp.is_some())
+                | (u8::from(actor.max_cp.is_some()) << 1)
+                | (u8::from(actor.class_id.is_some()) << 2);
+            self.u8(presence);
+            if let Some(cp) = actor.cp {
+                self.u32(cp);
+            }
+            if let Some(max_cp) = actor.max_cp {
+                self.u32(max_cp);
+            }
+            if let Some(class_id) = actor.class_id {
+                self.u32(class_id);
+            }
+        }
+        if self.client_flags & CLIENT_FLAG_ACTOR_POSITION != 0 {
+            self.u32(actor.incarnation);
+            self.u32(actor.position_revision);
+            self.u64(actor.position_tick_ms);
+        }
         Ok(())
     }
 
@@ -1748,6 +2069,36 @@ impl Writer {
         self.bool(item.equipped);
         self.u16(item.enchant);
         self.u32(item.body_part);
+    }
+
+    fn party_member(&mut self, member: &PartyMember) -> Result<(), ControlError> {
+        self.u32(member.object_id);
+        self.string(&member.name)?;
+        self.u32(member.cp.unwrap_or(0));
+        self.u32(member.max_cp.unwrap_or(0));
+        self.u32(member.hp);
+        self.u32(member.max_hp);
+        self.u32(member.mp);
+        self.u32(member.max_mp);
+        self.u32(member.level);
+        self.u32(member.class_id.unwrap_or(0));
+        if self.client_flags & CLIENT_FLAG_ACTOR_CP_CLASS != 0 {
+            let presence = u8::from(member.cp.is_some())
+                | (u8::from(member.max_cp.is_some()) << 1)
+                | (u8::from(member.class_id.is_some()) << 2);
+            self.u8(presence);
+        }
+        Ok(())
+    }
+
+    fn party_members(&mut self, members: &[PartyMember]) -> Result<(), ControlError> {
+        self.u16(u16::try_from(members.len()).map_err(|_| {
+            ControlError::InvalidPayload("слишком много участников группы".to_owned())
+        })?);
+        for member in members {
+            self.party_member(member)?;
+        }
+        Ok(())
     }
 
     fn character_state(&mut self, state: &CharacterState) -> Result<(), ControlError> {
@@ -1820,6 +2171,34 @@ impl Writer {
                 self.u32(*generation);
                 self.u32(*object_id);
                 self.u64(*adapter_tick_ms);
+                self.position(*position);
+                self.i32(*heading);
+            }
+            SessionEvent::StopMovementRequested {
+                command_id,
+                generation,
+                object_id,
+                adapter_tick_ms,
+            } => {
+                self.u16(11);
+                self.u32(*command_id);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*adapter_tick_ms);
+            }
+            SessionEvent::StopMovementObserved {
+                generation,
+                object_id,
+                adapter_tick_ms,
+                synthetic,
+                position,
+                heading,
+            } => {
+                self.u16(12);
+                self.u32(*generation);
+                self.u32(*object_id);
+                self.u64(*adapter_tick_ms);
+                self.bool(*synthetic);
                 self.position(*position);
                 self.i32(*heading);
             }
@@ -2189,6 +2568,35 @@ impl Writer {
                 self.u32(*object_id);
                 self.u32(*door_id);
                 self.u8(door_state(Some(*open)));
+            }
+            // Как и двери, группа сообщается отдельными кадрами
+            // `PartyAck`/`PartyEvent`; ветки нужны для полноты кодека.
+            WorldEvent::PartyAll {
+                leader_id,
+                distribution,
+                members,
+            } => {
+                self.u16(37);
+                self.u32(*leader_id);
+                self.u32(*distribution);
+                self.party_members(members)?;
+            }
+            // Подсказка лидера из `0x4F` остаётся внутренним фактом модели:
+            // наружу группа публикуется отдельными кадрами, а прежний формат
+            // события мира не меняется.
+            WorldEvent::PartyAdd { member, .. } => {
+                self.u16(38);
+                self.party_member(member)?;
+            }
+            WorldEvent::PartyDeleted { object_id, name } => {
+                self.u16(39);
+                self.u32(*object_id);
+                self.string(name)?;
+            }
+            WorldEvent::PartyCleared => self.u16(40),
+            WorldEvent::PartyMemberUpdate { member } => {
+                self.u16(41);
+                self.party_member(member)?;
             }
         }
         Ok(())
@@ -2562,6 +2970,11 @@ impl<'a> Reader<'a> {
                 origin: self.position()?,
                 destination: self.position()?,
             },
+            25 => Command::StopMovement {
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                expected_move_tick_ms: self.u64()?,
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестная команда {other}"
@@ -2595,6 +3008,38 @@ impl<'a> Reader<'a> {
         } else {
             SummonKind::None
         };
+        let (cp, max_cp, class_id) = if self.client_flags & CLIENT_FLAG_ACTOR_CP_CLASS != 0 {
+            let presence = self.u8()?;
+            if presence & !0x07 != 0 {
+                return Err(ControlError::InvalidPayload(
+                    "неизвестные признаки Actor".to_owned(),
+                ));
+            }
+            let cp = if presence & 0x01 != 0 {
+                Some(self.u32()?)
+            } else {
+                None
+            };
+            let max_cp = if presence & 0x02 != 0 {
+                Some(self.u32()?)
+            } else {
+                None
+            };
+            let class_id = if presence & 0x04 != 0 {
+                Some(self.u32()?)
+            } else {
+                None
+            };
+            (cp, max_cp, class_id)
+        } else {
+            (None, None, None)
+        };
+        let (incarnation, position_revision, position_tick_ms) =
+            if self.client_flags & CLIENT_FLAG_ACTOR_POSITION != 0 {
+                (self.u32()?, self.u32()?, self.u64()?)
+            } else {
+                (0, 0, 0)
+            };
         Ok(Actor {
             object_id,
             kind,
@@ -2607,6 +3052,12 @@ impl<'a> Reader<'a> {
             max_hp,
             mp,
             max_mp,
+            cp,
+            max_cp,
+            class_id,
+            incarnation,
+            position_revision,
+            position_tick_ms,
             pvp_flag,
             karma,
             dead,
@@ -2614,6 +3065,58 @@ impl<'a> Reader<'a> {
             attackable,
             summon_kind,
         })
+    }
+
+    fn party_member(&mut self) -> Result<PartyMember, ControlError> {
+        let object_id = self.u32()?;
+        let name = self.string()?;
+        let cp = self.u32()?;
+        let max_cp = self.u32()?;
+        let hp = self.u32()?;
+        let max_hp = self.u32()?;
+        let mp = self.u32()?;
+        let max_mp = self.u32()?;
+        let level = self.u32()?;
+        let class_id = self.u32()?;
+        let presence = if self.client_flags & CLIENT_FLAG_ACTOR_CP_CLASS != 0 {
+            let presence = self.u8()?;
+            if presence & !0x07 != 0 {
+                return Err(ControlError::InvalidPayload(
+                    "неизвестные признаки участника группы".to_owned(),
+                ));
+            }
+            presence
+        } else {
+            // В прежнем формате все три поля присутствуют без признака;
+            // они считаются подтверждёнными, как и до расширения.
+            0x07
+        };
+        Ok(PartyMember {
+            object_id,
+            name,
+            cp: (presence & 0x01 != 0).then_some(cp),
+            max_cp: (presence & 0x02 != 0).then_some(max_cp),
+            hp,
+            max_hp,
+            mp,
+            max_mp,
+            level,
+            class_id: (presence & 0x04 != 0).then_some(class_id),
+        })
+    }
+
+    fn party_members(&mut self) -> Result<Vec<PartyMember>, ControlError> {
+        let count = usize::from(self.u16()?);
+        if count > 256 {
+            return Err(ControlError::InvalidPayload(format!(
+                "слишком много участников группы: {count}"
+            )));
+        }
+        let mut members = Vec::with_capacity(count);
+        for _ in 0..count {
+            members.push(self.party_member()?);
+        }
+        Ok(members)
     }
 
     fn item(&mut self) -> Result<Item, ControlError> {
@@ -2682,6 +3185,20 @@ impl<'a> Reader<'a> {
                 generation: self.u32()?,
                 object_id: self.u32()?,
                 adapter_tick_ms: self.u64()?,
+                position: self.position()?,
+                heading: self.i32()?,
+            },
+            11 => SessionEvent::StopMovementRequested {
+                command_id: self.u32()?,
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                adapter_tick_ms: self.u64()?,
+            },
+            12 => SessionEvent::StopMovementObserved {
+                generation: self.u32()?,
+                object_id: self.u32()?,
+                adapter_tick_ms: self.u64()?,
+                synthetic: self.bool()?,
                 position: self.position()?,
                 heading: self.i32()?,
             },
@@ -2980,6 +3497,23 @@ impl<'a> Reader<'a> {
                     }
                 },
             },
+            37 => WorldEvent::PartyAll {
+                leader_id: self.u32()?,
+                distribution: self.u32()?,
+                members: self.party_members()?,
+            },
+            38 => WorldEvent::PartyAdd {
+                member: self.party_member()?,
+                leader_hint: None,
+            },
+            39 => WorldEvent::PartyDeleted {
+                object_id: self.u32()?,
+                name: self.string()?,
+            },
+            40 => WorldEvent::PartyCleared,
+            41 => WorldEvent::PartyMemberUpdate {
+                member: self.party_member()?,
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие мира {other}"
@@ -3197,6 +3731,12 @@ mod tests {
             max_hp: 211,
             mp: 179,
             max_mp: 187,
+            cp: None,
+            max_cp: None,
+            class_id: None,
+            incarnation: 0,
+            position_revision: 0,
+            position_tick_ms: 0,
             pvp_flag: 0,
             karma: 0,
             dead: false,
@@ -3373,6 +3913,11 @@ mod tests {
                 origin: Position::new(1, -2, 3),
                 destination: Position::new(4, 5, -6),
             },
+            Command::StopMovement {
+                generation: 3,
+                object_id: 7,
+                expected_move_tick_ms: 0x1_0000_0002,
+            },
         ] {
             roundtrip(ControlMessage::Command {
                 session_id: 1,
@@ -3403,6 +3948,20 @@ mod tests {
                 generation: 3,
                 object_id: 7,
                 adapter_tick_ms: 0x1_0000_0002,
+                position: Position::new(3, 4, -5),
+                heading: 48157,
+            },
+            SessionEvent::StopMovementRequested {
+                command_id: 56,
+                generation: 3,
+                object_id: 7,
+                adapter_tick_ms: 0x1_0000_0003,
+            },
+            SessionEvent::StopMovementObserved {
+                generation: 3,
+                object_id: 7,
+                adapter_tick_ms: 0x1_0000_0004,
+                synthetic: true,
                 position: Position::new(3, 4, -5),
                 heading: 48157,
             },
@@ -3880,6 +4439,189 @@ mod tests {
     }
 
     #[test]
+    fn actor_cp_and_class_extension_is_gated_by_client_flag() {
+        let mut actor = sample_actor();
+        actor.cp = Some(0);
+        actor.max_cp = Some(94);
+        actor.class_id = Some(0);
+        let event = ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 44,
+            event: SessionEvent::World(WorldEvent::UserInfo {
+                actor: actor.clone(),
+            }),
+        };
+        let old = event.encode_frame(0, 1).expect("старый кадр");
+        let (_, decoded) = ControlMessage::decode_frame(&old).expect("старый декодер");
+        let ControlMessage::SessionEvent {
+            event: SessionEvent::World(WorldEvent::UserInfo { actor }),
+            ..
+        } = decoded
+        else {
+            panic!("ожидался UserInfo");
+        };
+        assert_eq!(actor.cp, None);
+        assert_eq!(actor.max_cp, None);
+        assert_eq!(actor.class_id, None);
+
+        let extended = event
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_ACTOR_CP_CLASS)
+            .expect("расширенный кадр");
+        // presence 1 байт + три значения по 4 байта.
+        assert_eq!(extended.len(), old.len() + 1 + 12);
+        let (_, decoded) =
+            ControlMessage::decode_frame_with_flags(&extended, CLIENT_FLAG_ACTOR_CP_CLASS)
+                .expect("расширенный декодер");
+        assert_eq!(decoded, event);
+
+        // Отсутствующие поля не путаются с подтверждённым нулём.
+        let mut partial = event.clone();
+        if let ControlMessage::SessionEvent {
+            event: SessionEvent::World(WorldEvent::UserInfo { actor }),
+            ..
+        } = &mut partial
+        {
+            actor.cp = Some(0);
+            actor.max_cp = None;
+            actor.class_id = Some(0);
+        }
+        let frame = partial
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_ACTOR_CP_CLASS)
+            .expect("кадр с частичными полями");
+        assert_eq!(frame.len(), extended.len() - 4);
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&frame, CLIENT_FLAG_ACTOR_CP_CLASS)
+                .expect("частичный кадр прочитан")
+                .1,
+            partial
+        );
+
+        // В конце события находятся поля Actor; байт признака — перед тремя
+        // значениями по 4 байта.
+        let mut bad = extended.clone();
+        let presence = bad.len() - 13;
+        bad[presence] = 0x80;
+        assert!(matches!(
+            ControlMessage::decode_frame_with_flags(&bad, CLIENT_FLAG_ACTOR_CP_CLASS),
+            Err(ControlError::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
+    fn actor_position_extension_is_gated_by_client_flag() {
+        let mut actor = sample_actor();
+        actor.incarnation = 5;
+        actor.position_revision = 9;
+        actor.position_tick_ms = 0x1_0000_0000;
+        let event = ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 45,
+            event: SessionEvent::World(WorldEvent::NpcInfo {
+                actor: actor.clone(),
+            }),
+        };
+        let old = event.encode_frame(0, 1).expect("старый кадр");
+        let (_, decoded) = ControlMessage::decode_frame(&old).expect("старый декодер");
+        let ControlMessage::SessionEvent {
+            event: SessionEvent::World(WorldEvent::NpcInfo { actor }),
+            ..
+        } = decoded
+        else {
+            panic!("ожидался NpcInfo");
+        };
+        assert_eq!(
+            (
+                actor.incarnation,
+                actor.position_revision,
+                actor.position_tick_ms
+            ),
+            (0, 0, 0)
+        );
+
+        let extended = event
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_ACTOR_POSITION)
+            .expect("расширенный кадр");
+        // Три поля: u32, u32, u64.
+        assert_eq!(extended.len(), old.len() + 16);
+        let (_, decoded) =
+            ControlMessage::decode_frame_with_flags(&extended, CLIENT_FLAG_ACTOR_POSITION)
+                .expect("расширенный декодер");
+        assert_eq!(decoded, event);
+
+        let snapshot = ControlMessage::WorldSnapshot {
+            session_id: 1,
+            snapshot: WorldSnapshot {
+                actors: vec![actor],
+                ..WorldSnapshot::default()
+            },
+            doors_revision: 0,
+        };
+        let frame = snapshot
+            .encode_frame_with_flags(0, 2, CLIENT_FLAG_ACTOR_POSITION)
+            .expect("расширенный снимок");
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&frame, CLIENT_FLAG_ACTOR_POSITION)
+                .expect("расширенный снимок прочитан")
+                .1,
+            snapshot
+        );
+    }
+
+    #[test]
+    fn party_member_presence_is_gated_by_client_flag() {
+        let members = vec![PartyMember {
+            object_id: 7,
+            name: "Pawn".to_owned(),
+            cp: Some(0),
+            max_cp: None,
+            hp: 30,
+            max_hp: 40,
+            mp: 50,
+            max_mp: 60,
+            level: 70,
+            class_id: Some(0),
+        }];
+        let message = ControlMessage::PartyAck {
+            session_id: 1,
+            status: 0,
+            generation: 2,
+            revision: 3,
+            party_revision: 1,
+            state: PartyState::Active,
+            leader_id: 8,
+            distribution: 0,
+            own_included: true,
+            members,
+            message: String::new(),
+        };
+        let old = message.encode_frame(0, 1).expect("прежний кадр");
+        let (_, decoded) = ControlMessage::decode_frame(&old).expect("прежний декодер");
+        let ControlMessage::PartyAck { members, .. } = decoded else {
+            panic!("ожидался PartyAck");
+        };
+        // Без флага маска неизвестна: нули трактуются как значения прежнего формата.
+        assert_eq!(members[0].cp, Some(0));
+        assert_eq!(members[0].max_cp, Some(0));
+        assert_eq!(members[0].class_id, Some(0));
+
+        let extended = message
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_ACTOR_CP_CLASS)
+            .expect("расширенный кадр");
+        assert_eq!(extended.len(), old.len() + 1);
+        let (_, decoded) =
+            ControlMessage::decode_frame_with_flags(&extended, CLIENT_FLAG_ACTOR_CP_CLASS)
+                .expect("расширенный декодер");
+        assert_eq!(decoded, message);
+
+        let mut bad = extended.clone();
+        *bad.last_mut().unwrap() = 0x08;
+        assert!(matches!(
+            ControlMessage::decode_frame_with_flags(&bad, CLIENT_FLAG_ACTOR_CP_CLASS),
+            Err(ControlError::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
     fn wrong_magic_and_truncation_are_errors() {
         let frame = ControlMessage::ListSessions
             .encode_frame(0, 1)
@@ -3917,6 +4659,154 @@ mod tests {
     }
 
     #[test]
+    fn party_snapshot_and_changes_roundtrip() {
+        let members = vec![
+            PartyMember {
+                object_id: 7,
+                name: "Pawn".to_owned(),
+                cp: Some(10),
+                max_cp: Some(20),
+                hp: 30,
+                max_hp: 40,
+                mp: 50,
+                max_mp: 60,
+                level: 70,
+                class_id: Some(80),
+            },
+            PartyMember {
+                object_id: 8,
+                name: "Other".to_owned(),
+                cp: Some(1),
+                max_cp: Some(2),
+                hp: 3,
+                max_hp: 4,
+                mp: 5,
+                max_mp: 6,
+                level: 7,
+                class_id: Some(8),
+            },
+        ];
+        roundtrip(ControlMessage::QueryParty { session_id: 1 });
+        roundtrip(ControlMessage::PartyAck {
+            session_id: 1,
+            status: Status::Ok as u32,
+            generation: 7,
+            revision: 42,
+            party_revision: 3,
+            state: PartyState::Active,
+            leader_id: 8,
+            distribution: 2,
+            own_included: true,
+            members: members.clone(),
+            message: String::new(),
+        });
+        roundtrip(ControlMessage::PartyAck {
+            session_id: 1,
+            status: Status::Ok as u32,
+            generation: 7,
+            revision: 42,
+            party_revision: 0,
+            state: PartyState::Unknown,
+            leader_id: 0,
+            distribution: 0,
+            own_included: false,
+            members: Vec::new(),
+            message: String::new(),
+        });
+        roundtrip(ControlMessage::PartyEvent {
+            session_id: 1,
+            generation: 7,
+            revision: 43,
+            party_revision: 4,
+            change: PartyChange::MemberAdded,
+            state: PartyState::Active,
+            leader_id: 8,
+            distribution: 2,
+            own_included: true,
+            members: members.clone(),
+        });
+        // Закрытый кодек мира нужен для полноты кругового обмена; агент
+        // отправляет группу отдельными кадрами `PartyAck`/`PartyEvent`.
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 44,
+            event: SessionEvent::World(WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 2,
+                members: members.clone(),
+            }),
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 45,
+            event: SessionEvent::World(WorldEvent::PartyAdd {
+                member: members[1].clone(),
+                leader_hint: None,
+            }),
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 46,
+            event: SessionEvent::World(WorldEvent::PartyMemberUpdate {
+                member: members[0].clone(),
+            }),
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 47,
+            event: SessionEvent::World(WorldEvent::PartyDeleted {
+                object_id: 8,
+                name: "Other".to_owned(),
+            }),
+        });
+        roundtrip(ControlMessage::SessionEvent {
+            session_id: 1,
+            revision: 48,
+            event: SessionEvent::World(WorldEvent::PartyCleared),
+        });
+    }
+
+    #[test]
+    fn party_frames_are_rejected_by_old_decoder_and_validate_state() {
+        let event = ControlMessage::PartyEvent {
+            session_id: 1,
+            generation: 7,
+            revision: 43,
+            party_revision: 4,
+            change: PartyChange::Cleared,
+            state: PartyState::None,
+            leader_id: 0,
+            distribution: 0,
+            own_included: false,
+            members: Vec::new(),
+        };
+        let frame = event.encode_frame(0, 1).expect("кадр группы");
+        assert_eq!(
+            ControlMessage::decode_frame(&frame)
+                .expect("новый декодер")
+                .1,
+            event
+        );
+        // `PartyEvent` не приходит соединениям без флага: это решает шина
+        // событий по `CLIENT_FLAG_PARTY_EVENTS`, а не декодер кадра.
+        assert_eq!(
+            event.kind() as u16,
+            0x005B,
+            "вид кадра расширения не пересекается с прежними"
+        );
+
+        // Недопустимое значение состояния отвергается.
+        let mut broken = frame.clone();
+        let payload_start = CONTROL_HEADER_LEN;
+        // session_id(4) generation(4) revision(4) party_revision(4) change(1)
+        broken[payload_start + 4 + 4 + 4 + 4 + 1] = 9;
+        assert!(matches!(
+            ControlMessage::decode_frame(&broken),
+            Err(ControlError::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
     fn agent_capabilities_are_distinct_bits() {
         let all = AGENT_CAP_LAUNCH
             | AGENT_CAP_LOGIN
@@ -3930,8 +4820,12 @@ mod tests {
             | AGENT_CAP_CLIENT_MOVEMENT
             | AGENT_CAP_DOORS
             | AGENT_CAP_DOORS_REVISION
-            | AGENT_CAP_SUMMON_KIND;
-        assert_eq!(all.count_ones(), 13);
+            | AGENT_CAP_SUMMON_KIND
+            | AGENT_CAP_PARTY
+            | AGENT_CAP_ACTOR_CP_CLASS
+            | AGENT_CAP_ACTOR_POSITION
+            | AGENT_CAP_STOP_MOVEMENT;
+        assert_eq!(all.count_ones(), 17);
     }
 
     #[test]

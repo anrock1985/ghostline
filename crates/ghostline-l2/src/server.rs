@@ -7,8 +7,8 @@
 use crate::interlude_events::{self, InterludeEvent};
 use crate::wire::{DecodeError, Reader, body};
 use crate::{
-    Actor, ActorKind, AttackHit, CharacterSummary, InventoryChange, InventoryEntry, Item, Position,
-    ServerInfo, SummonKind,
+    Actor, ActorKind, AttackHit, CharacterSummary, InventoryChange, InventoryEntry, Item,
+    PartyMember, Position, ServerInfo, SummonKind,
 };
 
 /// Событие авторизационного соединения.
@@ -145,6 +145,42 @@ pub enum WorldEvent {
         object_id: u32,
         door_id: u32,
         open: bool,
+    },
+    /// Полный снимок игровой группы (`0x4E`, `PartySmallWindowAll`).
+    ///
+    /// `leader_id` и `distribution` взяты из заголовка кадра. Сервер может
+    /// не включать собственного персонажа в `members`; агент дополняет его
+    /// по своей модели.
+    PartyAll {
+        leader_id: u32,
+        distribution: u32,
+        members: Vec<PartyMember>,
+    },
+    /// Участник добавлен или полностью обновлён (`0x4F`,
+    /// `PartySmallWindowAdd`).
+    ///
+    /// `leader_hint` заполняется только для подтверждённой раскладки
+    /// заголовка Interlude LS [x10]: два слова, второе равно `0`, первое
+    /// ненулевое и следует за действующим лидером. Для остальных раскладок
+    /// и значения распределения, отличного от `0`, поле равно `None`: тогда
+    /// лидера даёт только полный `0x4E`.
+    PartyAdd {
+        member: PartyMember,
+        leader_hint: Option<u32>,
+    },
+    /// Сервер сообщил об удалении участника (`0x51`,
+    /// `PartySmallWindowDelete`).
+    PartyDeleted {
+        object_id: u32,
+        name: String,
+    },
+    /// Группа распущена или очищена (`0x50`,
+    /// `PartySmallWindowDeleteAll`).
+    PartyCleared,
+    /// Частичное обновление характеристик участника (`0x52`,
+    /// `PartySmallWindowUpdate`).
+    PartyMemberUpdate {
+        member: PartyMember,
     },
     Status {
         object_id: u32,
@@ -415,6 +451,11 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             actor.position = position;
             actor.heading = heading;
             actor.name = name;
+            if let Ok((class_id, max_cp, cp)) = read_char_info_tail(&mut reader) {
+                actor.class_id = Some(class_id);
+                actor.max_cp = Some(max_cp);
+                actor.cp = Some(cp);
+            }
             Ok(WorldEvent::CharacterInfo { actor })
         }
         0x04 => {
@@ -424,6 +465,8 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             let name = reader.utf16()?;
             reader.skip(4)?; // race
             reader.skip(4)?; // sex
+            // Начальный класс не используем: при подклассе он может
+            // отличаться от активного (см. `read_char_info_tail`).
             reader.skip(4)?; // class
             let level = reader.u32()?;
             reader.skip(8)?; // exp
@@ -443,6 +486,11 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             actor.hp = hp;
             actor.max_mp = max_mp;
             actor.mp = mp;
+            if let Ok((class_id, max_cp, cp)) = read_user_info_tail(&mut reader) {
+                actor.class_id = Some(class_id);
+                actor.max_cp = Some(max_cp);
+                actor.cp = Some(cp);
+            }
             Ok(WorldEvent::UserInfo { actor })
         }
         0x16 => {
@@ -690,6 +738,54 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 open,
             })
         }
+        0x4E => {
+            let leader_id = reader.u32()?;
+            let distribution = reader.u32()?;
+            let count = reader.u32()?;
+            let members = decode_party_members(&mut reader, count)?;
+            Ok(WorldEvent::PartyAll {
+                leader_id,
+                distribution,
+                members,
+            })
+        }
+        0x4F => {
+            let (member, leader_hint) = decode_party_add(&mut reader)?;
+            Ok(WorldEvent::PartyAdd {
+                member,
+                leader_hint,
+            })
+        }
+        0x50 => {
+            if !reader.is_empty() {
+                return Err(DecodeError::new(format!(
+                    "PartySmallWindowDeleteAll: лишние {} байт",
+                    reader.remaining()
+                )));
+            }
+            Ok(WorldEvent::PartyCleared)
+        }
+        0x51 => {
+            let object_id = reader.u32()?;
+            let name = reader.utf16()?;
+            if !reader.is_empty() {
+                return Err(DecodeError::new(format!(
+                    "PartySmallWindowDelete: лишние {} байт",
+                    reader.remaining()
+                )));
+            }
+            Ok(WorldEvent::PartyDeleted { object_id, name })
+        }
+        0x52 => {
+            let member = read_party_member(&mut reader, 0)?;
+            if !reader.is_empty() {
+                return Err(DecodeError::new(format!(
+                    "PartySmallWindowUpdate: лишние {} байт",
+                    reader.remaining()
+                )));
+            }
+            Ok(WorldEvent::PartyMemberUpdate { member })
+        }
         0x64 => {
             let message_id = reader.u32()?;
             let count = reader.u32()?;
@@ -743,6 +839,222 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
             }),
         },
     }
+}
+
+/// Разбирает список участников `PartySmallWindowAll` (`0x4E`).
+///
+/// В разных сборках Interlude запись участника заканчивается двумя или
+/// тремя служебными `u32`. Вариант выбирается по точному исчерпанию кадра:
+/// неверный хвост оставляет лишние байты или требует недостающие.
+fn decode_party_members(
+    reader: &mut Reader<'_>,
+    count: u32,
+) -> Result<Vec<PartyMember>, DecodeError> {
+    let count = usize::try_from(count)
+        .map_err(|_| DecodeError::new("PartySmallWindowAll: неправдоподобное число участников"))?;
+    // Группа в Interlude не больше девяти человек; запас оставлен для
+    // нестандартных серверов, но не позволяет выделить память по мусору.
+    if count > 256 {
+        return Err(DecodeError::new(format!(
+            "PartySmallWindowAll: неправдоподобное число участников {count}"
+        )));
+    }
+    let rest = reader.rest();
+    let mut last_error = None;
+    for tail in [2_usize, 3] {
+        let mut members_reader = Reader::new(rest);
+        let mut members = Vec::with_capacity(count);
+        let mut parsed = true;
+        for _ in 0..count {
+            match read_party_member(&mut members_reader, tail) {
+                Ok(member) => members.push(member),
+                Err(error) => {
+                    last_error = Some(error);
+                    parsed = false;
+                    break;
+                }
+            }
+        }
+        if parsed && members_reader.is_empty() {
+            return Ok(members);
+        }
+        if parsed && last_error.is_none() {
+            last_error = Some(DecodeError::new(format!(
+                "PartySmallWindowAll: после участников осталось {} байт",
+                members_reader.remaining()
+            )));
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| DecodeError::new("PartySmallWindowAll: не удалось разобрать состав")))
+}
+
+/// Разбирает `PartySmallWindowAdd` (`0x4F`).
+///
+/// Заголовок перед записью участника в разных сборках содержит два или три
+/// `u32` (получатель/лидер, режим, служебное поле), а сама запись — два или
+/// три служебных `u32` в хвосте. Перебираем допустимые сочетания и принимаем
+/// только полное совпадение длины кадра. Подсказку лидера возвращаем только
+/// для подтверждённой раскладки LS [x10]: два слова заголовка, второе слово
+/// равно `0`, первое ненулевое. Для остальных вариантов её нет, потому что
+/// публичные сборки трактуют первое слово и как `leaderId`, и как `objectId`
+/// получателя.
+fn decode_party_add(reader: &mut Reader<'_>) -> Result<(PartyMember, Option<u32>), DecodeError> {
+    let rest = reader.rest();
+    // В трёхсловном заголовке третье поле — служебное (0 или 4), тогда как
+    // в двухсловном на этом месте уже начинается `object_id` участника.
+    // Поэтому сначала выбираем вероятную длину заголовка, а длину хвоста
+    // определяем по точному исчерпанию кадра. Иначе сдвиг на слово может
+    // дать внешне правдоподобную запись с испорченным именем.
+    let header_words_first = if rest.len() >= 12 {
+        let third = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+        if third == 0 || third == 4 { 3 } else { 2 }
+    } else {
+        2
+    };
+    let other_header = if header_words_first == 3 { 2 } else { 3 };
+    let mut last_error = None;
+    for header_words in [header_words_first, other_header] {
+        let leader_hint = if header_words == 2 && rest.len() >= 8 {
+            let first = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let second = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+            if first != 0 && second == 0 {
+                Some(first)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        for tail_words in [2_usize, 3] {
+            let mut add_reader = Reader::new(rest);
+            if add_reader.skip(header_words * size_of::<u32>()).is_err() {
+                last_error = Some(DecodeError::new(
+                    "PartySmallWindowAdd: заголовок короче схемы",
+                ));
+                continue;
+            }
+            let member = match read_party_member(&mut add_reader, tail_words) {
+                Ok(member) => member,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if !add_reader.is_empty() {
+                last_error = Some(DecodeError::new(format!(
+                    "PartySmallWindowAdd: после участника осталось {} байт",
+                    add_reader.remaining()
+                )));
+                continue;
+            }
+            if member.object_id == 0
+                || member.name.is_empty()
+                || member.name.chars().any(char::is_control)
+            {
+                last_error = Some(DecodeError::new(
+                    "PartySmallWindowAdd: некорректная запись участника",
+                ));
+                continue;
+            }
+            return Ok((member, leader_hint));
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| DecodeError::new("PartySmallWindowAdd: не удалось разобрать участника")))
+}
+
+/// Дочитывает хвост `CharInfo` (`0x03`) до `classID`, `maxCP`, `curCP`.
+///
+/// Раскладка сверена с живыми кадрами LS [x10]. Начальный класс после расы и
+/// пола не возвращается: в кадрах с подклассом он может отличаться от
+/// активного, а хвостовое `classID` в справочниках L2J и aCis — активный класс.
+/// Короткий или неполный кадр не считается ошибкой всего события: поля
+/// остаются `None`, а прежние поля `Actor` сохраняются.
+fn read_char_info_tail(reader: &mut Reader<'_>) -> Result<(u32, u32, u32), DecodeError> {
+    reader.skip(12)?; // race, sex, начальный class
+    reader.skip(12 * 4)?; // 12 полей paperdoll
+    reader.skip(48)?; // z(0048)
+    reader.skip(14 * 4)?; // скорости, флаги, карма и т.п.
+    reader.skip(4 * 8)?; // 4 f64
+    reader.skip(3 * 4)?; // HairStyle, HairColor, Face
+    let _title = reader.utf16()?;
+    reader.skip(5 * 4)?; // clanId, crest, ally, ally crest, siege
+    reader.skip(7)?; // флаги состояния и видимости
+    let cubics = reader.u16()?;
+    reader.skip(usize::from(cubics) * 2)?;
+    reader.skip(1)?; // findparty
+    reader.skip(4)?; // abnormal effect
+    reader.skip(1)?; // RecomLeft
+    reader.skip(2)?; // RecomHave
+    let class_id = reader.u32()?;
+    let max_cp = reader.u32()?;
+    let cp = reader.u32()?;
+    Ok((class_id, max_cp, cp))
+}
+
+/// Дочитывает хвост `UserInfo` (`0x04`) до `classId`, `maxCP`, `curCP`.
+///
+/// Начальный класс после расы и пола намеренно пропускается: при активном
+/// подклассе он может содержать базовый класс, тогда как хвостовое `classId`
+/// по справочникам Interlude является активным (`getClassId().id`). Как и для
+/// `CharInfo`, неполный кадр оставляет поля `None`, не отменяя событие.
+fn read_user_info_tail(reader: &mut Reader<'_>) -> Result<(u32, u32, u32), DecodeError> {
+    reader.skip(3 * 4)?; // SP, текущая и максимальная нагрузка
+    reader.skip(4)?; // d(d)
+    reader.skip(17 * 4)?; // 17 object ID paperdoll
+    reader.skip(17 * 4)?; // 17 item ID paperdoll
+    reader.skip(68)?; // z(0068)
+    reader.skip(20 * 4)?; // характеристики и скорости
+    reader.skip(4 * 8)?; // 4 f64
+    reader.skip(4 * 4)?; // HairStyle, HairColor, Face, AccessLvl
+    let _title = reader.utf16()?;
+    reader.skip(5 * 4)?; // clanId, crest, ally, ally crest, relation
+    reader.skip(3)?; // mountType, privateStoreType, dwarvenCraft
+    reader.skip(2 * 4)?; // PKkills, PVPkills
+    let cubics = reader.u16()?;
+    reader.skip(usize::from(cubics) * 2)?;
+    reader.skip(1)?; // findparty
+    reader.skip(4)?; // abnormal effect
+    reader.skip(1)?; // c(c)
+    reader.skip(4)?; // clan privileges
+    reader.skip(2 + 2 + 4 + 2)?; // RecomLeft, RecomHave, d(d), InventLimit
+    let class_id = reader.u32()?;
+    reader.skip(4)?; // sEff
+    let max_cp = reader.u32()?;
+    let cp = reader.u32()?;
+    Ok((class_id, max_cp, cp))
+}
+
+fn read_party_member(
+    reader: &mut Reader<'_>,
+    tail_words: usize,
+) -> Result<PartyMember, DecodeError> {
+    let object_id = reader.u32()?;
+    let name = reader.utf16()?;
+    let cp = reader.u32()?;
+    let max_cp = reader.u32()?;
+    let hp = reader.u32()?;
+    let max_hp = reader.u32()?;
+    let mp = reader.u32()?;
+    let max_mp = reader.u32()?;
+    let level = reader.u32()?;
+    let class_id = reader.u32()?;
+    if tail_words != 0 {
+        reader.skip(tail_words * size_of::<u32>())?;
+    }
+    Ok(PartyMember {
+        object_id,
+        name,
+        cp: Some(cp),
+        max_cp: Some(max_cp),
+        hp,
+        max_hp,
+        mp,
+        max_mp,
+        level,
+        class_id: Some(class_id),
+    })
 }
 
 fn read_position(reader: &mut Reader<'_>) -> Result<Position, DecodeError> {
@@ -1084,6 +1396,190 @@ mod tests {
         );
     }
 
+    fn push_party_member(body: &mut Vec<u8>, member: &PartyMember, tail: usize) {
+        body.extend_from_slice(&member.object_id.to_le_bytes());
+        crate::put_utf16(body, &member.name);
+        for value in [
+            member.cp.unwrap_or(0),
+            member.max_cp.unwrap_or(0),
+            member.hp,
+            member.max_hp,
+            member.mp,
+            member.max_mp,
+            member.level,
+            member.class_id.unwrap_or(0),
+        ] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..tail {
+            body.extend_from_slice(&0_u32.to_le_bytes());
+        }
+    }
+
+    fn sample_party_member(object_id: u32, name: &str) -> PartyMember {
+        PartyMember {
+            object_id,
+            name: name.to_owned(),
+            cp: Some(11),
+            max_cp: Some(22),
+            hp: 33,
+            max_hp: 44,
+            mp: 55,
+            max_mp: 66,
+            level: 77,
+            class_id: Some(88),
+        }
+    }
+
+    #[test]
+    fn party_snapshot_frames_accept_both_known_tail_variants() {
+        let member = sample_party_member(0x1000_2001, "Other");
+        for tail in [2_usize, 3] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0x1000_2001_u32.to_le_bytes());
+            body.extend_from_slice(&2_u32.to_le_bytes());
+            body.extend_from_slice(&1_u32.to_le_bytes());
+            push_party_member(&mut body, &member, tail);
+            let frame = crate::frame(0x4E, &body).unwrap();
+            assert_eq!(
+                decode_world(&frame).unwrap(),
+                WorldEvent::PartyAll {
+                    leader_id: 0x1000_2001,
+                    distribution: 2,
+                    members: vec![member.clone()],
+                },
+                "tail={tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn party_add_accepts_known_header_and_tail_variants() {
+        let member = sample_party_member(0x1000_2002, "Joiner");
+        for (header_words, tail) in [(2_usize, 2_usize), (2, 3), (3, 2), (3, 3)] {
+            let mut body = Vec::new();
+            let header: &[u32] = if header_words == 2 {
+                &[0x1000_2000, 1]
+            } else if tail == 2 {
+                &[0x1000_2000, 1, 0]
+            } else {
+                &[0x1000_2000, 1, 4]
+            };
+            for word in header {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+            push_party_member(&mut body, &member, tail);
+            let frame = crate::frame(0x4F, &body).unwrap();
+            assert_eq!(
+                decode_world(&frame).unwrap(),
+                WorldEvent::PartyAdd {
+                    member: member.clone(),
+                    leader_hint: None,
+                },
+                "header={header_words} tail={tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn party_add_reports_leader_hint_only_for_confirmed_header() {
+        let member = sample_party_member(0x1000_2002, "Joiner");
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1000_2000_u32.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        push_party_member(&mut body, &member, 2);
+        let frame = crate::frame(0x4F, &body).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::PartyAdd {
+                member: member.clone(),
+                leader_hint: Some(0x1000_2000),
+            }
+        );
+
+        // Второе слово, отличное от нуля, и трёхсловный заголовок не дают
+        // подсказки: для них смысл первого слова не подтверждён.
+        let mut nonzero_distribution = Vec::new();
+        nonzero_distribution.extend_from_slice(&0x1000_2000_u32.to_le_bytes());
+        nonzero_distribution.extend_from_slice(&1_u32.to_le_bytes());
+        push_party_member(&mut nonzero_distribution, &member, 2);
+        let frame = crate::frame(0x4F, &nonzero_distribution).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::PartyAdd {
+                member: member.clone(),
+                leader_hint: None,
+            }
+        );
+
+        let mut three_words = Vec::new();
+        three_words.extend_from_slice(&0x1000_2000_u32.to_le_bytes());
+        three_words.extend_from_slice(&0_u32.to_le_bytes());
+        three_words.extend_from_slice(&4_u32.to_le_bytes());
+        push_party_member(&mut three_words, &member, 2);
+        let frame = crate::frame(0x4F, &three_words).unwrap();
+        assert_eq!(
+            decode_world(&frame).unwrap(),
+            WorldEvent::PartyAdd {
+                member: member.clone(),
+                leader_hint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn party_cleared_deleted_and_update_frames() {
+        assert_eq!(
+            decode_world(&crate::frame(0x50, &[]).unwrap()).unwrap(),
+            WorldEvent::PartyCleared
+        );
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1000_2001_u32.to_le_bytes());
+        crate::put_utf16(&mut body, "Other");
+        assert_eq!(
+            decode_world(&crate::frame(0x51, &body).unwrap()).unwrap(),
+            WorldEvent::PartyDeleted {
+                object_id: 0x1000_2001,
+                name: "Other".to_owned(),
+            }
+        );
+
+        let member = sample_party_member(0x1000_2001, "Other");
+        let mut body = Vec::new();
+        push_party_member(&mut body, &member, 0);
+        assert_eq!(
+            decode_world(&crate::frame(0x52, &body).unwrap()).unwrap(),
+            WorldEvent::PartyMemberUpdate { member }
+        );
+    }
+
+    #[test]
+    fn party_frames_reject_truncated_and_ambiguous_trailing_bytes() {
+        let member = sample_party_member(0x1000_2001, "Other");
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1000_2001_u32.to_le_bytes());
+        body.extend_from_slice(&2_u32.to_le_bytes());
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        push_party_member(&mut body, &member, 3);
+        // Обрезанный хвост последнего участника.
+        assert!(decode_world(&crate::frame(0x4E, &body[..body.len() - 1]).unwrap()).is_err());
+        // Лишние байты после полного списка.
+        body.push(0);
+        assert!(decode_world(&crate::frame(0x4E, &body).unwrap()).is_err());
+
+        // Нулевой или пустой участник в 0x4F не принимается за валидный кадр.
+        let mut add = Vec::new();
+        add.extend_from_slice(&[0_u8; 8]);
+        let mut empty = sample_party_member(0, "");
+        empty.object_id = 0;
+        push_party_member(&mut add, &empty, 2);
+        assert!(decode_world(&crate::frame(0x4F, &add).unwrap()).is_err());
+
+        // В 0x50 полей быть не должно.
+        assert!(decode_world(&crate::frame(0x50, &[0]).unwrap()).is_err());
+    }
+
     #[test]
     fn npc_dialog_uses_visible_actions_without_substituting_input() {
         let html = concat!(
@@ -1150,6 +1646,144 @@ mod tests {
         assert_eq!(actor.max_mp, 187);
         assert_eq!(actor.mp, 179);
         assert_eq!(actor.position, Position::new(0x7008, 0x29f8, -0x1088));
+    }
+
+    fn user_info_payload_with_tail(
+        class_head: u32,
+        class_tail: u32,
+        max_cp: u32,
+        cp: u32,
+        tail_bytes: usize,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for value in [0x7008i32, 0x29f8, -0x1088, 0xd1eb] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&0x105f_e2c5u32.to_le_bytes());
+        crate::put_utf16(&mut payload, "Pawn");
+        for value in [2u32, 1, class_head, 9] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&0x7c10u64.to_le_bytes());
+        for value in [23u32, 23, 24, 44, 19, 37] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [211u32, 211, 187, 179, 100, 200, 300] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&40u32.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 17 * 4]);
+        payload.extend_from_slice(&[0u8; 17 * 4]);
+        payload.extend_from_slice(&[0u8; 68]);
+        payload.extend_from_slice(&[0u8; 20 * 4]);
+        payload.extend_from_slice(&[0u8; 4 * 8]);
+        payload.extend_from_slice(&[0u8; 4 * 4]);
+        crate::put_utf16(&mut payload, "");
+        payload.extend_from_slice(&[0u8; 5 * 4]);
+        payload.extend_from_slice(&[0u8; 3]);
+        payload.extend_from_slice(&[0u8; 2 * 4]);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 1 + 4 + 1 + 4 + 2 + 2 + 4 + 2]);
+        payload.extend_from_slice(&class_tail.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&max_cp.to_le_bytes());
+        payload.extend_from_slice(&cp.to_le_bytes());
+        payload.extend_from_slice(&vec![0u8; tail_bytes]);
+        payload
+    }
+
+    #[test]
+    fn user_info_tail_reads_class_and_cp_including_zero() {
+        for (class_tail, max_cp, cp, expected_class) in
+            [(38u32, 94u32, 94u32, Some(38u32)), (0, 0, 0, Some(0))]
+        {
+            // Начальный класс намеренно отличается: активным считается хвостовой.
+            let payload = user_info_payload_with_tail(110, class_tail, max_cp, cp, 42);
+            let frame = crate::frame(0x04, &payload).unwrap();
+            let WorldEvent::UserInfo { actor } = decode_world(&frame).unwrap() else {
+                panic!("ожидался UserInfo");
+            };
+            assert_eq!(actor.class_id, expected_class);
+            assert_eq!(actor.max_cp, Some(max_cp));
+            assert_eq!(actor.cp, Some(cp));
+        }
+    }
+
+    #[test]
+    fn user_info_without_full_tail_leaves_unknown_fields_none() {
+        let payload = user_info_payload_with_tail(38, 38, 94, 94, 42);
+        let cut = payload.len() - 42 - 12; // до classId
+        let frame = crate::frame(0x04, &payload[..cut]).unwrap();
+        let WorldEvent::UserInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался UserInfo");
+        };
+        assert_eq!(actor.class_id, None);
+        assert_eq!(actor.max_cp, None);
+        assert_eq!(actor.cp, None);
+        assert_eq!(actor.hp, 211);
+    }
+
+    fn char_info_payload_with_tail(
+        class_head: u32,
+        class_tail: u32,
+        max_cp: u32,
+        cp: u32,
+        tail_bytes: usize,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for value in [0x7008i32, 0x29f8, -0x1088, 0xd1eb] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&0x116a_a06du32.to_le_bytes());
+        crate::put_utf16(&mut payload, "BeTePBetePoK");
+        for value in [2u32, 1, class_head] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&[0u8; 12 * 4]);
+        payload.extend_from_slice(&[0u8; 48]);
+        payload.extend_from_slice(&[0u8; 14 * 4]);
+        payload.extend_from_slice(&[0u8; 4 * 8]);
+        payload.extend_from_slice(&[0u8; 3 * 4]);
+        crate::put_utf16(&mut payload, "");
+        payload.extend_from_slice(&[0u8; 5 * 4]);
+        payload.extend_from_slice(&[0u8; 7]);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 1 + 4 + 1 + 2]);
+        payload.extend_from_slice(&class_tail.to_le_bytes());
+        payload.extend_from_slice(&max_cp.to_le_bytes());
+        payload.extend_from_slice(&cp.to_le_bytes());
+        payload.extend_from_slice(&vec![0u8; tail_bytes]);
+        payload
+    }
+
+    #[test]
+    fn char_info_tail_uses_tail_class_and_reads_cp() {
+        for (class_tail, max_cp, cp, expected_class) in
+            [(97u32, 2667u32, 2667u32, Some(97u32)), (0, 0, 0, Some(0))]
+        {
+            let payload = char_info_payload_with_tail(110, class_tail, max_cp, cp, 45);
+            let frame = crate::frame(0x03, &payload).unwrap();
+            let WorldEvent::CharacterInfo { actor } = decode_world(&frame).unwrap() else {
+                panic!("ожидался CharacterInfo");
+            };
+            assert_eq!(actor.class_id, expected_class);
+            assert_eq!(actor.max_cp, Some(max_cp));
+            assert_eq!(actor.cp, Some(cp));
+        }
+    }
+
+    #[test]
+    fn char_info_without_full_tail_leaves_unknown_fields_none() {
+        let payload = char_info_payload_with_tail(110, 97, 2667, 2667, 45);
+        let cut = payload.len() - 45 - 12;
+        let frame = crate::frame(0x03, &payload[..cut]).unwrap();
+        let WorldEvent::CharacterInfo { actor } = decode_world(&frame).unwrap() else {
+            panic!("ожидался CharacterInfo");
+        };
+        assert_eq!(actor.class_id, None);
+        assert_eq!(actor.max_cp, None);
+        assert_eq!(actor.cp, None);
+        assert_eq!(actor.name, "BeTePBetePoK");
     }
 
     #[test]

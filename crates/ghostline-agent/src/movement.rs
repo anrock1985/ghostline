@@ -52,6 +52,61 @@ pub(crate) fn confirms_position(event: &WorldEvent, object_id: u32) -> bool {
     }
 }
 
+/// Защита от остановки более позднего действия.
+///
+/// Отметки — та же шкала адаптера, что у `MoveToRequested` и `MoveToObserved`.
+/// Перед отправкой `CannotMoveAnymore` агент сверяет переданную отметку
+/// исходного движения с последним запрошенным движением и последним
+/// наблюдённым ручным направлением (`synthetic = false`).
+#[derive(Default)]
+pub(crate) struct StopGuard {
+    last_requested_move_tick_ms: Option<u64>,
+    last_manual_move_tick_ms: Option<u64>,
+}
+
+impl StopGuard {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn note_requested(&mut self, tick_ms: u64) {
+        self.last_requested_move_tick_ms = Some(
+            self.last_requested_move_tick_ms
+                .map_or(tick_ms, |prev| prev.max(tick_ms)),
+        );
+    }
+
+    pub(crate) fn note_observed(&mut self, tick_ms: u64, synthetic: bool) {
+        if !synthetic {
+            self.last_manual_move_tick_ms = Some(
+                self.last_manual_move_tick_ms
+                    .map_or(tick_ms, |prev| prev.max(tick_ms)),
+            );
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        expected_move_tick_ms: u64,
+        since_tick_ms: u64,
+    ) -> Result<(), &'static str> {
+        if expected_move_tick_ms < since_tick_ms {
+            return Err("движение относится к состоянию до входа в мир или телепорта");
+        }
+        if let Some(tick) = self.last_requested_move_tick_ms
+            && tick > expected_move_tick_ms
+        {
+            return Err("после указанного движения запрошено более позднее движение");
+        }
+        if let Some(tick) = self.last_manual_move_tick_ms
+            && tick > expected_move_tick_ms
+        {
+            return Err("после указанного движения клиент задал более позднее ручное направление");
+        }
+        Ok(())
+    }
+}
+
 /// Адаптер и агент на Windows читают один и тот же счётчик времени от загрузки ОС.
 pub(crate) fn adapter_clock_ms() -> Option<u64> {
     #[cfg(windows)]
@@ -94,6 +149,16 @@ impl MovementEpoch {
                 synthetic,
                 destination,
                 origin,
+            });
+        }
+        if let Some((position, heading)) = client::observed_cannot_move_anymore(raw) {
+            return Some(SessionEvent::StopMovementObserved {
+                generation: self.generation,
+                object_id: self.object_id,
+                adapter_tick_ms: tick_ms,
+                synthetic,
+                position,
+                heading,
             });
         }
         if synthetic {
@@ -258,5 +323,71 @@ mod tests {
         );
         world.apply(WorldEvent::Logout, 13);
         assert!(!current.matches(&world));
+    }
+
+    #[test]
+    fn stop_guard_rejects_later_manual_or_requested_movement() {
+        let mut guard = StopGuard::default();
+        guard.note_requested(1_000);
+        guard.note_observed(1_001, true);
+        // Наблюдение собственного синтетического кадра не считается более
+        // поздним ручным направлением.
+        assert!(guard.check(1_000, 900).is_ok());
+        assert!(guard.check(1_001, 900).is_ok());
+        assert!(guard.check(999, 900).is_err());
+        assert!(guard.check(1_000, 1_001).is_err());
+        // Повторная отмена с той же отметкой допустима.
+        assert!(guard.check(1_000, 900).is_ok());
+        // Более позднее ручное направление защищает новое движение.
+        guard.note_observed(1_100, false);
+        assert!(guard.check(1_000, 900).is_err());
+        assert!(guard.check(1_100, 900).is_ok());
+        // Более поздняя команда движения также защищена.
+        guard.note_requested(1_200);
+        assert!(guard.check(1_100, 900).is_err());
+        guard.reset();
+        assert!(guard.check(1_000, 900).is_ok());
+    }
+
+    #[test]
+    fn observed_cannot_move_anymore_is_tied_to_epoch_and_synthetic_flag() {
+        let epoch = MovementEpoch {
+            generation: 3,
+            object_id: 274719429,
+            since_tick_ms: 40008156,
+        };
+        let frame = client::cannot_move_anymore(Position::new(28392, 11064, -4232), 48157).unwrap();
+        assert_eq!(
+            epoch.observe(
+                StreamKind::Game,
+                PKT_DECRYPTED | PKT_SYNTHETIC,
+                40009000,
+                &frame
+            ),
+            Some(SessionEvent::StopMovementObserved {
+                generation: 3,
+                object_id: 274719429,
+                adapter_tick_ms: 40009000,
+                synthetic: true,
+                position: Position::new(28392, 11064, -4232),
+                heading: 48157,
+            })
+        );
+        assert_eq!(
+            epoch.observe(StreamKind::Game, PKT_DECRYPTED, 40009001, &frame),
+            Some(SessionEvent::StopMovementObserved {
+                generation: 3,
+                object_id: 274719429,
+                adapter_tick_ms: 40009001,
+                synthetic: false,
+                position: Position::new(28392, 11064, -4232),
+                heading: 48157,
+            })
+        );
+        assert!(
+            epoch
+                .observe(StreamKind::Game, PKT_DECRYPTED, 40008156, &frame)
+                .is_none()
+        );
     }
 }

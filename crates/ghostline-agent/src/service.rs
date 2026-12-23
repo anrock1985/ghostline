@@ -16,9 +16,10 @@ use crate::resources::{AttemptHandle, ResourceMonitor};
 use crate::tools::Tools;
 use crate::trace::{self, Trace};
 use ghostline_proto::control::{
-    AGENT_CAP_CHARACTER_STATE, AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS,
-    AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS, AGENT_CAP_DOORS_REVISION, AGENT_CAP_LAUNCH,
-    AGENT_CAP_LOGIN, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
+    AGENT_CAP_ACTOR_CP_CLASS, AGENT_CAP_ACTOR_POSITION, AGENT_CAP_CHARACTER_STATE,
+    AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS, AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS,
+    AGENT_CAP_DOORS_REVISION, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN, AGENT_CAP_PARTY,
+    AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_STOP_MOVEMENT,
     AGENT_CAP_SUMMON_KIND, AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage,
     LaunchSettings, LoginRequest, SessionEvent, SessionSummary, Status,
 };
@@ -60,6 +61,10 @@ impl AgentConfig {
             | AGENT_CAP_DOORS
             | AGENT_CAP_DOORS_REVISION
             | AGENT_CAP_SUMMON_KIND
+            | AGENT_CAP_PARTY
+            | AGENT_CAP_ACTOR_CP_CLASS
+            | AGENT_CAP_ACTOR_POSITION
+            | AGENT_CAP_STOP_MOVEMENT
     }
 }
 
@@ -414,6 +419,40 @@ impl Agent {
         };
         if tx
             .send(SessionRequest::QueryDoors { subscriber, seq })
+            .is_err()
+        {
+            return Some(ControlMessage::Error {
+                code: Status::NotReady as u32,
+                related_seq: seq,
+                message: "поток сессии завершился".to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Ставит запрос состава игровой группы в очередь сессии.
+    ///
+    /// При отсутствии данных группы сервер отвечает `PartyAck` со
+    /// `state = Unknown`, а не пустым составом.
+    pub fn query_party(
+        &self,
+        session_id: u32,
+        subscriber: u64,
+        seq: u32,
+    ) -> Option<ControlMessage> {
+        let entry = {
+            let sessions = self.sessions.lock().expect("сессии");
+            sessions.get(&session_id).map(|entry| entry.tx.clone())
+        };
+        let Some(tx) = entry else {
+            return Some(ControlMessage::Error {
+                code: Status::UnknownSession as u32,
+                related_seq: seq,
+                message: format!("сессия {session_id} не найдена"),
+            });
+        };
+        if tx
+            .send(SessionRequest::QueryParty { subscriber, seq })
             .is_err()
         {
             return Some(ControlMessage::Error {
@@ -1139,6 +1178,9 @@ fn dispatch(
         ControlMessage::QueryDoors { session_id } => {
             return agent.query_doors(session_id, subscriber, seq);
         }
+        ControlMessage::QueryParty { session_id } => {
+            return agent.query_party(session_id, subscriber, seq);
+        }
         ControlMessage::QueryCharacters { session_id } => agent.query_characters(session_id),
         other => {
             let error = ControlMessage::Error {
@@ -1332,6 +1374,10 @@ mod tests {
                 assert_ne!(capabilities & AGENT_CAP_DOORS, 0);
                 assert_ne!(capabilities & AGENT_CAP_DOORS_REVISION, 0);
                 assert_ne!(capabilities & AGENT_CAP_SUMMON_KIND, 0);
+                assert_ne!(capabilities & AGENT_CAP_PARTY, 0);
+                assert_ne!(capabilities & AGENT_CAP_ACTOR_CP_CLASS, 0);
+                assert_ne!(capabilities & AGENT_CAP_ACTOR_POSITION, 0);
+                assert_ne!(capabilities & AGENT_CAP_STOP_MOVEMENT, 0);
             }
             other => panic!("ожидался HelloAck, получено {other:?}"),
         }

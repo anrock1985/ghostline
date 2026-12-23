@@ -4,8 +4,10 @@
 //! персонаж, где находятся объекты, что в инвентаре. Снимок мира отдаётся
 //! внешнему приложению по запросу и не требует повторного разбора пакетов.
 
-use ghostline_l2::{Actor, ActorKind, Door, InventoryChange, Item, SummonKind, WorldEvent};
-use ghostline_proto::control::{Status, WorldSnapshot};
+use ghostline_l2::{
+    Actor, ActorKind, Door, InventoryChange, Item, PartyMember, SummonKind, WorldEvent,
+};
+use ghostline_proto::control::{PartyState, Status, WorldSnapshot};
 use std::collections::BTreeMap;
 
 /// Идентификаторы атрибутов `StatusUpdate` (Interlude).
@@ -14,6 +16,19 @@ pub const ATTR_CUR_HP: u32 = 0x09;
 pub const ATTR_MAX_HP: u32 = 0x0A;
 pub const ATTR_CUR_MP: u32 = 0x0B;
 pub const ATTR_MAX_MP: u32 = 0x0C;
+pub const ATTR_CUR_CP: u32 = 0x21;
+pub const ATTR_MAX_CP: u32 = 0x22;
+
+/// Публичное состояние игровой группы на момент снимка.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PartyView {
+    pub state: PartyState,
+    pub leader_id: u32,
+    pub distribution: u32,
+    pub own_included: bool,
+    pub members: Vec<PartyMember>,
+    pub party_revision: u32,
+}
 
 /// Что дало применение события.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,6 +56,11 @@ pub struct World {
     /// удалении, изменении состояния или геометрии двери. Движение персонажей
     /// и повтор неизменного состояния её не меняют.
     pub doors_revision: u32,
+    /// Ревизия состава игровой группы в пределах текущего поколения.
+    ///
+    /// Начинается с нуля при смене поколения и растёт при изменении
+    /// состояния группы, лидера, режима распределения или состава участников.
+    pub party_revision: u32,
     pub own_id: u32,
     /// Имя выбранного персонажа: устойчивый признак, если сервер выдаёт
     /// в мире другой объектный идентификатор.
@@ -59,10 +79,60 @@ pub struct World {
     /// Состояние принадлежит только текущей сессии: при уходе из мира
     /// записи очищаются, при новом входе сервер присылает их заново.
     doors: BTreeMap<u32, Door>,
+    /// Состояние игровой группы (`Unknown` до первых кадров `0x4E`–`0x52`).
+    party_state: PartyState,
+    party_members: BTreeMap<u32, PartyMember>,
+    party_leader_id: u32,
+    party_distribution: u32,
+    /// Запрет подсказок лидера из частичного `0x4F` до следующего полного
+    /// `0x4E`. Включается после расхождения с подтверждённым лидером или
+    /// удаления лидера: частичный кадр не должен молча менять или возвращать
+    /// права.
+    party_leader_hints_blocked: bool,
+    /// ID записи собственного персонажа, синтезированной агентом, если
+    /// сервер исключил его из списка `PartySmallWindowAll`/`Add`.
+    party_synthetic_own: Option<u32>,
     pub entered_world: bool,
     pub last_event_ms: u64,
     pub forward_unknown: bool,
+    /// Следующий номер появления объекта в текущем поколении мира.
+    next_actor_incarnation: u32,
     npc_dialog: Option<(u32, Vec<String>)>,
+}
+
+/// Выдаёт следующий ненулевой номер появления объекта в поколении.
+fn next_actor_incarnation(next: &mut u32) -> u32 {
+    *next = next.wrapping_add(1);
+    if *next == 0 {
+        *next = 1;
+    }
+    *next
+}
+
+/// Назначает новую инкарнацию и обнуляет ревизию позиции.
+///
+/// `incarnation = 0` зарезервирован для незаполненного значения: так выглядит
+/// предварительная запись до первого кадра мира и объекты вне агента.
+fn assign_actor_incarnation(next: &mut u32, actor: &mut Actor) {
+    actor.incarnation = next_actor_incarnation(next);
+    actor.position_revision = 0;
+    actor.position_tick_ms = 0;
+}
+
+/// Отмечает подтверждённую сервером позицию объекта.
+///
+/// Ревизия считается внутри инкарнации: при первом появлении она равна `1`,
+/// затем растёт на каждом подтверждающем событии этого объекта. Ноль не
+/// выдаётся за ревизию, даже при переполнении счётчика.
+fn confirm_actor_position(next: &mut u32, actor: &mut Actor, tick_ms: u64) {
+    if actor.incarnation == 0 {
+        assign_actor_incarnation(next, actor);
+    }
+    actor.position_revision = actor.position_revision.wrapping_add(1);
+    if actor.position_revision == 0 {
+        actor.position_revision = 1;
+    }
+    actor.position_tick_ms = tick_ms;
 }
 
 impl World {
@@ -73,6 +143,14 @@ impl World {
     /// запись уточняется по имени, а повторный служебный кадр выбора не
     /// подменяет уже подтверждённый объект.
     pub fn set_own(&mut self, object_id: u32, name: &str) {
+        let party_before = self.party_view();
+        self.set_own_inner(object_id, name);
+        if self.party_view() != party_before {
+            self.party_revision = self.party_revision.wrapping_add(1);
+        }
+    }
+
+    fn set_own_inner(&mut self, object_id: u32, name: &str) {
         if self.entered_world && self.own_id != 0 && self.own_id != object_id {
             return;
         }
@@ -90,6 +168,7 @@ impl World {
         if actor.name.is_empty() {
             actor.name = name.to_owned();
         }
+        self.sync_party_own();
     }
 
     pub fn set_phase(&mut self, phase: u8) {
@@ -104,12 +183,119 @@ impl World {
                 self.doors.clear();
                 self.npc_dialog = None;
                 self.entered_world = false;
+                self.next_actor_incarnation = 0;
             }
             self.phase = phase;
             self.generation = self.generation.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
-            // Каждое поколение начинает набор дверей заново.
+            // Каждое поколение начинает набор дверей и группу заново.
             self.doors_revision = 0;
+            self.reset_party();
+        }
+    }
+
+    fn reset_party(&mut self) {
+        self.party_state = PartyState::Unknown;
+        self.party_members.clear();
+        self.party_leader_id = 0;
+        self.party_distribution = 0;
+        self.party_leader_hints_blocked = false;
+        self.party_synthetic_own = None;
+        self.party_revision = 0;
+    }
+
+    fn clear_party(&mut self, state: PartyState) {
+        self.party_state = state;
+        self.party_members.clear();
+        self.party_leader_id = 0;
+        self.party_distribution = 0;
+        self.party_leader_hints_blocked = false;
+        self.party_synthetic_own = None;
+    }
+
+    fn is_own_party_member(&self, member: &PartyMember) -> bool {
+        (self.own_id != 0 && member.object_id == self.own_id)
+            || (!self.own_name.is_empty()
+                && !member.name.is_empty()
+                && member.name.eq_ignore_ascii_case(&self.own_name))
+    }
+
+    fn own_party_member(&self) -> Option<PartyMember> {
+        if self.own_id == 0 {
+            return None;
+        }
+        let actor = self.actors.get(&self.own_id);
+        let name = actor
+            .map(|actor| actor.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.own_name.clone());
+        Some(PartyMember {
+            object_id: self.own_id,
+            name,
+            cp: actor.and_then(|actor| actor.cp),
+            max_cp: actor.and_then(|actor| actor.max_cp),
+            hp: actor.map_or(0, |actor| actor.hp),
+            max_hp: actor.map_or(0, |actor| actor.max_hp),
+            mp: actor.map_or(0, |actor| actor.mp),
+            max_mp: actor.map_or(0, |actor| actor.max_mp),
+            level: actor.map_or(0, |actor| u32::from(actor.level)),
+            class_id: actor.and_then(|actor| actor.class_id),
+        })
+    }
+
+    /// Пересобирает синтезированную запись собственного персонажа.
+    ///
+    /// Некоторые серверы исключают получателя из `0x4E`/`0x4F`; без этой
+    /// записи состав группы казался бы неполным. Запись из серверного кадра
+    /// всегда приоритетнее и не подменяется.
+    fn sync_party_own(&mut self) {
+        if self.party_state != PartyState::Active {
+            return;
+        }
+        if let Some(id) = self.party_synthetic_own.take() {
+            self.party_members.remove(&id);
+        }
+        if self
+            .party_members
+            .values()
+            .any(|member| self.is_own_party_member(member))
+        {
+            return;
+        }
+        if let Some(member) = self.own_party_member() {
+            let id = member.object_id;
+            self.party_members.insert(id, member);
+            self.party_synthetic_own = Some(id);
+        }
+    }
+
+    fn upsert_party_member(&mut self, member: &PartyMember) {
+        let is_own = self.is_own_party_member(member);
+        if is_own {
+            if let Some(id) = self.party_synthetic_own.take()
+                && id != member.object_id
+            {
+                self.party_members.remove(&id);
+            }
+        }
+        self.party_members.insert(member.object_id, member.clone());
+        self.sync_party_own();
+    }
+
+    /// Публичное состояние группы в устойчивом порядке `object_id`.
+    pub fn party_view(&self) -> PartyView {
+        let members: Vec<PartyMember> = self.party_members.values().cloned().collect();
+        let own_included = self.party_state == PartyState::Active
+            && members
+                .iter()
+                .any(|member| self.is_own_party_member(member));
+        PartyView {
+            state: self.party_state,
+            leader_id: self.party_leader_id,
+            distribution: self.party_distribution,
+            own_included,
+            members,
+            party_revision: self.party_revision,
         }
     }
 
@@ -175,24 +361,29 @@ impl World {
     /// Применяет событие и решает, что отдать внешнему приложению.
     pub fn apply(&mut self, event: WorldEvent, tick_ms: u64) -> Applied {
         let mut applied = Applied::default();
+        let party_generation = self.generation;
+        let party_before = self.party_view();
         self.last_event_ms = tick_ms;
         self.revision = self.revision.wrapping_add(1);
         match &event {
             WorldEvent::CharacterSelected { name, object_id } => {
                 // Сервер подтвердил выбор персонажа до загрузки мира: имя и
                 // идентификатор позволяют сразу связать события с «своим».
-                self.set_own(*object_id, name);
+                self.set_own_inner(*object_id, name);
             }
             WorldEvent::CharacterInfo { actor } => {
                 let is_own = self.is_own_identity(actor.object_id, &actor.name);
                 if is_own {
                     self.adopt_own(actor);
                 }
-                self.upsert_actor(actor.clone());
-                if is_own && !self.entered_world {
-                    self.entered_world = true;
-                    self.set_phase(3);
-                    applied.entered_world = true;
+                self.upsert_actor(actor.clone(), tick_ms);
+                if is_own {
+                    self.sync_party_own();
+                    if !self.entered_world {
+                        self.entered_world = true;
+                        self.set_phase(3);
+                        applied.entered_world = true;
+                    }
                 }
             }
             WorldEvent::UserInfo { actor } => {
@@ -202,23 +393,24 @@ impl World {
                 let is_own = self.own_id == 0 || self.is_own_identity(actor.object_id, &actor.name);
                 if is_own {
                     self.adopt_own(actor);
-                    self.upsert_actor(actor.clone());
+                    self.upsert_actor(actor.clone(), tick_ms);
+                    self.sync_party_own();
                     if !self.entered_world {
                         self.entered_world = true;
                         self.set_phase(3);
                         applied.entered_world = true;
                     }
                 } else {
-                    self.upsert_actor(actor.clone());
+                    self.upsert_actor(actor.clone(), tick_ms);
                 }
             }
             WorldEvent::NpcInfo { actor } => {
-                self.upsert_actor(actor.clone());
+                self.upsert_actor(actor.clone(), tick_ms);
             }
             WorldEvent::ItemAppeared { actor, .. } => {
                 // Предмет на земле виден как объект мира; инвентарь ведётся
                 // отдельно через `ItemList` и `InventoryUpdate`.
-                self.upsert_actor(actor.clone());
+                self.upsert_actor(actor.clone(), tick_ms);
             }
             WorldEvent::NpcDialog { actions, .. } if self.entered_world => {
                 self.npc_dialog = Some((self.revision, actions.clone()));
@@ -239,6 +431,7 @@ impl World {
                 if let Some(actor) = self.actors.get_mut(object_id) {
                     actor.position = *position;
                     actor.heading = *heading;
+                    confirm_actor_position(&mut self.next_actor_incarnation, actor, tick_ms);
                 }
             }
             WorldEvent::Teleported {
@@ -247,6 +440,7 @@ impl World {
             } => {
                 if let Some(actor) = self.actors.get_mut(object_id) {
                     actor.position = *position;
+                    confirm_actor_position(&mut self.next_actor_incarnation, actor, tick_ms);
                 }
             }
             WorldEvent::Removed { object_id } => {
@@ -325,6 +519,90 @@ impl World {
                     self.doors_revision = self.doors_revision.wrapping_add(1);
                 }
             }
+            WorldEvent::PartyAll {
+                leader_id,
+                distribution,
+                members,
+            } => {
+                self.party_state = PartyState::Active;
+                self.party_leader_id = *leader_id;
+                self.party_distribution = *distribution;
+                self.party_leader_hints_blocked = false;
+                self.party_members.clear();
+                for member in members {
+                    self.party_members.insert(member.object_id, member.clone());
+                }
+                self.party_synthetic_own = None;
+                self.sync_party_own();
+            }
+            WorldEvent::PartyAdd {
+                member,
+                leader_hint,
+            } => {
+                self.party_state = PartyState::Active;
+                // Полный `0x4E` всегда приоритетнее. Подсказка `0x4F`
+                // подтверждена только для распределения `0`; при
+                // расхождении с уже известным лидером частичный кадр не
+                // меняет роль, а сбрасывает её и блокирует дальнейшие
+                // подсказки до полного снимка.
+                if let Some(leader_id) = *leader_hint
+                    && !self.party_leader_hints_blocked
+                {
+                    if self.party_distribution != 0 {
+                        // Подсказка приходит только при втором слове `0`,
+                        // значит подтверждённый ранее режим противоречит
+                        // частичному кадру: лидера не меняем, а снимаем до
+                        // полного снимка.
+                        self.party_leader_id = 0;
+                        self.party_leader_hints_blocked = true;
+                    } else if self.party_leader_id == 0 {
+                        self.party_leader_id = leader_id;
+                    } else if self.party_leader_id != leader_id {
+                        self.party_leader_id = 0;
+                        self.party_leader_hints_blocked = true;
+                    }
+                }
+                self.upsert_party_member(member);
+            }
+            WorldEvent::PartyMemberUpdate { member } => {
+                // Частичное обновление не создаёт группу из неизвестности.
+                if self.party_state == PartyState::Active {
+                    self.upsert_party_member(member);
+                }
+            }
+            WorldEvent::PartyDeleted { object_id, name } => {
+                let own = (self.own_id != 0 && *object_id == self.own_id)
+                    || (!self.own_name.is_empty()
+                        && !name.is_empty()
+                        && name.eq_ignore_ascii_case(&self.own_name));
+                if own {
+                    self.clear_party(PartyState::None);
+                } else if self.party_state == PartyState::Active {
+                    let removed = if self.party_members.remove(object_id).is_some() {
+                        Some(*object_id)
+                    } else {
+                        self.party_members
+                            .iter()
+                            .find(|(_, member)| {
+                                !name.is_empty() && member.name.eq_ignore_ascii_case(name)
+                            })
+                            .map(|(id, _)| *id)
+                    };
+                    if let Some(id) = removed {
+                        if self.party_leader_id == id {
+                            // Прежний лидер покинул группу; нового не угадываем
+                            // до следующего полного снимка `0x4E`.
+                            self.party_leader_id = 0;
+                            self.party_leader_hints_blocked = true;
+                        }
+                        self.party_members.remove(&id);
+                    }
+                    self.sync_party_own();
+                }
+            }
+            WorldEvent::PartyCleared => {
+                self.clear_party(PartyState::None);
+            }
             WorldEvent::Status {
                 object_id,
                 attributes,
@@ -336,10 +614,15 @@ impl World {
                             ATTR_CUR_HP => actor.hp = *value,
                             ATTR_MAX_MP => actor.max_mp = *value,
                             ATTR_CUR_MP => actor.mp = *value,
+                            ATTR_CUR_CP => actor.cp = Some(*value),
+                            ATTR_MAX_CP => actor.max_cp = Some(*value),
                             ATTR_LEVEL => actor.level = u16::try_from(*value).unwrap_or(u16::MAX),
                             _ => {}
                         }
                     }
+                }
+                if *object_id == self.own_id {
+                    self.sync_party_own();
                 }
             }
             WorldEvent::Die { object_id } => {
@@ -411,11 +694,15 @@ impl World {
             }
             _ => {}
         }
+        if self.generation == party_generation && self.party_view() != party_before {
+            self.party_revision = self.party_revision.wrapping_add(1);
+        }
         applied.forward = Some(event);
         applied
     }
 
-    fn upsert_actor(&mut self, actor: Actor) {
+    fn upsert_actor(&mut self, actor: Actor, tick_ms: u64) {
+        let mut next = self.next_actor_incarnation;
         match self.actors.get_mut(&actor.object_id) {
             Some(existing) => {
                 // Новый кадр содержит только часть полей (например, `NpcInfo`
@@ -444,6 +731,18 @@ impl World {
                 if actor.mp != 0 {
                     existing.mp = actor.mp;
                 }
+                // `None` означает отсутствие подтверждённого значения в этом
+                // кадре и не затирает прежнее. `Some(0)` — действительный ноль
+                // (например, нулевые CP или Human Fighter).
+                if actor.cp.is_some() {
+                    existing.cp = actor.cp;
+                }
+                if actor.max_cp.is_some() {
+                    existing.max_cp = actor.max_cp;
+                }
+                if actor.class_id.is_some() {
+                    existing.class_id = actor.class_id;
+                }
                 existing.pvp_flag = actor.pvp_flag;
                 existing.karma = actor.karma;
                 existing.dead = actor.dead;
@@ -453,6 +752,10 @@ impl World {
                 if actor.summon_kind != SummonKind::Unavailable {
                     existing.summon_kind = actor.summon_kind;
                 }
+                // Появление и полное обновление содержит подтверждённую
+                // позицию; предварительная запись из выбора персонажа до
+                // первого кадра мира (`incarnation = 0`) становится реальной.
+                confirm_actor_position(&mut next, existing, tick_ms);
                 // Режим бега сохраняем: кадры появления его пока не декодируют.
             }
             None => {
@@ -460,9 +763,12 @@ impl World {
                 if let Some(running) = self.pending_run_modes.remove(&actor.object_id) {
                     actor.running = running;
                 }
+                assign_actor_incarnation(&mut next, &mut actor);
+                confirm_actor_position(&mut next, &mut actor, tick_ms);
                 self.actors.insert(actor.object_id, actor);
             }
         }
+        self.next_actor_incarnation = next;
     }
 
     /// Известные двери сессии в устойчивом порядке объектного ID.
@@ -1215,6 +1521,355 @@ mod tests {
         assert_eq!(world.doors_revision, 0);
     }
 
+    fn party_member(id: u32, name: &str) -> PartyMember {
+        PartyMember {
+            object_id: id,
+            name: name.to_owned(),
+            cp: Some(100),
+            max_cp: Some(100),
+            hp: 200,
+            max_hp: 200,
+            mp: 50,
+            max_mp: 50,
+            level: 20,
+            class_id: Some(1),
+        }
+    }
+
+    #[test]
+    fn party_state_distinguishes_unknown_none_and_active() {
+        let mut world = World::default();
+        assert_eq!(world.party_view().state, PartyState::Unknown);
+
+        world.apply(user_info(7), 100);
+        // Частичное обновление или удаление без известного состава не делают
+        // группу «активной» с неполным списком.
+        world.apply(
+            WorldEvent::PartyMemberUpdate {
+                member: party_member(8, "Other"),
+            },
+            120,
+        );
+        assert_eq!(world.party_view().state, PartyState::Unknown);
+        world.apply(
+            WorldEvent::PartyDeleted {
+                object_id: 8,
+                name: "Other".to_owned(),
+            },
+            140,
+        );
+        assert_eq!(world.party_view().state, PartyState::Unknown);
+
+        // Полный снимок без собственного персонажа: агент дополняет его сам.
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 1,
+                members: vec![party_member(8, "Other")],
+            },
+            200,
+        );
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::Active);
+        assert_eq!(view.leader_id, 8);
+        assert_eq!(view.distribution, 1);
+        assert!(view.own_included);
+        assert_eq!(view.members.len(), 2);
+        assert_eq!(view.members[0].object_id, 7);
+        assert_eq!(view.members[0].name, "Pawn");
+        assert_eq!(view.members[0].hp, 150);
+        assert_eq!(view.members[0].max_hp, 200);
+        assert_eq!(view.members[1].object_id, 8);
+        assert_eq!(view.party_revision, 1);
+
+        // Участник добавляется без дублей; повтор того же кадра не меняет
+        // ревизию.
+        let third = party_member(9, "Third");
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: third.clone(),
+                leader_hint: None,
+            },
+            300,
+        );
+        assert_eq!(world.party_view().members.len(), 3);
+        assert_eq!(world.party_view().party_revision, 2);
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: third,
+                leader_hint: None,
+            },
+            400,
+        );
+        assert_eq!(world.party_view().members.len(), 3);
+        assert_eq!(world.party_view().party_revision, 2);
+
+        // Частичное обновление меняет данные участника, а не состав.
+        let mut updated = party_member(9, "Third");
+        updated.hp = 10;
+        world.apply(
+            WorldEvent::PartyMemberUpdate {
+                member: updated.clone(),
+            },
+            500,
+        );
+        let view = world.party_view();
+        assert_eq!(view.members.len(), 3);
+        assert_eq!(
+            view.members
+                .iter()
+                .find(|member| member.object_id == 9)
+                .unwrap()
+                .hp,
+            10
+        );
+        assert_eq!(view.party_revision, 3);
+
+        // Смена лидера приходит полным снимком `0x4E`; собственный персонаж
+        // теперь приходит от сервера и заменяет синтезированную запись.
+        let mut own = party_member(7, "Pawn");
+        own.hp = 160;
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 9,
+                distribution: 2,
+                members: vec![own, party_member(8, "Other"), updated],
+            },
+            600,
+        );
+        let view = world.party_view();
+        assert_eq!(view.leader_id, 9);
+        assert_eq!(view.distribution, 2);
+        assert_eq!(view.members.len(), 3);
+        assert_eq!(
+            view.members
+                .iter()
+                .find(|member| member.object_id == 7)
+                .unwrap()
+                .hp,
+            160
+        );
+        assert_eq!(view.party_revision, 4);
+
+        // Удаление лидера не угадывает нового лидера до полного снимка.
+        world.apply(
+            WorldEvent::PartyDeleted {
+                object_id: 9,
+                name: "Third".to_owned(),
+            },
+            700,
+        );
+        let view = world.party_view();
+        assert_eq!(view.leader_id, 0);
+        assert_eq!(view.members.len(), 2);
+        assert_eq!(view.party_revision, 5);
+
+        // Выход собственного персонажа означает подтверждённое отсутствие
+        // группы, а не неизвестность.
+        world.apply(
+            WorldEvent::PartyDeleted {
+                object_id: 7,
+                name: "Pawn".to_owned(),
+            },
+            800,
+        );
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::None);
+        assert!(view.members.is_empty());
+        assert!(!view.own_included);
+        assert_eq!(view.party_revision, 6);
+
+        // Роспуск группы также даёт подтверждённое отсутствие.
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 0,
+                members: vec![party_member(8, "Other")],
+            },
+            900,
+        );
+        assert_eq!(world.party_view().state, PartyState::Active);
+        world.apply(WorldEvent::PartyCleared, 1_000);
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::None);
+        assert!(view.members.is_empty());
+        assert_eq!(view.party_revision, 8, "снимок и очистка — два изменения");
+
+        // Повтор после уже подтверждённой очистки ревизию не двигает.
+        world.apply(WorldEvent::PartyCleared, 1_100);
+        assert_eq!(world.party_view().party_revision, 8);
+    }
+
+    #[test]
+    fn party_add_leader_hint_prefers_snapshot_and_blocks_on_conflict() {
+        let mut world = World::default();
+        world.apply(user_info(7), 100);
+
+        // Первая группа приходит частичным `0x4F` с подтверждённой
+        // раскладкой: подсказка задаёт лидера, пока полного `0x4E` не было.
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(8, "Other"),
+                leader_hint: Some(8),
+            },
+            200,
+        );
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::Active);
+        assert_eq!(view.leader_id, 8);
+        assert_eq!(view.distribution, 0);
+        assert!(view.own_included);
+        assert_eq!(view.party_revision, 1);
+
+        // Совпадающая подсказка не меняет роль и ревизию без нового
+        // участника.
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(8, "Other"),
+                leader_hint: Some(8),
+            },
+            300,
+        );
+        assert_eq!(world.party_view().leader_id, 8);
+        assert_eq!(world.party_view().party_revision, 1);
+
+        // Полный снимок приоритетнее и заменяет лидера и распределение.
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 9,
+                distribution: 2,
+                members: vec![party_member(8, "Other"), party_member(9, "Leader")],
+            },
+            400,
+        );
+        let view = world.party_view();
+        assert_eq!(view.leader_id, 9);
+        assert_eq!(view.distribution, 2);
+        assert_eq!(view.party_revision, 2);
+
+        // Расхождение частичного кадра с подтверждённым лидером не меняет
+        // роль, а сбрасывает её и блокирует подсказки до полного `0x4E`.
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(10, "Third"),
+                leader_hint: Some(8),
+            },
+            500,
+        );
+        let view = world.party_view();
+        assert_eq!(view.leader_id, 0);
+        assert_eq!(view.members.len(), 4);
+        assert_eq!(view.party_revision, 3);
+
+        // Следующая подсказка, даже совпадающая с прежним снимком,
+        // игнорируется до полного снимка.
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(11, "Fourth"),
+                leader_hint: Some(9),
+            },
+            600,
+        );
+        let view = world.party_view();
+        assert_eq!(view.leader_id, 0);
+        assert_eq!(view.members.len(), 5);
+        assert_eq!(view.party_revision, 4);
+
+        // Новый полный снимок снимает блокировку и снова задаёт лидера.
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 9,
+                distribution: 0,
+                members: vec![party_member(8, "Other"), party_member(9, "Leader")],
+            },
+            700,
+        );
+        assert_eq!(world.party_view().leader_id, 9);
+
+        // После удаления лидера `0x51` подсказки `0x4F` не назначают
+        // нового лидера до полного снимка.
+        world.apply(
+            WorldEvent::PartyDeleted {
+                object_id: 9,
+                name: "Leader".to_owned(),
+            },
+            800,
+        );
+        assert_eq!(world.party_view().leader_id, 0);
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(12, "Fifth"),
+                leader_hint: Some(8),
+            },
+            900,
+        );
+        assert_eq!(world.party_view().leader_id, 0);
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 0,
+                members: vec![party_member(8, "Other")],
+            },
+            1_000,
+        );
+        assert_eq!(world.party_view().leader_id, 8);
+    }
+
+    #[test]
+    fn party_add_without_hint_keeps_leader_unknown_until_snapshot() {
+        let mut world = World::default();
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(8, "Other"),
+                leader_hint: None,
+            },
+            100,
+        );
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::Active);
+        assert_eq!(view.leader_id, 0);
+        assert_eq!(view.distribution, 0);
+        assert_eq!(view.party_revision, 1);
+    }
+
+    #[test]
+    fn party_resets_to_unknown_on_phase_change_without_duplicates() {
+        let mut world = World::default();
+        world.apply(user_info(7), 100);
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 0,
+                members: vec![party_member(8, "Other")],
+            },
+            200,
+        );
+        assert_eq!(world.party_view().state, PartyState::Active);
+        assert_eq!(world.party_view().party_revision, 1);
+
+        // Смена стадии и новое поколение: группа снова неизвестна, ревизия
+        // состава обнуляется.
+        world.set_phase(2);
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::Unknown);
+        assert!(view.members.is_empty());
+        assert_eq!(view.party_revision, 0);
+
+        // Возврат в мир и повторный снимок не дают дублей.
+        world.apply(user_info(7), 300);
+        world.apply(
+            WorldEvent::PartyAdd {
+                member: party_member(8, "Other"),
+                leader_hint: None,
+            },
+            400,
+        );
+        let view = world.party_view();
+        assert_eq!(view.state, PartyState::Active);
+        assert_eq!(view.members.len(), 2);
+        assert_eq!(view.party_revision, 1);
+    }
+
     #[test]
     fn revision_grows_with_every_change_and_reaches_snapshot() {
         let mut world = World::default();
@@ -1234,5 +1889,230 @@ mod tests {
         world.set_phase(2);
         assert_eq!(world.generation, snapshot.generation + 1);
         assert!(world.revision > snapshot.revision);
+    }
+
+    #[test]
+    fn status_update_applies_cp_and_max_cp_including_zero() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::Status {
+                object_id: 7,
+                attributes: vec![(ATTR_CUR_CP, 94), (ATTR_MAX_CP, 200)],
+            },
+            2,
+        );
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, Some(94));
+        assert_eq!(own.max_cp, Some(200));
+
+        // Действительный ноль CP — подтверждённое значение, а не отсутствие.
+        world.apply(
+            WorldEvent::Status {
+                object_id: 7,
+                attributes: vec![(ATTR_CUR_CP, 0)],
+            },
+            3,
+        );
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, Some(0));
+        assert_eq!(own.max_cp, Some(200));
+    }
+
+    #[test]
+    fn actor_cp_and_class_merge_preserves_presence() {
+        let mut world = World::default();
+        let mut first = Actor::new(7, ActorKind::Player);
+        first.name = "Pawn".to_owned();
+        first.position = Position::new(1, 2, 3);
+        first.hp = 150;
+        first.cp = Some(0);
+        first.max_cp = Some(591);
+        first.class_id = Some(0);
+        world.apply(WorldEvent::UserInfo { actor: first }, 1);
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, Some(0));
+        assert_eq!(own.max_cp, Some(591));
+        assert_eq!(own.class_id, Some(0));
+
+        // Частичный кадр без новых полей не стирает подтверждённые значения.
+        world.apply(user_info(7), 2);
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, Some(0));
+        assert_eq!(own.max_cp, Some(591));
+        assert_eq!(own.class_id, Some(0));
+
+        // Новое подтверждённое значение заменяет прежнее.
+        let mut next = Actor::new(7, ActorKind::Player);
+        next.name = "Pawn".to_owned();
+        next.cp = Some(42);
+        next.max_cp = Some(591);
+        next.class_id = Some(38);
+        world.apply(WorldEvent::UserInfo { actor: next }, 3);
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, Some(42));
+        assert_eq!(own.class_id, Some(38));
+    }
+
+    #[test]
+    fn own_synthetic_party_member_preserves_unknown_and_confirmed_zero() {
+        let mut world = World::default();
+        world.apply(user_info(7), 1);
+        world.apply(
+            WorldEvent::PartyAll {
+                leader_id: 8,
+                distribution: 0,
+                members: vec![party_member(8, "Other")],
+            },
+            2,
+        );
+        let view = world.party_view();
+        let own = view
+            .members
+            .iter()
+            .find(|member| member.object_id == 7)
+            .unwrap();
+        assert_eq!(own.cp, None);
+        assert_eq!(own.max_cp, None);
+        assert_eq!(own.class_id, None);
+
+        world.apply(
+            WorldEvent::Status {
+                object_id: 7,
+                attributes: vec![(ATTR_CUR_CP, 0), (ATTR_MAX_CP, 94)],
+            },
+            3,
+        );
+        let mut own_actor = Actor::new(7, ActorKind::Player);
+        own_actor.name = "Pawn".to_owned();
+        own_actor.class_id = Some(0);
+        world.apply(WorldEvent::UserInfo { actor: own_actor }, 4);
+        let view = world.party_view();
+        let own = view
+            .members
+            .iter()
+            .find(|member| member.object_id == 7)
+            .unwrap();
+        assert_eq!(own.cp, Some(0));
+        assert_eq!(own.max_cp, Some(94));
+        assert_eq!(own.class_id, Some(0));
+    }
+
+    #[test]
+    fn own_cp_and_class_do_not_carry_to_new_generation() {
+        let mut world = World::default();
+        let mut first = Actor::new(7, ActorKind::Player);
+        first.name = "Pawn".to_owned();
+        first.cp = Some(94);
+        first.max_cp = Some(94);
+        first.class_id = Some(110);
+        world.apply(WorldEvent::UserInfo { actor: first }, 1);
+
+        world.set_phase(2);
+        world.set_phase(3);
+        world.apply(user_info(7), 2);
+        let own = world.own().unwrap();
+        assert_eq!(own.cp, None);
+        assert_eq!(own.max_cp, None);
+        assert_eq!(own.class_id, None);
+    }
+
+    #[test]
+    fn actor_position_metadata_tracks_appearance_and_confirmations() {
+        let mut world = World::default();
+        world.set_own(7, "Pawn");
+        // Предварительная запись до первого кадра мира не имеет инкарнации.
+        let provisional = world.own().unwrap();
+        assert_eq!(provisional.incarnation, 0);
+        assert_eq!(provisional.position_revision, 0);
+        assert_eq!(provisional.position_tick_ms, 0);
+
+        world.apply(user_info(7), 100);
+        let own = world.own().unwrap();
+        let incarnation = own.incarnation;
+        assert_ne!(incarnation, 0);
+        assert_eq!(own.position_revision, 1);
+        assert_eq!(own.position_tick_ms, 100);
+
+        // Назначение движения позицию не подтверждает.
+        world.apply(
+            WorldEvent::Moved {
+                object_id: 7,
+                destination: Position::new(10, 20, 30),
+            },
+            150,
+        );
+        let own = world.own().unwrap();
+        assert_eq!(own.incarnation, incarnation);
+        assert_eq!(own.position_revision, 1);
+        assert_eq!(own.position_tick_ms, 100);
+
+        // Уточнение и остановка подтверждают новую позицию.
+        world.apply(
+            WorldEvent::PositionValidated {
+                object_id: 7,
+                position: Position::new(5, 6, 7),
+                heading: 42,
+            },
+            200,
+        );
+        let own = world.own().unwrap();
+        assert_eq!(own.incarnation, incarnation);
+        assert_eq!(own.position_revision, 2);
+        assert_eq!(own.position_tick_ms, 200);
+        assert_eq!(own.position, Position::new(5, 6, 7));
+
+        // Второй наблюдаемый объект получает собственную инкарнацию и
+        // ревизию, не зависящую от обновлений своего персонажа.
+        let mut npc = Actor::new(42, ActorKind::Npc);
+        npc.position = Position::new(1, 2, 3);
+        world.apply(WorldEvent::NpcInfo { actor: npc.clone() }, 300);
+        let first = world.actors[&42].clone();
+        assert_ne!(first.incarnation, incarnation);
+        assert_eq!(first.position_revision, 1);
+        assert_eq!(first.position_tick_ms, 300);
+
+        // Повторное событие с теми же координатами остаётся свежим
+        // подтверждением позиции этого объекта.
+        world.apply(WorldEvent::NpcInfo { actor: npc }, 350);
+        let repeated = world.actors[&42].clone();
+        assert_eq!(repeated.incarnation, first.incarnation);
+        assert_eq!(repeated.position_revision, 2);
+        assert_eq!(repeated.position_tick_ms, 350);
+
+        // После удаления и повторного появления тот же object_id — новый
+        // объект с новой инкарнацией и свежей ревизией.
+        world.apply(WorldEvent::Removed { object_id: 42 }, 400);
+        let mut reappeared = Actor::new(42, ActorKind::Npc);
+        reappeared.position = Position::new(9, 8, 7);
+        world.apply(WorldEvent::NpcInfo { actor: reappeared }, 500);
+        let fresh = world.actors[&42].clone();
+        assert_ne!(fresh.incarnation, first.incarnation);
+        assert_eq!(fresh.position_revision, 1);
+        assert_eq!(fresh.position_tick_ms, 500);
+
+        world.apply(
+            WorldEvent::Teleported {
+                object_id: 7,
+                position: Position::new(11, 12, 13),
+            },
+            600,
+        );
+        let own = world.own().unwrap();
+        assert_eq!(own.incarnation, incarnation);
+        assert_eq!(own.position_revision, 3);
+        assert_eq!(own.position_tick_ms, 600);
+
+        // Новое поколение мира начинает инкарнации и ревизии заново.
+        world.set_phase(2);
+        world.set_phase(3);
+        let mut next = Actor::new(7, ActorKind::Player);
+        next.name = "Pawn".to_owned();
+        next.position = Position::new(20, 21, 22);
+        world.apply(WorldEvent::UserInfo { actor: next }, 700);
+        let fresh_own = world.own().unwrap();
+        assert_eq!(fresh_own.incarnation, 1);
+        assert_eq!(fresh_own.position_revision, 1);
+        assert_eq!(fresh_own.position_tick_ms, 700);
     }
 }

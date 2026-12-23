@@ -777,6 +777,7 @@ while True:
 |---|---|
 | `TargetSelect { object_id }` | `OwnTargetSelected.target_id` или `TargetSelected` своего объекта с ожидаемой целью; при потере события проверьте `QueryWorld.target_id` |
 | `MoveTo { x, y, z }` | Свежее `Stopped` или `PositionValidated` своего объекта с позицией в ожидаемом радиусе. Если нужно подтвердить именно остановку, ждите `Stopped`. `Moved.destination` — назначение отдельного отрезка |
+| `StopMovement` | Только `Stopped` своего объекта (при `CLIENT_FLAG_ACTOR_POSITION` — с новой `position_revision` и `position_tick_ms`). `CommandAck { OK }`, `StopMovementRequested` и `StopMovementObserved` подтверждают лишь передачу и наблюдение кадра; `PositionValidated` остановку не доказывает. При пропуске `Stopped` исход неизвестен |
 | `SetRunning { running }` | `MoveTypeChanged` своего объекта с указанным режимом; снимок хранит его в `own.running`. Кадр режима, пришедший до описания объекта, применяется при его появлении |
 | `SetStanding { standing }` | `WaitTypeChanged` своего объекта. Из снимка пропущенное событие позы не восстановить |
 | `UseSkill { skill_id, ctrl, shift }` | Свежие события применения и запуска для своего объекта и указанного умения; `SkillCanceled` сообщает прерывание по объекту. Урон и эффекты проверяйте отдельно |
@@ -820,6 +821,39 @@ while True:
 исход неизвестен. Снимок не восстанавливает потерянный клиентский отчёт.
 Если нужна следующая команда из клиентской позиции, передайте её явно
 через `MoveToFrom`; она не подменяет `WorldSnapshot.own.position`.
+
+### Свежесть позиции и остановка собственного движения
+
+Проверьте `HelloAck.capabilities & 0x8000` (`AGENT_CAP_ACTOR_POSITION`) и при
+наличии бита отправьте `Hello` с `CLIENT_FLAG_ACTOR_POSITION` (`0x0020`).
+Для каждого нужного объекта запоминайте `session_id`, `generation`,
+`object_id`, `incarnation` и `position_revision` вместе с
+`position_tick_ms`. Новым подтверждением позиции считается только переход к
+той же `incarnation` с большей `position_revision` у этого же объекта в той
+же сессии и поколении. Повторный снимок с той же ревизией позицию не
+обновляет; обновление другого объекта не подтверждает свежесть первого.
+`Removed` или новый `incarnation` требует прекратить использование прежней
+позиции до нового подтверждения; `Teleported` сохраняет `incarnation` и даёт
+новую `position_revision`. `Moved` и `MovedToPawn` — назначение, а не
+подтверждение. `object_id`, `incarnation` и ревизию нельзя сопоставлять между
+сессиями без внешнего подтверждения одного мира и устойчивой идентичности
+игрока.
+
+Для досрочной остановки собственного движения проверьте
+`HelloAck.capabilities & 0x10000` (`AGENT_CAP_STOP_MOVEMENT`). Возьмите
+`generation` и `object_id` из снимка, а `expected_move_tick_ms` — из
+`MoveToRequested` или `MoveToObserved` исходного движения (не из `CommandAck`).
+После `CommandAck { OK }` ждите `Stopped` своего объекта; `StopMovementObserved`
+подтверждает только наблюдение исходящего `CannotMoveAnymore`, а
+`PositionValidated` — лишь уточнение координат. Если после исходного
+движения было более позднее ручное направление (`MoveToObserved` с
+`synthetic = false`) или более поздняя команда движения, агент отклонит
+`StopMovement` с `REJECTED` и не отправит кадр. Уже переданный клиентом, но
+ещё не доставленный агенту ручной кадр может опередить отмену: это граница
+гарантии. Повторная отмена с той же отметкой допустима, если более позднего
+движения не было; для уже неподвижного персонажа отдельного подтверждения
+остановки нет. `generation`/`object_id` не из текущего мира дают `REJECTED`,
+отсутствие `InGame` — `NOT_READY`, нулевая отметка — `INVALID_REQUEST`.
 
 * [03. Управляющий протокол](03-control-protocol.md) — точные поля кадров.
 * [04. Модель мира](04-world-model.md) — как читать состояние.
