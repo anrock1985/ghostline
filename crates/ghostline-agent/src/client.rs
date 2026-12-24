@@ -24,14 +24,16 @@ use ghostline_l2::{CharTemplate, LoginEvent, Position, ServerEvent, WorldEvent};
 use ghostline_probe::Transport;
 use ghostline_probe::pipe::PipeTransport;
 use ghostline_proto::control::{
-    CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CLIENT_FLAG_PARTY_EVENTS,
-    CharacterCreationResult, CharacterEntry, CharacterState, CharacterTemplate, Command,
-    ControlMessage, LaunchSettings, LoginRequest, PartyChange, SessionEvent, Status,
+    CLIENT_FLAG_DOOR_EVENTS, CLIENT_FLAG_DOORS_REVISION, CLIENT_FLAG_PARTY_ACTIONS,
+    CLIENT_FLAG_PARTY_EVENTS, CharacterCreationResult, CharacterEntry, CharacterState,
+    CharacterTemplate, Command, ControlMessage, ExpectedTarget, LaunchSettings, LoginRequest,
+    PartyActionReason, PartyChange, PartyInviteCloseReason, SessionEvent, Status,
 };
 use ghostline_proto::{
     ABI_VERSION, Message, PKT_AUTH_STREAM, PKT_DECRYPTED, PROTOCOL_VERSION, SessionPhase,
     StreamKind,
 };
+use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -335,6 +337,7 @@ fn run_session(
         closing: false,
         end_reason: "disconnected",
         attempt,
+        party_invites: PartyInvites::default(),
     };
 
     let (machine, actions) = start_login_machine(&settings.login);
@@ -497,6 +500,19 @@ fn handshake(transport: &mut PipeTransport, pid: u32) -> Result<(), String> {
     }
 }
 
+fn party_action_reason_name(reason: PartyActionReason) -> &'static str {
+    match reason {
+        PartyActionReason::InviterMismatch => "inviter_mismatch",
+        PartyActionReason::OfferReplaced => "offer_replaced",
+        PartyActionReason::OfferClosed => "offer_closed",
+        PartyActionReason::GenerationMismatch => "generation_mismatch",
+        PartyActionReason::NoOffer => "no_offer",
+        PartyActionReason::Ambiguous => "ambiguous",
+        PartyActionReason::Expired => "expired",
+        PartyActionReason::TransportFailed => "transport_failed",
+    }
+}
+
 struct Runtime {
     session_id: u32,
     transport: PipeTransport,
@@ -539,6 +555,123 @@ struct Runtime {
     end_reason: &'static str,
     /// Регистрация попытки для замеров ресурсов и итога в журнале.
     attempt: AttemptHandle,
+    /// Входящие предложения группы и история закрытых в текущем поколении.
+    party_invites: PartyInvites,
+}
+
+/// Открытое предложение вступить в группу.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartyOffer {
+    generation: u32,
+    id: u32,
+    inviter_name: String,
+    item_distribution: u32,
+    /// Имя отправителя пустое или иное неоднозначное состояние: ответ
+    /// запрещён, пока предложение не заменено.
+    ambiguous: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosedOffer {
+    Replaced,
+    Closed,
+}
+
+/// Локальное состояние предложений группы в пределах поколения сессии.
+///
+/// Серверный кадр `0x39` не содержит ID приглашения или отправителя, поэтому
+/// ID выдаёт агент. При новом `0x39` предыдущее предложение закрывается как
+/// заменённое; ответ на него уже не передаётся.
+#[derive(Debug, Default)]
+struct PartyInvites {
+    initialized: bool,
+    generation: u32,
+    next_offer_id: u32,
+    open: Option<PartyOffer>,
+    closed: HashMap<u32, ClosedOffer>,
+}
+
+impl PartyInvites {
+    fn close(&mut self, kind: ClosedOffer) -> Option<(u32, u32)> {
+        let offer = self.open.take()?;
+        self.closed.insert(offer.id, kind);
+        Some((offer.generation, offer.id))
+    }
+
+    fn check_answer(
+        &self,
+        generation: u32,
+        offer_id: u32,
+        inviter_name: &str,
+        in_game: bool,
+    ) -> Result<(), PartyActionReason> {
+        if generation != self.generation {
+            return Err(PartyActionReason::GenerationMismatch);
+        }
+        if !in_game {
+            return Err(if self.open.is_some() {
+                PartyActionReason::OfferClosed
+            } else {
+                PartyActionReason::NoOffer
+            });
+        }
+        match &self.open {
+            Some(offer) if offer.id == offer_id => {
+                if offer.ambiguous {
+                    return Err(PartyActionReason::Ambiguous);
+                }
+                if offer.inviter_name != inviter_name {
+                    return Err(PartyActionReason::InviterMismatch);
+                }
+                Ok(())
+            }
+            _ => Err(match self.closed.get(&offer_id) {
+                Some(ClosedOffer::Replaced) => PartyActionReason::OfferReplaced,
+                Some(ClosedOffer::Closed) => PartyActionReason::OfferClosed,
+                None => PartyActionReason::NoOffer,
+            }),
+        }
+    }
+}
+
+/// Проверяет ожидаемого адресата по последнему наблюдённому состоянию мира.
+///
+/// Сравниваются поколение, собственный `target_id`, наличие записи объекта и
+/// её `incarnation`. Перемещение того же экземпляра не меняет `incarnation`,
+/// поэтому не отменяет действие.
+fn check_expected_target(
+    world: &World,
+    in_game: bool,
+    expected: ExpectedTarget,
+) -> Result<(), String> {
+    if !in_game {
+        return Err("сессия не в игровом мире".to_owned());
+    }
+    if world.generation != expected.generation {
+        return Err(format!(
+            "поколение мира изменилось: ожидалось {}, текущее {}",
+            expected.generation, world.generation
+        ));
+    }
+    if expected.object_id == 0 || world.target_id != expected.object_id {
+        return Err(format!(
+            "выбранная цель не совпадает: ожидался объект {}, текущая цель {}",
+            expected.object_id, world.target_id
+        ));
+    }
+    let Some(actor) = world.actors.get(&expected.object_id) else {
+        return Err(format!(
+            "объект {} отсутствует в наблюдаемом мире",
+            expected.object_id
+        ));
+    };
+    if expected.incarnation == 0 || actor.incarnation != expected.incarnation {
+        return Err(format!(
+            "экземпляр объекта {} изменился: ожидался {}, наблюдаемый {}",
+            expected.object_id, expected.incarnation, actor.incarnation
+        ));
+    }
+    Ok(())
 }
 
 /// Параметры создания персонажа, ожидающего таблицу классов.
@@ -613,7 +746,8 @@ impl Runtime {
         }
     }
 
-    fn finish(&self, reason: &str) {
+    fn finish(&mut self, reason: &str) {
+        self.close_open_invite(PartyInviteCloseReason::ConnectionLost);
         self.attempt.finish(reason);
         self.shared.set_phase(SessionPhase::Disconnected);
     }
@@ -774,6 +908,9 @@ impl Runtime {
             .map(|machine| machine.on_session_state(state, reason, now))
             .unwrap_or_default();
         self.apply_actions(actions);
+        if state == SessionPhase::Disconnected {
+            self.close_open_invite(PartyInviteCloseReason::ConnectionLost);
+        }
         if state == SessionPhase::Disconnected && self.world.entered_world {
             self.world.entered_world = false;
             self.world.set_phase(SessionPhase::Disconnected as u8);
@@ -782,6 +919,7 @@ impl Runtime {
         }
         if state == SessionPhase::Disconnected {
             self.stop_guard.reset();
+            self.sync_invite_generation();
         }
     }
 
@@ -870,7 +1008,13 @@ impl Runtime {
                     _ => None,
                 };
                 let party_revision_before = self.world.party_revision;
+                let generation_before = self.world.generation;
                 let applied = self.world.apply(event, tick_ms());
+                if self.world.generation != generation_before {
+                    self.sync_invite_generation();
+                } else if self.world.party_revision != party_revision_before {
+                    self.close_open_invite(PartyInviteCloseReason::CompositionChanged);
+                }
                 if self.world.entered_world
                     && (applied.entered_world
                         || own_teleported
@@ -974,6 +1118,57 @@ impl Runtime {
                             0
                         }
                     }
+                    Some(WorldEvent::AskJoinParty {
+                        name,
+                        item_distribution,
+                    }) => {
+                        let typed =
+                            self.publish_party_invite(name, item_distribution, adapter_tick_ms);
+                        // Прежним соединениям без флага оставляем сырой
+                        // `Unknown`, как было до появления типизации.
+                        if self.world.forward_unknown {
+                            let legacy = self.bus.publish_to_unflagged(
+                                &ControlMessage::SessionEvent {
+                                    session_id: self.session_id,
+                                    revision: self.world.revision,
+                                    event: SessionEvent::World(WorldEvent::Unknown {
+                                        opcode: 0x39,
+                                        frame: raw.to_vec(),
+                                    }),
+                                },
+                                CLIENT_FLAG_PARTY_ACTIONS,
+                            );
+                            typed + legacy
+                        } else {
+                            typed
+                        }
+                    }
+                    Some(WorldEvent::JoinParty { response }) => {
+                        let typed = self.bus.publish_flagged(
+                            &ControlMessage::SessionEvent {
+                                session_id: self.session_id,
+                                revision: self.world.revision,
+                                event: SessionEvent::World(WorldEvent::JoinParty { response }),
+                            },
+                            CLIENT_FLAG_PARTY_ACTIONS,
+                        );
+                        if self.world.forward_unknown {
+                            let legacy = self.bus.publish_to_unflagged(
+                                &ControlMessage::SessionEvent {
+                                    session_id: self.session_id,
+                                    revision: self.world.revision,
+                                    event: SessionEvent::World(WorldEvent::Unknown {
+                                        opcode: 0x3a,
+                                        frame: raw.to_vec(),
+                                    }),
+                                },
+                                CLIENT_FLAG_PARTY_ACTIONS,
+                            );
+                            typed + legacy
+                        } else {
+                            typed
+                        }
+                    }
                     Some(forward) => self.bus.publish(&ControlMessage::SessionEvent {
                         session_id: self.session_id,
                         revision: self.world.revision,
@@ -1059,6 +1254,193 @@ impl Runtime {
         subscribers
     }
 
+    /// Закрывает открытое предложение и сбрасывает историю при смене
+    /// поколения мира. Предложение прежнего поколения закрывается как
+    /// `generation_changed`; ответ на него отклоняется.
+    fn sync_invite_generation(&mut self) {
+        let current = self.world.generation;
+        if self.party_invites.initialized && self.party_invites.generation == current {
+            return;
+        }
+        if self.party_invites.initialized
+            && let Some((generation, offer_id)) = self.party_invites.close(ClosedOffer::Closed)
+        {
+            self.publish_invite_closed(
+                generation,
+                offer_id,
+                PartyInviteCloseReason::GenerationChanged,
+            );
+        }
+        self.party_invites.initialized = true;
+        self.party_invites.generation = current;
+        self.party_invites.next_offer_id = 0;
+        self.party_invites.closed.clear();
+    }
+
+    fn publish_invite_closed(
+        &self,
+        generation: u32,
+        offer_id: u32,
+        reason: PartyInviteCloseReason,
+    ) -> usize {
+        let subscribers = self.bus.publish_flagged(
+            &ControlMessage::PartyInviteClosed {
+                session_id: self.session_id,
+                generation,
+                offer_id,
+                reason,
+            },
+            CLIENT_FLAG_PARTY_ACTIONS,
+        );
+        self.record_event(format_args!(
+            "event=party_invite_closed session={} generation={generation} offer_id={offer_id} reason={} subscribers={subscribers}",
+            self.session_id, reason as u8
+        ));
+        subscribers
+    }
+
+    fn close_open_invite(&mut self, reason: PartyInviteCloseReason) {
+        if let Some((generation, offer_id)) = self.party_invites.close(ClosedOffer::Closed) {
+            self.publish_invite_closed(generation, offer_id, reason);
+        }
+    }
+
+    fn publish_party_invite(
+        &mut self,
+        inviter_name: String,
+        item_distribution: u32,
+        observed_tick_ms: u64,
+    ) -> usize {
+        self.sync_invite_generation();
+        let replaced = self.party_invites.close(ClosedOffer::Replaced);
+        let replaces_offer_id = match replaced {
+            Some((generation, offer_id)) => {
+                self.publish_invite_closed(generation, offer_id, PartyInviteCloseReason::Replaced);
+                offer_id
+            }
+            None => 0,
+        };
+        self.party_invites.next_offer_id = self.party_invites.next_offer_id.wrapping_add(1);
+        if self.party_invites.next_offer_id == 0 {
+            self.party_invites.next_offer_id = 1;
+        }
+        let offer = PartyOffer {
+            generation: self.world.generation,
+            id: self.party_invites.next_offer_id,
+            ambiguous: inviter_name.is_empty(),
+            inviter_name: inviter_name.clone(),
+            item_distribution,
+        };
+        let offer_id = offer.id;
+        self.party_invites.open = Some(offer);
+        let subscribers = self.bus.publish_flagged(
+            &ControlMessage::PartyInvite {
+                session_id: self.session_id,
+                generation: self.world.generation,
+                offer_id,
+                inviter_name,
+                item_distribution,
+                observed_tick_ms,
+                replaces_offer_id,
+            },
+            CLIENT_FLAG_PARTY_ACTIONS,
+        );
+        self.record_event(format_args!(
+            "event=party_invite session={} generation={} offer_id={offer_id} replaces={replaces_offer_id} inviter_len={} item_distribution={item_distribution} subscribers={subscribers}",
+            self.session_id,
+            self.world.generation,
+            self.party_invites
+                .open
+                .as_ref()
+                .map_or(0, |offer| offer.inviter_name.len())
+        ));
+        subscribers
+    }
+
+    fn publish_party_action_result(
+        &self,
+        subscriber: u64,
+        generation: u32,
+        command_id: u32,
+        offer_id: u32,
+        transmitted: bool,
+        reason: Option<PartyActionReason>,
+    ) {
+        self.bus.publish_to(
+            subscriber,
+            0,
+            &ControlMessage::PartyActionResult {
+                session_id: self.session_id,
+                generation,
+                command_id,
+                offer_id,
+                transmitted,
+                reason,
+            },
+        );
+        self.record_event(format_args!(
+            "event=party_action_result session={} connection={subscriber} command_id={command_id} generation={generation} offer_id={offer_id} transmitted={transmitted} reason={}",
+            self.session_id,
+            reason.map_or(0, |reason| reason as u8)
+        ));
+    }
+
+    fn answer_party_invite(
+        &mut self,
+        subscriber: u64,
+        command_id: u32,
+        generation: u32,
+        offer_id: u32,
+        inviter_name: &str,
+        response: u32,
+    ) -> Outcome {
+        self.sync_invite_generation();
+        let in_game = self.shared.phase() == SessionPhase::InGame;
+        if let Err(reason) =
+            self.party_invites
+                .check_answer(generation, offer_id, inviter_name, in_game)
+        {
+            self.publish_party_action_result(
+                subscriber,
+                generation,
+                command_id,
+                offer_id,
+                false,
+                Some(reason),
+            );
+            return Outcome::error(
+                Status::Rejected,
+                format!(
+                    "ответ на приглашение не передан: {}",
+                    party_action_reason_name(reason)
+                ),
+            );
+        }
+        // Помечаем предложение использованным до отправки: повтор после
+        // ошибки транспорта не должен передать второй кадр.
+        self.party_invites.close(ClosedOffer::Closed);
+        let outcome = self.send_game(client::answer_party_invite(response));
+        let transmitted = outcome.is_ok();
+        let (close_reason, result_reason) = if transmitted {
+            (PartyInviteCloseReason::Answered, None)
+        } else {
+            (
+                PartyInviteCloseReason::Ambiguous,
+                Some(PartyActionReason::TransportFailed),
+            )
+        };
+        self.publish_invite_closed(generation, offer_id, close_reason);
+        self.publish_party_action_result(
+            subscriber,
+            generation,
+            command_id,
+            offer_id,
+            transmitted,
+            result_reason,
+        );
+        outcome
+    }
+
     fn publish_movement(&mut self, event: SessionEvent, subscriber: Option<u64>) {
         self.world.revision = self.world.revision.wrapping_add(1);
         let message = ControlMessage::SessionEvent {
@@ -1126,6 +1508,7 @@ impl Runtime {
                     {
                         self.shared.set_phase(phase);
                         self.world.set_phase(phase as u8);
+                        self.sync_invite_generation();
                         self.record_event(format_args!(
                             "event=phase session={} phase={} reason={reason}",
                             self.session_id, phase as u8
@@ -1541,7 +1924,19 @@ impl Runtime {
                 skill_id,
                 ctrl_pressed,
                 shift_pressed,
-            } => self.send_game(client::use_skill(skill_id, ctrl_pressed, shift_pressed)),
+                expected,
+            } => {
+                if let Some(expected) = expected
+                    && let Err(message) = check_expected_target(
+                        &self.world,
+                        self.shared.phase() == SessionPhase::InGame,
+                        expected,
+                    )
+                {
+                    return Outcome::error(Status::TargetMismatch, message);
+                }
+                self.send_game(client::use_skill(skill_id, ctrl_pressed, shift_pressed))
+            }
             Command::TargetSelect { object_id } => {
                 // Цель подтверждает сервер (`TargetSelected`); локальная
                 // модель не должна опережать его.
@@ -1576,7 +1971,23 @@ impl Runtime {
             Command::ValidatePosition { x, y, z, heading } => self.send_game(
                 client::validate_position(Position::new(x, y, z), heading, 0),
             ),
-            Command::UseItem { object_id } => self.send_game(client::use_item(object_id)),
+            Command::UseItem {
+                object_id,
+                expected,
+            } => {
+                // Для безадресного предмета `expected = None`: условие цели
+                // не задаётся и действие не блокируется.
+                if let Some(expected) = expected
+                    && let Err(message) = check_expected_target(
+                        &self.world,
+                        self.shared.phase() == SessionPhase::InGame,
+                        expected,
+                    )
+                {
+                    return Outcome::error(Status::TargetMismatch, message);
+                }
+                self.send_game(client::use_item(object_id))
+            }
             Command::RequestItemList => self.send_game(client::request_item_list()),
             Command::RequestQuestList => self.send_game(client::request_quest_list()),
             Command::DropItem {
@@ -1611,6 +2022,27 @@ impl Runtime {
                 // Выбор персонажа принимает сервер кадром `CharacterSelected`
                 // (`0x15`); локальная модель не должна опережать его.
                 self.send_game(client::char_selected(slot))
+            }
+            Command::AnswerPartyInvite {
+                generation,
+                offer_id,
+                inviter_name,
+                response,
+            } => {
+                if self.bus.flags(subscriber) & CLIENT_FLAG_PARTY_ACTIONS == 0 {
+                    return Outcome::error(
+                        Status::Rejected,
+                        "команда действий группы требует CLIENT_FLAG_PARTY_ACTIONS",
+                    );
+                }
+                self.answer_party_invite(
+                    subscriber,
+                    command_id,
+                    generation,
+                    offer_id,
+                    &inviter_name,
+                    response,
+                )
             }
             Command::Raw { stream, frame } => {
                 let stream = match stream {
@@ -1988,6 +2420,172 @@ mod tests {
     #[test]
     fn missing_template_is_none() {
         assert!(class_template_for(&[], 4, 53).is_none());
+    }
+
+    #[test]
+    fn expected_target_check_rejects_change_unselect_remove_and_generation() {
+        use ghostline_l2::{Actor, ActorKind, Position, WorldEvent};
+
+        let mut world = World::default();
+        let mut own = Actor::new(7, ActorKind::Player);
+        own.name = "Me".to_owned();
+        world.apply(WorldEvent::UserInfo { actor: own }, 1);
+        let mut target = Actor::new(100, ActorKind::Npc);
+        target.name = "A".to_owned();
+        world.apply(WorldEvent::NpcInfo { actor: target }, 2);
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 100,
+                color: 0,
+            },
+            3,
+        );
+        let expected = ExpectedTarget {
+            generation: world.generation,
+            object_id: 100,
+            incarnation: world.actors[&100].incarnation,
+        };
+        assert!(expected.incarnation != 0);
+        assert!(check_expected_target(&world, true, expected).is_ok());
+
+        // Перемещение того же экземпляра не отменяет действие.
+        world.apply(
+            WorldEvent::Stopped {
+                object_id: 100,
+                position: Position::new(5, 6, 7),
+                heading: 1,
+            },
+            4,
+        );
+        assert!(check_expected_target(&world, true, expected).is_ok());
+
+        // Смена цели на B.
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 101,
+                color: 0,
+            },
+            5,
+        );
+        assert!(check_expected_target(&world, true, expected).is_err());
+
+        // Снятие цели.
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 100,
+                color: 0,
+            },
+            6,
+        );
+        world.apply(
+            WorldEvent::TargetUnselected {
+                object_id: 7,
+                position: Position::default(),
+            },
+            7,
+        );
+        assert!(check_expected_target(&world, true, expected).is_err());
+
+        // Удаление и повторное появление под тем же ID.
+        world.apply(
+            WorldEvent::OwnTargetSelected {
+                target_id: 100,
+                color: 0,
+            },
+            8,
+        );
+        world.apply(WorldEvent::Removed { object_id: 100 }, 9);
+        assert!(check_expected_target(&world, true, expected).is_err());
+        let mut reappeared = Actor::new(100, ActorKind::Npc);
+        reappeared.name = "A".to_owned();
+        world.apply(WorldEvent::NpcInfo { actor: reappeared }, 10);
+        assert_ne!(world.actors[&100].incarnation, expected.incarnation);
+        assert!(check_expected_target(&world, true, expected).is_err());
+
+        // Смена поколения и состояния не InGame.
+        let current = ExpectedTarget {
+            generation: world.generation,
+            object_id: 100,
+            incarnation: world.actors[&100].incarnation,
+        };
+        assert!(check_expected_target(&world, true, current).is_ok());
+        assert!(check_expected_target(&world, false, current).is_err());
+        world.set_phase(2);
+        assert!(check_expected_target(&world, true, current).is_err());
+    }
+
+    #[test]
+    fn party_invite_is_single_use_and_replacement_rejects_old_offer() {
+        let mut invites = PartyInvites::default();
+        invites.initialized = true;
+        invites.generation = 3;
+        invites.next_offer_id = 1;
+        invites.open = Some(PartyOffer {
+            generation: 3,
+            id: 1,
+            inviter_name: "A".to_owned(),
+            item_distribution: 0,
+            ambiguous: false,
+        });
+        assert!(invites.check_answer(3, 1, "A", true).is_ok());
+        assert_eq!(
+            invites.check_answer(3, 1, "B", true),
+            Err(PartyActionReason::InviterMismatch)
+        );
+        assert_eq!(
+            invites.check_answer(2, 1, "A", true),
+            Err(PartyActionReason::GenerationMismatch)
+        );
+        assert_eq!(
+            invites.check_answer(3, 9, "A", true),
+            Err(PartyActionReason::NoOffer)
+        );
+        assert_eq!(
+            invites.check_answer(3, 1, "A", false),
+            Err(PartyActionReason::OfferClosed)
+        );
+        // Неактуальное поколение важнее состояния стадии: ответ на старое
+        // предложение получает generation_mismatch и после выхода из мира.
+        assert_eq!(
+            invites.check_answer(2, 1, "A", false),
+            Err(PartyActionReason::GenerationMismatch)
+        );
+
+        // Второе приглашение заменяет первое; ответ на прежнее отклоняется.
+        assert_eq!(invites.close(ClosedOffer::Replaced), Some((3, 1)));
+        invites.next_offer_id = 2;
+        invites.open = Some(PartyOffer {
+            generation: 3,
+            id: 2,
+            inviter_name: "C".to_owned(),
+            item_distribution: 0,
+            ambiguous: false,
+        });
+        assert_eq!(
+            invites.check_answer(3, 1, "A", true),
+            Err(PartyActionReason::OfferReplaced)
+        );
+        assert!(invites.check_answer(3, 2, "C", true).is_ok());
+
+        // После передачи предложение закрыто: повтор не передаётся.
+        invites.close(ClosedOffer::Closed);
+        assert_eq!(
+            invites.check_answer(3, 2, "C", true),
+            Err(PartyActionReason::OfferClosed)
+        );
+
+        // Неоднозначное предложение не отвечается.
+        invites.open = Some(PartyOffer {
+            generation: 3,
+            id: 3,
+            inviter_name: String::new(),
+            item_distribution: 0,
+            ambiguous: true,
+        });
+        assert_eq!(
+            invites.check_answer(3, 3, "", true),
+            Err(PartyActionReason::Ambiguous)
+        );
     }
 
     #[test]

@@ -283,6 +283,9 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `0x0059` | `QueryParty` | клиент → агент | Снимок состава игровой группы |
 | `0x005A` | `PartyAck` | агент → клиент | Снимок состава игровой группы |
 | `0x005B` | `PartyEvent` | агент → клиент | Изменение состава группы; только по флагу `Hello` |
+| `0x005C` | `PartyInvite` | агент → клиент | Входящее приглашение в группу; только по флагу `CLIENT_FLAG_PARTY_ACTIONS` (§4.21) |
+| `0x005D` | `PartyInviteClosed` | агент → клиент | Закрытие предложения вступить в группу; только по флагу `CLIENT_FLAG_PARTY_ACTIONS` (§4.21) |
+| `0x005E` | `PartyActionResult` | агент → клиент | Результат `AnswerPartyInvite`; только отправившему команду соединению с `CLIENT_FLAG_PARTY_ACTIONS` (§4.22) |
 
 ### 4.1. `Hello` (`0x0001`)
 
@@ -305,6 +308,8 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `0x0008` | `CLIENT_FLAG_PARTY_EVENTS` | Принимать `PartyEvent` (`0x005B`) |
 | `0x0010` | `CLIENT_FLAG_ACTOR_CP_CLASS` | Принимать расширенные `Actor` и `PartyMember` с CP, максимальным CP и активным классом по presence-маске |
 | `0x0020` | `CLIENT_FLAG_ACTOR_POSITION` | Принимать расширенный `Actor` с `incarnation`, `position_revision` и `position_tick_ms` |
+| `0x0040` | `CLIENT_FLAG_PARTY_ACTIONS` | Принимать `PartyInvite`, `PartyInviteClosed`, `PartyActionResult` и типизированный `WorldEvent::JoinParty`; разрешить `AnswerPartyInvite` |
+| `0x0080` | `CLIENT_FLAG_TARGETED_ACTIONS` | Принимать ожидаемого адресата в командах `UseSkill`/`UseItem` |
 
 По умолчанию `0`: старые приложения не получают кадры, которых не знают.
 Флаг действует в пределах управляющего соединения; новый `Hello` заменяет
@@ -334,6 +339,28 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 `capabilities & AGENT_CAP_ACTOR_POSITION != 0` до отправки `Hello`; прежний
 агент расширение не добавит. Поля нужны, чтобы различать новую и старую
 позицию и повторное появление объекта без сравнения ревизий разных сессий.
+
+`CLIENT_FLAG_PARTY_ACTIONS` (`0x0040`) включает типизированные кадры
+приглашения `PartyInvite` (`0x005C`) и `PartyInviteClosed` (`0x005D`),
+результат ответа `PartyActionResult` (`0x005E`), типизированный
+`WorldEvent::JoinParty` по `0x3A` и команду `AnswerPartyInvite` (§4.9,
+§4.21, §4.22). Без флага соединение не получает новые кадры и типизированный
+`JoinParty`; при включённой пересылке `Unknown` кадры `0x39` и `0x3A`
+по-прежнему приходят как `Unknown { opcode, frame }`. Команда
+`AnswerPartyInvite` без флага отклоняется с `REJECTED` без передачи кадра и
+без `PartyActionResult`. Повторный `Hello` на том же соединении заменяет
+`client_flags`, не создаёт новую подписку и не повторяет уже открытое
+предложение: его повторно не получают ни после повторного `Hello`, ни новое
+соединение с флагом; доставляются только последующие события по флагам на
+момент публикации. В API IG 0.1.327 эта возможность не выпущена;
+проверяйте `capabilities & AGENT_CAP_PARTY_ACTIONS != 0` до отправки `Hello`.
+
+`CLIENT_FLAG_TARGETED_ACTIONS` (`0x0080`) добавляет в `UseSkill` и `UseItem`
+необязательный ожидаемый адресат (§4.9). Без флага команды кодируются
+прежним форматом без дополнительных полей; расширенный кадр старый декодер
+отвергает как ошибку декодирования управляющего кадра. В API IG 0.1.327 эта возможность не
+выпущена; проверяйте `capabilities & AGENT_CAP_TARGETED_ACTIONS != 0` до
+отправки `Hello`.
 
 ### 4.2. `HelloAck` (`0x0002`)
 
@@ -366,6 +393,8 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `0x4000` | `AGENT_CAP_ACTOR_CP_CLASS` | Расширение `Actor` и `PartyMember` полями CP/max CP/класса с presence-маской по флагу `CLIENT_FLAG_ACTOR_CP_CLASS` |
 | `0x8000` | `AGENT_CAP_ACTOR_POSITION` | Расширение `Actor` полями `incarnation`, `position_revision` и `position_tick_ms` по флагу `CLIENT_FLAG_ACTOR_POSITION` |
 | `0x10000` | `AGENT_CAP_STOP_MOVEMENT` | Команда `StopMovement` и события `StopMovementRequested`/`StopMovementObserved` (§4.9, §4.10) |
+| `0x20000` | `AGENT_CAP_PARTY_ACTIONS` | `AnswerPartyInvite`, кадры `PartyInvite`/`PartyInviteClosed`/`PartyActionResult` и типизированный `WorldEvent::JoinParty` по флагу `CLIENT_FLAG_PARTY_ACTIONS` (§4.21, §4.22) |
+| `0x40000` | `AGENT_CAP_TARGETED_ACTIONS` | Ожидаемый адресат `UseSkill`/`UseItem` по флагу `CLIENT_FLAG_TARGETED_ACTIONS` (§4.9) |
 
 ### 4.3. `Error` (`0x000F`)
 
@@ -476,7 +505,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `2` | `Attack` | `object_id: u32` |
 | `3` | `Action` | `object_id: u32`, `action_id: u32` |
 | `4` | `Say` | `chat_type: i32`, `text: string`, `target: string` |
-| `5` | `UseSkill` | `skill_id: u32`, `ctrl: bool`, `shift: bool` |
+| `5` | `UseSkill` | `skill_id: u32`, `ctrl: bool`, `shift: bool`; при `CLIENT_FLAG_TARGETED_ACTIONS` — `expected: u8`, затем при `1` `generation: u32`, `object_id: u32`, `incarnation: u32` |
 | `6` | `TargetSelect` | `object_id: u32` |
 | `7` | `TargetCancel` | — |
 | `8` | `EnterWorld` | — |
@@ -484,7 +513,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `10` | `Restart` | — |
 | `11` | `RestartPoint` | `point: u32` |
 | `12` | `ValidatePosition` | `x: i32`, `y: i32`, `z: i32`, `heading: i32` |
-| `13` | `UseItem` | `object_id: u32` |
+| `13` | `UseItem` | `object_id: u32`; при `CLIENT_FLAG_TARGETED_ACTIONS` — `expected: u8`, затем при `1` `generation: u32`, `object_id: u32`, `incarnation: u32` |
 | `14` | `RequestItemList` | — |
 | `15` | `Raw` | `stream: u8` (`1` — login, `2` — game), `frame: raw` |
 | `16` | `CreateCharacter` | `name: string`, `race: u32`, `sex: u32`, `class_id: u32`, `hair_style: u32`, `hair_color: u32`, `face: u32` |
@@ -497,6 +526,7 @@ PIPE_REJECT_REMOTE_CLIENTS` с неограниченным числом экз�
 | `23` | `RequestQuestList` | — |
 | `24` | `MoveToFrom` | `origin: Position`, `destination: Position` |
 | `25` | `StopMovement` | `generation: u32`, `object_id: u32`, `expected_move_tick_ms: u64` |
+| `26` | `AnswerPartyInvite` | `generation: u32`, `offer_id: u32`, `inviter_name: string`, `response: u32` |
 
 `chat_type` для `Say`: `0` — общий чат, `1` — шёпот, остальные значения
 передаются как есть. `target` — имя адресата для шёпота, иначе пустая строка.
@@ -557,6 +587,58 @@ shift-клик (`1`), нулевое — обычное взаимодейств
 неподвижного персонажа команда также отправляется, но отдельного признака
 остановки протокол не гарантирует. Подробности и границы приоритета ручного
 движения — в `05-commands.md` и `04-world-model.md`.
+
+**Ожидаемый адресат `UseSkill` и `UseItem`.** При
+`CLIENT_FLAG_TARGETED_ACTIONS` и наличии `AGENT_CAP_TARGETED_ACTIONS` команды
+несут байт `expected`: `0` — условие не задано, `1` — далее идут
+`generation: u32`, `object_id: u32` и `incarnation: u32` ожидаемого объекта.
+Для соединения без флага поле отсутствует; расширенный кадр старый декодер
+отвергает как ошибку декодирования управляющего кадра. Агент проверяет условие в потоке
+сессии непосредственно перед сборкой кадра: сессия в `InGame`, `generation`
+совпадает с поколением мира, `WorldSnapshot.target_id` равен `object_id`,
+объект присутствует в `actors` и его `incarnation` совпадает. Нулевые
+`object_id` или `incarnation` отвергаются. При любом расхождении кадр
+клиенту не передаётся, а `CommandAck` возвращает `status = 8`
+(`TARGET_MISMATCH`, `ERR-GL-108`). Перемещение того же экземпляра (`Moved`,
+`Stopped`, `Teleported` без `Removed`) `incarnation` не меняет и условие не
+отменяет; `Removed` и повторное появление того же ID дают новый
+`incarnation`, а смена поколения или снятие цели дают отказ. Для `UseItem`
+ожидаемый адресат задаётся только для предмета, действующего по выбранной
+цели; для безадресного предмета `expected = 0`, и проверка не блокирует
+действие. Гарантия ограничена последним наблюдённым состоянием перед
+передачей кадра: смена цели, ещё не доставленная агенту, не
+обнаруживается; атомарности с сервером нет. `CommandAck { OK }` подтверждает
+только передачу кадра, а игровой эффект подтверждается событиями мира.
+Прежние соединения сохраняют прежний формат и поведение. В API IG 0.1.327
+эта возможность не выпущена.
+
+**`AnswerPartyInvite` и `PartyActionResult`.** Команда `AnswerPartyInvite`
+(`kind = 26`) требует `AGENT_CAP_PARTY_ACTIONS` и
+`CLIENT_FLAG_PARTY_ACTIONS`; без флага у соединения она отклоняется с
+`REJECTED` без передачи кадра и без `PartyActionResult`. Агент проверяет
+`generation` по текущему поколению, стадию `InGame`, наличие открытого
+предложения с данным `offer_id` и совпадение `inviter_name` с именем из
+`0x39`. Порядок проверок: `generation_mismatch`, затем стадия
+(`offer_closed`, если предложение было открыто, иначе `no_offer`), затем
+`ambiguous` для предложения с пустым именем приглашающего, затем
+`inviter_mismatch`; для отсутствующего открытого предложения причина берётся
+из истории текущего поколения (`offer_replaced` для заменённого,
+`offer_closed` для уже закрытого, `no_offer` для неизвестного). При
+успешной проверке передаётся ровно один клиентский кадр `0x2A` с
+`response: u32`, а предложение сразу помечается использованным до отправки:
+повторная команда с тем же `offer_id`, в том числе после ошибки транспорта,
+не передаёт второй кадр. Результат приходит отправившему команду соединению
+отдельным кадром `PartyActionResult` (§4.22) и не рассылается остальным;
+`CommandAck` по-прежнему возвращается на саму команду и означает только
+передачу кадра. При ошибке проверки `CommandAck.status = REJECTED`,
+`PartyActionResult.transmitted = false` и указана причина. При ошибке
+передачи кадра `CommandAck.status = TRANSPORT_ERROR`, `transmitted = false`,
+причина `transport_failed`, а открытое предложение закрывается с причиной
+`ambiguous`. Вступление подтверждает только обновление состава
+(`PartyEvent`/`QueryParty`), а не `CommandAck { OK }`. Остальные действия
+группы (приглашение, выход, исключение, роспуск, передача лидерства,
+смена распределения) типизированных команд не имеют и по-прежнему
+выполняются через `Raw`. В API IG 0.1.327 эта возможность не выпущена.
 
 ### 4.10. `SessionEvent` (`0x0040`)
 
@@ -713,14 +795,31 @@ Windows, та же шкала, что у отметок игровых кадр�
 | `32` | `NpcDialog` | `dialog_id: u32`, `html: raw` (UTF-8), `count: u16`, затем `count` × `action: raw` (UTF-8) |
 | `33` | `QuestList` | `count: u16`, затем `count` записей `quest_id: u32`, `condition: u32` |
 | `34` | `Interlude` | `subtype: u16`, затем поля из таблицы дополнительных наблюдений |
+| `42` | `AskJoinParty` | `name: string`, `item_distribution: u32` (ветка кодека для кругового обмена; `0x39` соединениям с `CLIENT_FLAG_PARTY_ACTIONS` приходит кадром `PartyInvite`, §4.21) |
+| `43` | `JoinParty` | `response: u32` (только соединениям с `CLIENT_FLAG_PARTY_ACTIONS`) |
 
 В `CharacterInfo`, `UserInfo`, `NpcInfo` и `ItemAppeared` вложенный `Actor`
 содержит `summon_kind` только для соединения с `CLIENT_FLAG_SUMMON_KIND`, а
 `cp`/`max_cp`/`class_id` с presence-маской — только для соединения с
-`CLIENT_FLAG_ACTOR_CP_CLASS`. События группы не отправляются как `SessionEvent::World`: они приходят
-отдельными кадрами `PartyEvent` только соединениям с
-`CLIENT_FLAG_PARTY_EVENTS`, потому что прежний декодер отвергает неизвестные
-подвиды `WorldEvent`.
+`CLIENT_FLAG_ACTOR_CP_CLASS`. События состава группы не отправляются как
+`SessionEvent::World`: они приходят отдельными кадрами `PartyEvent` только
+соединениям с `CLIENT_FLAG_PARTY_EVENTS`, потому что прежний декодер
+отвергает неизвестные подвиды `WorldEvent`.
+
+По той же причине типизированные события приглашений доставляются только
+соединениям с `CLIENT_FLAG_PARTY_ACTIONS`: `0x39` (`AskJoinParty`) приходит
+кадром `PartyInvite` (§4.21), `0x3A` (`JoinParty`) — событием
+`SessionEvent::World(WorldEvent::JoinParty { response })`. Для соединения
+без флага при включённой пересылке `Unknown` оба кадра по-прежнему приходят
+как `Unknown { opcode: 0x39/0x3a, frame }`; соединению с флагом `Unknown`
+не дублируется. `WorldEvent::AskJoinParty` (`42`) — только ветка кодека для
+кругового обмена: агент передаёт `0x39` кадром `PartyInvite`. События
+`AskJoinParty` и `JoinParty` увеличивают `revision`, не меняют модель
+`WorldSnapshot` и не содержат `command_id`: `response` передаётся как есть
+(на подтверждённом успешном пути Interlude `1`, иные значения без
+отдельного наблюдения не трактуются как отказ), причинная связь с
+конкретной командой отсутствует.
+
 `Removed` удаляет объект по `object_id`; исчезновение подтверждается
 отсутствием этого ID в следующем снимке. Повторное появление с тем же ID
 создаёт новую запись без наследования прежних сведений, включая
@@ -1103,6 +1202,111 @@ CP в снимке.
 * При смене `generation` счётчик начинается заново; значения разных
   поколений не сравниваются.
 
+### 4.21. `PartyInvite` (`0x005C`) и `PartyInviteClosed` (`0x005D`)
+
+Формат ниже внесён в рабочую копию и не выпущен; в API IG 0.1.327 этих
+кадров и битов нет.
+
+`PartyInvite`:
+
+| Поле | Тип | Смысл |
+|---|---|---|
+| `session_id` | `u32` | Сессия |
+| `generation` | `u32` | Поколение мира на момент наблюдения `0x39` |
+| `offer_id` | `u32` | Локальный номер предложения, монотонный в пределах `session_id` и `generation`; `0` не назначается |
+| `inviter_name` | `string` | Имя приглашающего из кадра `0x39` (`AskJoinParty`) |
+| `item_distribution` | `u32` | Значение из `0x39` без объявленного смысла; на подтверждённом успешном пути `0` |
+| `observed_tick_ms` | `u64` | Отметка адаптера в миллисекундах от загрузки Windows (та же шкала, что `adapter_tick_ms`), время наблюдения кадра |
+| `replaces_offer_id` | `u32` | Номер заменённого предложения или `0`, если предыдущего не было |
+
+`PartyInviteClosed`:
+
+| Поле | Тип | Смысл |
+|---|---|---|
+| `session_id` | `u32` | Сессия |
+| `generation` | `u32` | Поколение, в котором было открыто предложение |
+| `offer_id` | `u32` | Номер закрытого предложения |
+| `reason` | `u8` | Причина закрытия (`PartyInviteCloseReason`) |
+
+Причины `PartyInviteCloseReason`: `0` — `answered` (ответ передан),
+`1` — `replaced` (пришёл новый `0x39`), `2` — `composition_changed`
+(изменился состав группы), `3` — `generation_changed` (сменилось
+поколение мира), `4` — `connection_lost` (разрыв или завершение сессии),
+`5` — `ambiguous` (в том числе ошибка передачи ответа), `6` — `expired`,
+`7` — `cancelled`. Последние две причины допустимы только при
+подтверждённом серверном источнике; без него агент их не выдаёт.
+
+Кадры приходят только соединениям с `CLIENT_FLAG_PARTY_ACTIONS`. На каждый
+входящий `0x39` (`AskJoinParty`) публикуется `PartyInvite`; если уже было
+открыто другое предложение, сначала приходит `PartyInviteClosed` с причиной
+`replaced`, затем новый `PartyInvite` с `replaces_offer_id` прежнего.
+`inviter_name` — строка `name` из кадра; `object_id` приглашающего в `0x39`
+отсутствует и не подставляется. Пустое имя помечает предложение
+неоднозначным: ответ на него отклоняется с причиной `ambiguous`, пока
+предложение не заменено. Кадры `0x39`/`0x2A` не содержат ID приглашения
+или команды, поэтому `command_id` в `PartyInvite` и `PartyInviteClosed` нет.
+При смене поколения или разрыве открытое предложение закрывается; при
+изменении `party_revision` (кроме смены поколения) — с причиной
+`composition_changed`. Новое поколение сбрасывает нумерацию `offer_id` и
+историю закрытых предложений.
+
+`PartyInvite` и `PartyInviteClosed` — самостоятельные события с `seq = 0` в
+заголовке. Полезная нагрузка `PartyInvite` занимает `30 + len(inviter_name)`
+байт (полный кадр — `46 + len(inviter_name)`), `PartyInviteClosed` — `13`
+байт (кадр `29`). `replaces_offer_id` — всегда `u32`, `0` при отсутствии
+предыдущего предложения. Повторный `Hello` или новое соединение не
+доставляет уже открытое предложение повторно (§4.1).
+
+Ограничения: если сервер заменил, отменил или завершил приглашение, не
+прислав агенту ни одного кадра, агент этого не обнаружит: ответ будет
+передан, а исход останется неизвестным до изменения состава или явного
+сообщения сервера. Если сервер хранит несколько одновременных приглашений,
+агент считает последний `0x39` заменившим предыдущее; ответ на более раннее
+предложение отклоняется без передачи кадра, поскольку один кадр `0x2A` без
+ID отправителя не позволяет выбрать адресата. Срок и отмена без серверного
+кадра не угадываются.
+
+### 4.22. `PartyActionResult` (`0x005E`)
+
+Формат ниже внесён в рабочую копию и не выпущен; в API IG 0.1.327 этого
+кадра и бита нет.
+
+| Поле | Тип | Смысл |
+|---|---|---|
+| `session_id` | `u32` | Сессия |
+| `generation` | `u32` | Поколение из команды `AnswerPartyInvite` |
+| `command_id` | `u32` | Значение из команды `AnswerPartyInvite` |
+| `offer_id` | `u32` | Номер предложения из команды |
+| `transmitted` | `bool` | `true`, если кадр `0x2A` передан клиенту |
+| `reason` | `u8` | `0` — причины нет (передача успешна), иначе причина отказа (`PartyActionReason`) |
+
+Причины `PartyActionReason`: `1` — `inviter_mismatch`, `2` —
+`offer_replaced`, `3` — `offer_closed`, `4` — `generation_mismatch`, `5` —
+`no_offer`, `6` — `ambiguous`, `7` — `expired` (только при подтверждённом
+серверном источнике), `8` — `transport_failed`.
+
+Кадр приходит только отправившему команду соединению с
+`CLIENT_FLAG_PARTY_ACTIONS`, в том же потоке событий, и связывает результат
+с `command_id`. `seq` в заголовке — `0`; `CommandAck` повторяет `seq`
+исходной команды. Полезная нагрузка `PartyActionResult` — `18` байт,
+полный кадр — `34` байта. При ошибке проверки `transmitted = false`,
+`reason` — причина отказа, а `CommandAck` несёт `status = REJECTED`. При
+успешной проверке `transmitted = true`, `reason = 0`, а `CommandAck` несёт
+`OK`. При ошибке передачи кадра `transmitted = false`, `reason = 8`
+(`transport_failed`), а `CommandAck` несёт `TRANSPORT_ERROR`. После
+успешной проверки предложение закрывается с причиной `answered`, при ошибке
+передачи — с причиной `ambiguous`; при отказе проверки открытое предложение
+не закрывается, и повтор с верными полями допустим. Автоматического повтора
+нет; повторная команда с тем же `offer_id` отклоняется с `offer_closed` без
+передачи кадра.
+
+При успехе или ошибке передачи `PartyInviteClosed` публикуется раньше
+`PartyActionResult`; взаимный порядок `CommandAck` с этими событиями не
+гарантирован (он может прийти до, между или после них). При отказе проверки
+приходит только `PartyActionResult`; порядок с `CommandAck` также не
+гарантирован. Сопоставляйте `CommandAck` по `seq`, а `PartyActionResult` —
+по `command_id`.
+
 ## 5. Коды результата
 
 | Код | Постоянный код | Имя | Когда |
@@ -1115,6 +1319,7 @@ CP в снимке.
 | `5` | `ERR-GL-105` | `TRANSPORT_ERROR` | Ошибка канала или процесса |
 | `6` | `ERR-GL-106` | `LAUNCH_FAILED` | Клиент не найден, не запустился, не подключился или недоступен обязательный дамп событий |
 | `7` | `ERR-GL-107` | `BUSY` | Операция уже выполняется или очередь событий переполнена |
+| `8` | `ERR-GL-108` | `TARGET_MISMATCH` | Ожидаемый адресат `UseSkill`/`UseItem` не совпадает с последним наблюдённым состоянием; кадр не передан |
 
 Число в поле `status` или `code` — основное значение. Агент дополнительно
 начинает поле `message` тем же постоянным кодом: `ERR-GL-104 — текст
@@ -1166,6 +1371,20 @@ CP в снимке.
   не получает `PartyEvent`, а отсутствие данных группы не выдаётся за пустой
   состав: `QueryParty` на новом агенте доступен и возвращает `state = Unknown`
   до первых кадров группы.
+* `PartyInvite`/`PartyInviteClosed`/`PartyActionResult`, типизированный
+  `WorldEvent::JoinParty` и `AnswerPartyInvite` требуют
+  `AGENT_CAP_PARTY_ACTIONS` и `CLIENT_FLAG_PARTY_ACTIONS`. Без флага новые
+  виды кадров не отправляются, `0x39`/`0x3A` при пересылке `Unknown`
+  остаются сырыми, а команда отклоняется с `REJECTED`. `PartyInvite` и
+  `PartyInviteClosed` приходят всем соединениям с флагом;
+  `PartyActionResult` — только отправившему команду соединению с флагом.
+  В API IG 0.1.327 возможность не выпущена.
+* Ожидаемый адресат `UseSkill`/`UseItem` требует
+  `AGENT_CAP_TARGETED_ACTIONS` и `CLIENT_FLAG_TARGETED_ACTIONS`. Без флага
+  команды кодируются прежним форматом; расширенный кадр старый декодер
+  отвергает (`INVALID_PAYLOAD`), а передача `expected = Some` без флага
+  невозможна. Отказ проверки — `TARGET_MISMATCH` (`8`, `ERR-GL-108`) без
+  передачи кадра. В API IG 0.1.327 возможность не выпущена.
 * `agent_version` — человекочитаемая версия релиза; решения о
   совместимости принимаются по `protocol` и `capabilities`, а не по ней.
 

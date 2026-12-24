@@ -106,6 +106,32 @@ impl EventBus {
         delivered
     }
 
+    /// Рассылает событие только подписчикам, не объявившим все биты `mask`.
+    ///
+    /// Нужно для совместимости: прежний вид сырого события не должен
+    /// дублироваться у соединений, которым новые типизированные события уже
+    /// доставляются по отдельному флагу.
+    pub fn publish_to_unflagged(&self, message: &ControlMessage, mask: u32) -> usize {
+        let mut sinks = self.sinks.lock().expect("шина событий");
+        if !sinks.iter().any(|sink| sink.flags & mask != mask) {
+            return 0;
+        }
+        let shared = Arc::new(message.clone());
+        let mut delivered = 0;
+        sinks.retain(|sink| {
+            if sink.flags & mask == mask {
+                return true;
+            }
+            if sink.sender.send((0, Arc::clone(&shared))).is_ok() {
+                delivered += 1;
+                true
+            } else {
+                false
+            }
+        });
+        delivered
+    }
+
     /// Отправляет кадр одному подписчику: ответ на его запрос.
     pub fn publish_to(&self, subscriber: u64, seq: u32, message: &ControlMessage) {
         let mut sinks = self.sinks.lock().expect("шина событий");

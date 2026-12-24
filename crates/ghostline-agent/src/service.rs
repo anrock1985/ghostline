@@ -19,9 +19,10 @@ use ghostline_proto::control::{
     AGENT_CAP_ACTOR_CP_CLASS, AGENT_CAP_ACTOR_POSITION, AGENT_CAP_CHARACTER_STATE,
     AGENT_CAP_CLIENT_MOVEMENT, AGENT_CAP_COMMANDS, AGENT_CAP_CREATE_CHARACTER, AGENT_CAP_DOORS,
     AGENT_CAP_DOORS_REVISION, AGENT_CAP_LAUNCH, AGENT_CAP_LOGIN, AGENT_CAP_PARTY,
-    AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT, AGENT_CAP_STOP_MOVEMENT,
-    AGENT_CAP_SUMMON_KIND, AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage,
-    LaunchSettings, LoginRequest, SessionEvent, SessionSummary, Status,
+    AGENT_CAP_PARTY_ACTIONS, AGENT_CAP_RELOGIN, AGENT_CAP_SERVER_LIST, AGENT_CAP_SNAPSHOT,
+    AGENT_CAP_STOP_MOVEMENT, AGENT_CAP_SUMMON_KIND, AGENT_CAP_TARGETED_ACTIONS,
+    AGENT_CAP_WORLD_EVENTS, CharacterState, ControlHeader, ControlMessage, LaunchSettings,
+    LoginRequest, SessionEvent, SessionSummary, Status,
 };
 use ghostline_proto::control::{CONTROL_HEADER_LEN, CONTROL_VERSION};
 use std::collections::BTreeMap;
@@ -65,6 +66,8 @@ impl AgentConfig {
             | AGENT_CAP_ACTOR_CP_CLASS
             | AGENT_CAP_ACTOR_POSITION
             | AGENT_CAP_STOP_MOVEMENT
+            | AGENT_CAP_PARTY_ACTIONS
+            | AGENT_CAP_TARGETED_ACTIONS
     }
 }
 
@@ -1071,7 +1074,11 @@ fn handle_connection(agent: Arc<Agent>, pipe: std::fs::File) {
             let _ = out_tx.send((0, Arc::new(reply)));
             break;
         }
-        let (header, message) = match ControlMessage::decode_frame(&frame) {
+        // Флаги соединения заданы его `Hello`; до него они нулевые, как у
+        // прежних приложений.
+        let client_flags = agent.bus.flags(subscriber);
+        let (header, message) = match ControlMessage::decode_frame_with_flags(&frame, client_flags)
+        {
             Ok(decoded) => decoded,
             Err(error) => {
                 let reply = ControlMessage::Error {
@@ -1378,6 +1385,8 @@ mod tests {
                 assert_ne!(capabilities & AGENT_CAP_ACTOR_CP_CLASS, 0);
                 assert_ne!(capabilities & AGENT_CAP_ACTOR_POSITION, 0);
                 assert_ne!(capabilities & AGENT_CAP_STOP_MOVEMENT, 0);
+                assert_ne!(capabilities & AGENT_CAP_PARTY_ACTIONS, 0);
+                assert_ne!(capabilities & AGENT_CAP_TARGETED_ACTIONS, 0);
             }
             other => panic!("ожидался HelloAck, получено {other:?}"),
         }

@@ -1314,6 +1314,7 @@ mod tests {
             crate::control::Status::Transport,
             crate::control::Status::LaunchFailed,
             crate::control::Status::Busy,
+            crate::control::Status::TargetMismatch,
         ] {
             let code = status.error_code().expect("код ошибки");
             assert!(DOC.contains(code), "код {code} не описан в спецификации");

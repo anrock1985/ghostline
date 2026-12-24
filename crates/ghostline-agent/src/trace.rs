@@ -270,6 +270,14 @@ pub(crate) fn world_fields(event: &WorldEvent) -> String {
         } => {
             format!(" object={object_id} attributes={}", attributes.len())
         }
+        AskJoinParty {
+            name,
+            item_distribution,
+        } => format!(
+            " inviter={} item_distribution={item_distribution}",
+            name.len()
+        ),
+        JoinParty { response } => format!(" response={response}"),
         SystemMessage { message_id, params } => {
             format!(" message_id={message_id} params={}", params.len())
         }
@@ -340,6 +348,8 @@ pub(crate) fn world_name(event: &WorldEvent) -> &'static str {
         PartyDeleted { .. } => "PartyDeleted",
         PartyCleared => "PartyCleared",
         PartyMemberUpdate { .. } => "PartyMemberUpdate",
+        AskJoinParty { .. } => "AskJoinParty",
+        JoinParty { .. } => "JoinParty",
         Interlude(_) => "Interlude",
         Moved { .. } => "Moved",
         MovedToPawn { .. } => "MovedToPawn",
@@ -398,7 +408,15 @@ pub(crate) fn command_fields(command: &Command) -> String {
             object_id,
             action_id,
         } => format!(" command=Action target={object_id} action={action_id}"),
-        Command::UseSkill { skill_id, .. } => format!(" command=UseSkill skill={skill_id}"),
+        Command::UseSkill {
+            skill_id, expected, ..
+        } => match expected {
+            Some(target) => format!(
+                " command=UseSkill skill={skill_id} expected_generation={} expected_object={} expected_incarnation={}",
+                target.generation, target.object_id, target.incarnation
+            ),
+            None => format!(" command=UseSkill skill={skill_id}"),
+        },
         Command::TargetCancel => " command=TargetCancel".to_owned(),
         Command::Say { .. } => " command=Say".to_owned(),
         Command::EnterWorld => " command=EnterWorld".to_owned(),
@@ -408,7 +426,17 @@ pub(crate) fn command_fields(command: &Command) -> String {
         Command::ValidatePosition { x, y, z, heading } => {
             format!(" command=ValidatePosition position=[{x},{y},{z}] heading={heading}")
         }
-        Command::UseItem { object_id } => format!(" command=UseItem object={object_id}"),
+        Command::UseItem {
+            object_id,
+            expected,
+            ..
+        } => match expected {
+            Some(target) => format!(
+                " command=UseItem object={object_id} expected_generation={} expected_object={} expected_incarnation={}",
+                target.generation, target.object_id, target.incarnation
+            ),
+            None => format!(" command=UseItem object={object_id}"),
+        },
         Command::RequestItemList => " command=RequestItemList".to_owned(),
         Command::Raw { stream, frame } => {
             format!(" command=Raw stream={stream} bytes={}", frame.len())
@@ -430,6 +458,15 @@ pub(crate) fn command_fields(command: &Command) -> String {
             " command=ChooseNpcDialogAction dialog_revision={dialog_revision} action_index={action_index}"
         ),
         Command::RequestQuestList => " command=RequestQuestList".to_owned(),
+        Command::AnswerPartyInvite {
+            generation,
+            offer_id,
+            inviter_name,
+            response,
+        } => format!(
+            " command=AnswerPartyInvite generation={generation} offer_id={offer_id} inviter={} response={response}",
+            inviter_name.len()
+        ),
     }
 }
 

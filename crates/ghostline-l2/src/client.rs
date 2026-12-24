@@ -128,6 +128,15 @@ pub fn use_skill(
     build(0x2F, &body)
 }
 
+/// `RequestAnswerJoinParty` (`0x2A`): ответ на входящее приглашение.
+///
+/// Поле `response` — `u32`; на подтверждённом успешном пути равно `1`.
+/// Кадр не содержит ID приглашения или отправителя, поэтому привязку к
+/// конкретному предложению обеспечивает агент до передачи кадра.
+pub fn answer_party_invite(response: u32) -> Result<Vec<u8>, DecodeError> {
+    build(0x2A, &response.to_le_bytes())
+}
+
 /// `RequestTargetCancel` (`0x37`): снять цель.
 pub fn target_cancel(unselect: u16) -> Result<Vec<u8>, DecodeError> {
     build(0x37, &unselect.to_le_bytes())
@@ -363,6 +372,12 @@ mod tests {
         assert_eq!(attack.len(), 20);
         assert_eq!(attack[2], 0x0A);
         assert_eq!(*attack.last().unwrap(), 1);
+    }
+
+    #[test]
+    fn party_invite_answer_is_response_only() {
+        assert_eq!(hex(&answer_party_invite(1).unwrap()), "07002a01000000");
+        assert_eq!(hex(&answer_party_invite(0).unwrap()), "07002a00000000");
     }
 
     #[test]

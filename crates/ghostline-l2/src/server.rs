@@ -182,6 +182,24 @@ pub enum WorldEvent {
     PartyMemberUpdate {
         member: PartyMember,
     },
+    /// Входящее предложение вступить в группу (`0x39`, `AskJoinParty`).
+    ///
+    /// Кадр не содержит ID приглашения или отправителя; `name` — имя
+    /// приглашающего из кадра, `item_distribution` — значение поля без
+    /// объявленного смысла. Агент превращает событие в `PartyInvite` с
+    /// локальным `offer_id`.
+    AskJoinParty {
+        name: String,
+        item_distribution: u32,
+    },
+    /// Ответ сервера на приглашение/ответ (`0x3A`, `JoinParty`).
+    ///
+    /// Значение `response` передаётся как есть: на подтверждённом успешном
+    /// пути оно равно `1`, иные значения не трактуются как отказ без
+    /// отдельного наблюдения.
+    JoinParty {
+        response: u32,
+    },
     Status {
         object_id: u32,
         attributes: Vec<(u32, u32)>,
@@ -736,6 +754,30 @@ pub fn decode_world(frame: &[u8]) -> Result<WorldEvent, DecodeError> {
                 object_id,
                 door_id,
                 open,
+            })
+        }
+        0x3A => {
+            let response = reader.u32()?;
+            if !reader.is_empty() {
+                return Err(DecodeError::new(format!(
+                    "JoinParty: лишние {} байт",
+                    reader.remaining()
+                )));
+            }
+            Ok(WorldEvent::JoinParty { response })
+        }
+        0x39 => {
+            let name = reader.utf16()?;
+            let item_distribution = reader.u32()?;
+            if !reader.is_empty() {
+                return Err(DecodeError::new(format!(
+                    "AskJoinParty: лишние {} байт",
+                    reader.remaining()
+                )));
+            }
+            Ok(WorldEvent::AskJoinParty {
+                name,
+                item_distribution,
             })
         }
         0x4E => {
@@ -2022,6 +2064,46 @@ mod tests {
         assert_eq!(
             decode_game(&parse_hex("07001a04000000")).unwrap(),
             ServerEvent::Login(LoginEvent::CharCreateFail { reason: 4 })
+        );
+    }
+
+    #[test]
+    fn party_invite_frames_are_typed_and_validated() {
+        let mut body = Vec::new();
+        crate::put_utf16(&mut body, "Leader");
+        body.extend_from_slice(&0x0000_0002u32.to_le_bytes());
+        assert_eq!(
+            decode_world(&crate::frame(0x39, &body).unwrap()).unwrap(),
+            WorldEvent::AskJoinParty {
+                name: "Leader".to_owned(),
+                item_distribution: 2,
+            }
+        );
+
+        // Пустое имя разбирается как есть; агент помечает предложение
+        // неоднозначным и не отвечает на него.
+        let mut empty = Vec::new();
+        crate::put_utf16(&mut empty, "");
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_world(&crate::frame(0x39, &empty).unwrap()).unwrap(),
+            WorldEvent::AskJoinParty {
+                name: String::new(),
+                item_distribution: 0,
+            }
+        );
+
+        // Лишние байты и неполный кадр отвергаются.
+        let mut extra = body.clone();
+        extra.push(0);
+        assert!(decode_world(&crate::frame(0x39, &extra).unwrap()).is_err());
+        assert!(decode_world(&crate::frame(0x3A, &[1, 0, 0]).unwrap()).is_err());
+        let mut join = 1u32.to_le_bytes().to_vec();
+        join.push(0);
+        assert!(decode_world(&crate::frame(0x3A, &join).unwrap()).is_err());
+        assert_eq!(
+            decode_world(&crate::frame(0x3A, &1u32.to_le_bytes()).unwrap()).unwrap(),
+            WorldEvent::JoinParty { response: 1 }
         );
     }
 

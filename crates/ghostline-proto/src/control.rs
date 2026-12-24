@@ -57,6 +57,13 @@ pub const AGENT_CAP_ACTOR_CP_CLASS: u32 = 0x4000;
 pub const AGENT_CAP_ACTOR_POSITION: u32 = 0x8000;
 /// Команда `StopMovement` и события её запроса и исходящего кадра.
 pub const AGENT_CAP_STOP_MOVEMENT: u32 = 0x10000;
+/// Типизированные приглашения и ответ на них (`PartyInvite`,
+/// `PartyInviteClosed`, `AnswerPartyInvite`, `PartyActionResult`) по флагу
+/// [`CLIENT_FLAG_PARTY_ACTIONS`].
+pub const AGENT_CAP_PARTY_ACTIONS: u32 = 0x20000;
+/// Ожидаемый адресат в `UseSkill`/`UseItem` по флагу
+/// [`CLIENT_FLAG_TARGETED_ACTIONS`].
+pub const AGENT_CAP_TARGETED_ACTIONS: u32 = 0x40000;
 
 /// Бит `client_flags` в `Hello`: приложение принимает `DoorEvent`.
 ///
@@ -75,6 +82,12 @@ pub const CLIENT_FLAG_ACTOR_CP_CLASS: u32 = 0x0010;
 /// Бит `client_flags` в `Hello`: расширенный `Actor` с `incarnation`,
 /// `position_revision` и `position_tick_ms`.
 pub const CLIENT_FLAG_ACTOR_POSITION: u32 = 0x0020;
+/// Бит `client_flags` в `Hello`: приложение принимает `PartyInvite`,
+/// `PartyInviteClosed`, `PartyActionResult` и отправляет `AnswerPartyInvite`.
+pub const CLIENT_FLAG_PARTY_ACTIONS: u32 = 0x0040;
+/// Бит `client_flags` в `Hello`: `UseSkill`/`UseItem` кодируют необязательного
+/// ожидаемого адресата (`ExpectedTarget`).
+pub const CLIENT_FLAG_TARGETED_ACTIONS: u32 = 0x0080;
 
 /// Коды результата команд и запросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +101,9 @@ pub enum Status {
     Transport = 5,
     LaunchFailed = 6,
     Busy = 7,
+    /// Ожидаемый адресат `UseSkill`/`UseItem` не совпадает с последним
+    /// наблюдённым состоянием; кадр клиенту не передан.
+    TargetMismatch = 8,
 }
 
 impl Status {
@@ -101,6 +117,7 @@ impl Status {
             Self::Transport => "TRANSPORT_ERROR",
             Self::LaunchFailed => "LAUNCH_FAILED",
             Self::Busy => "BUSY",
+            Self::TargetMismatch => "TARGET_MISMATCH",
         }
     }
 
@@ -114,6 +131,7 @@ impl Status {
             5 => Self::Transport,
             6 => Self::LaunchFailed,
             7 => Self::Busy,
+            8 => Self::TargetMismatch,
             _ => return None,
         })
     }
@@ -135,6 +153,7 @@ impl Status {
             Self::Transport => Some("ERR-GL-105"),
             Self::LaunchFailed => Some("ERR-GL-106"),
             Self::Busy => Some("ERR-GL-107"),
+            Self::TargetMismatch => Some("ERR-GL-108"),
         }
     }
 
@@ -176,6 +195,82 @@ impl PartyState {
             _ => None,
         }
     }
+}
+
+/// Причина закрытия открытого предложения вступления в группу.
+///
+/// Локально наблюдаемые причины: `Answered`, `Replaced`,
+/// `CompositionChanged`, `GenerationChanged`, `ConnectionLost`, `Ambiguous`.
+/// `Expired` и `Cancelled` допустимы только при подтверждённом серверном
+/// источнике и без него агентом не выдаются.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PartyInviteCloseReason {
+    Answered = 0,
+    Replaced = 1,
+    CompositionChanged = 2,
+    GenerationChanged = 3,
+    ConnectionLost = 4,
+    Ambiguous = 5,
+    Expired = 6,
+    Cancelled = 7,
+}
+
+impl PartyInviteCloseReason {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Answered,
+            1 => Self::Replaced,
+            2 => Self::CompositionChanged,
+            3 => Self::GenerationChanged,
+            4 => Self::ConnectionLost,
+            5 => Self::Ambiguous,
+            6 => Self::Expired,
+            7 => Self::Cancelled,
+            _ => return None,
+        })
+    }
+}
+
+/// Стабильная причина отказа `AnswerPartyInvite` в `PartyActionResult`.
+///
+/// В кадре `0` означает отсутствие причины (успешная передача), а значения
+/// `1..=8` соответствуют вариантам этого перечисления.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PartyActionReason {
+    InviterMismatch = 1,
+    OfferReplaced = 2,
+    OfferClosed = 3,
+    GenerationMismatch = 4,
+    NoOffer = 5,
+    Ambiguous = 6,
+    Expired = 7,
+    TransportFailed = 8,
+}
+
+impl PartyActionReason {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        Some(match raw {
+            1 => Self::InviterMismatch,
+            2 => Self::OfferReplaced,
+            3 => Self::OfferClosed,
+            4 => Self::GenerationMismatch,
+            5 => Self::NoOffer,
+            6 => Self::Ambiguous,
+            7 => Self::Expired,
+            8 => Self::TransportFailed,
+            _ => return None,
+        })
+    }
+}
+
+/// Ожидаемый адресат собственного действия по выбранной цели.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedTarget {
+    pub generation: u32,
+    pub object_id: u32,
+    pub incarnation: u32,
 }
 
 /// Вид изменения состава группы для `PartyEvent`.
@@ -246,6 +341,14 @@ pub enum ControlKind {
     PartyAck = 0x005A,
     /// Изменение состава группы; приходит только по флагу `CLIENT_FLAG_PARTY_EVENTS`.
     PartyEvent = 0x005B,
+    /// Входящее предложение вступления в группу; только по флагу
+    /// `CLIENT_FLAG_PARTY_ACTIONS`.
+    PartyInvite = 0x005C,
+    /// Закрытие предложения вступления в группу; только по флагу
+    /// `CLIENT_FLAG_PARTY_ACTIONS`.
+    PartyInviteClosed = 0x005D,
+    /// Результат `AnswerPartyInvite`; только по флагу `CLIENT_FLAG_PARTY_ACTIONS`.
+    PartyActionResult = 0x005E,
 }
 
 impl ControlKind {
@@ -277,6 +380,9 @@ impl ControlKind {
             0x0059 => Ok(Self::QueryParty),
             0x005A => Ok(Self::PartyAck),
             0x005B => Ok(Self::PartyEvent),
+            0x005C => Ok(Self::PartyInvite),
+            0x005D => Ok(Self::PartyInviteClosed),
+            0x005E => Ok(Self::PartyActionResult),
             other => Err(ControlError::UnsupportedKind(other)),
         }
     }
@@ -516,6 +622,9 @@ pub enum Command {
         skill_id: u32,
         ctrl_pressed: bool,
         shift_pressed: bool,
+        /// Ожидаемый адресат действия; кодируется только для соединения с
+        /// [`CLIENT_FLAG_TARGETED_ACTIONS`].
+        expected: Option<ExpectedTarget>,
     },
     TargetSelect {
         object_id: u32,
@@ -535,6 +644,8 @@ pub enum Command {
     },
     UseItem {
         object_id: u32,
+        /// Ожидаемый адресат действия; `None` для безадресного предмета.
+        expected: Option<ExpectedTarget>,
     },
     RequestItemList,
     /// Произвольный кадр L2 как запасной путь для нестандартных действий.
@@ -596,6 +707,17 @@ pub enum Command {
         generation: u32,
         object_id: u32,
         expected_move_tick_ms: u64,
+    },
+    /// Ответ на входящее предложение вступить в группу.
+    ///
+    /// Агент проверяет сессию, поколение и единственное открытое предложение
+    /// с тем же `offer_id` и `inviter_name` до передачи `0x2A`. Результат
+    /// приходит отдельным событием [`ControlMessage::PartyActionResult`].
+    AnswerPartyInvite {
+        generation: u32,
+        offer_id: u32,
+        inviter_name: String,
+        response: u32,
     },
 }
 
@@ -967,6 +1089,39 @@ pub enum ControlMessage {
         own_included: bool,
         members: Vec<PartyMember>,
     },
+    /// Входящее предложение вступить в группу (`0x39`, `AskJoinParty`).
+    ///
+    /// Доставляется только соединениям с [`CLIENT_FLAG_PARTY_ACTIONS`].
+    /// `replaces_offer_id = 0` означает, что предыдущего предложения не было.
+    PartyInvite {
+        session_id: u32,
+        generation: u32,
+        offer_id: u32,
+        inviter_name: String,
+        item_distribution: u32,
+        observed_tick_ms: u64,
+        replaces_offer_id: u32,
+    },
+    /// Закрытие открытого предложения вступления в группу.
+    ///
+    /// Доставляется только соединениям с [`CLIENT_FLAG_PARTY_ACTIONS`].
+    PartyInviteClosed {
+        session_id: u32,
+        generation: u32,
+        offer_id: u32,
+        reason: PartyInviteCloseReason,
+    },
+    /// Результат команды `AnswerPartyInvite`.
+    ///
+    /// Доставляется только соединениям с [`CLIENT_FLAG_PARTY_ACTIONS`].
+    PartyActionResult {
+        session_id: u32,
+        generation: u32,
+        command_id: u32,
+        offer_id: u32,
+        transmitted: bool,
+        reason: Option<PartyActionReason>,
+    },
 }
 
 impl ControlMessage {
@@ -998,6 +1153,9 @@ impl ControlMessage {
             Self::QueryParty { .. } => ControlKind::QueryParty,
             Self::PartyAck { .. } => ControlKind::PartyAck,
             Self::PartyEvent { .. } => ControlKind::PartyEvent,
+            Self::PartyInvite { .. } => ControlKind::PartyInvite,
+            Self::PartyInviteClosed { .. } => ControlKind::PartyInviteClosed,
+            Self::PartyActionResult { .. } => ControlKind::PartyActionResult,
         }
     }
 
@@ -1026,7 +1184,10 @@ impl ControlMessage {
             | Self::DoorEvent { session_id, .. }
             | Self::QueryParty { session_id }
             | Self::PartyAck { session_id, .. }
-            | Self::PartyEvent { session_id, .. } => *session_id,
+            | Self::PartyEvent { session_id, .. }
+            | Self::PartyInvite { session_id, .. }
+            | Self::PartyInviteClosed { session_id, .. }
+            | Self::PartyActionResult { session_id, .. } => *session_id,
             Self::Hello { .. }
             | Self::HelloAck { .. }
             | Self::Error { .. }
@@ -1506,6 +1667,49 @@ impl ControlMessage {
                 writer.bool(*own_included);
                 writer.party_members(members)?;
             }
+            Self::PartyInvite {
+                session_id,
+                generation,
+                offer_id,
+                inviter_name,
+                item_distribution,
+                observed_tick_ms,
+                replaces_offer_id,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*generation);
+                writer.u32(*offer_id);
+                writer.string(inviter_name)?;
+                writer.u32(*item_distribution);
+                writer.u64(*observed_tick_ms);
+                writer.u32(*replaces_offer_id);
+            }
+            Self::PartyInviteClosed {
+                session_id,
+                generation,
+                offer_id,
+                reason,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*generation);
+                writer.u32(*offer_id);
+                writer.u8(*reason as u8);
+            }
+            Self::PartyActionResult {
+                session_id,
+                generation,
+                command_id,
+                offer_id,
+                transmitted,
+                reason,
+            } => {
+                writer.u32(*session_id);
+                writer.u32(*generation);
+                writer.u32(*command_id);
+                writer.u32(*offer_id);
+                writer.bool(*transmitted);
+                writer.u8(reason.map_or(0, |reason| reason as u8));
+            }
         }
         Ok(writer.bytes)
     }
@@ -1764,6 +1968,56 @@ impl ControlMessage {
                     members,
                 }
             }
+            ControlKind::PartyInvite => Self::PartyInvite {
+                session_id: reader.u32()?,
+                generation: reader.u32()?,
+                offer_id: reader.u32()?,
+                inviter_name: reader.string()?,
+                item_distribution: reader.u32()?,
+                observed_tick_ms: reader.u64()?,
+                replaces_offer_id: reader.u32()?,
+            },
+            ControlKind::PartyInviteClosed => {
+                let session_id = reader.u32()?;
+                let generation = reader.u32()?;
+                let offer_id = reader.u32()?;
+                let reason = PartyInviteCloseReason::from_u8(reader.u8()?).ok_or_else(|| {
+                    ControlError::InvalidPayload(
+                        "неизвестная причина закрытия предложения".to_owned(),
+                    )
+                })?;
+                Self::PartyInviteClosed {
+                    session_id,
+                    generation,
+                    offer_id,
+                    reason,
+                }
+            }
+            ControlKind::PartyActionResult => {
+                let session_id = reader.u32()?;
+                let generation = reader.u32()?;
+                let command_id = reader.u32()?;
+                let offer_id = reader.u32()?;
+                let transmitted = reader.bool()?;
+                let raw_reason = reader.u8()?;
+                let reason = if raw_reason == 0 {
+                    None
+                } else {
+                    Some(PartyActionReason::from_u8(raw_reason).ok_or_else(|| {
+                        ControlError::InvalidPayload(
+                            "неизвестная причина результата действия".to_owned(),
+                        )
+                    })?)
+                };
+                Self::PartyActionResult {
+                    session_id,
+                    generation,
+                    command_id,
+                    offer_id,
+                    transmitted,
+                    reason,
+                }
+            }
         };
         if !reader.is_empty() {
             return Err(ControlError::InvalidPayload(format!(
@@ -1906,11 +2160,13 @@ impl Writer {
                 skill_id,
                 ctrl_pressed,
                 shift_pressed,
+                expected,
             } => {
                 self.u16(5);
                 self.u32(*skill_id);
                 self.bool(*ctrl_pressed);
                 self.bool(*shift_pressed);
+                self.expected_target(*expected)?;
             }
             Command::TargetSelect { object_id } => {
                 self.u16(6);
@@ -1931,9 +2187,13 @@ impl Writer {
                 self.i32(*z);
                 self.i32(*heading);
             }
-            Command::UseItem { object_id } => {
+            Command::UseItem {
+                object_id,
+                expected,
+            } => {
                 self.u16(13);
                 self.u32(*object_id);
+                self.expected_target(*expected)?;
             }
             Command::RequestItemList => self.u16(14),
             Command::Raw { stream, frame } => {
@@ -2013,6 +2273,43 @@ impl Writer {
                 self.u32(*object_id);
                 self.u64(*expected_move_tick_ms);
             }
+            Command::AnswerPartyInvite {
+                generation,
+                offer_id,
+                inviter_name,
+                response,
+            } => {
+                self.u16(26);
+                self.u32(*generation);
+                self.u32(*offer_id);
+                self.string(inviter_name)?;
+                self.u32(*response);
+            }
+        }
+        Ok(())
+    }
+
+    /// Пишет необязательного ожидаемого адресата `UseSkill`/`UseItem`.
+    ///
+    /// Поле существует только в формате соединения с
+    /// [`CLIENT_FLAG_TARGETED_ACTIONS`]; старые приложения его не видят.
+    fn expected_target(&mut self, expected: Option<ExpectedTarget>) -> Result<(), ControlError> {
+        if self.client_flags & CLIENT_FLAG_TARGETED_ACTIONS == 0 {
+            if expected.is_some() {
+                return Err(ControlError::InvalidPayload(
+                    "ожидаемый адресат требует CLIENT_FLAG_TARGETED_ACTIONS".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        match expected {
+            Some(target) => {
+                self.bool(true);
+                self.u32(target.generation);
+                self.u32(target.object_id);
+                self.u32(target.incarnation);
+            }
+            None => self.bool(false),
         }
         Ok(())
     }
@@ -2598,6 +2895,21 @@ impl Writer {
                 self.u16(41);
                 self.party_member(member)?;
             }
+            // Приглашения и результат ответа сообщаются отдельными кадрами
+            // `PartyInvite`/`PartyInviteClosed` только по флагу; ветки нужны
+            // для полноты кодека и проверки кругового обмена.
+            WorldEvent::AskJoinParty {
+                name,
+                item_distribution,
+            } => {
+                self.u16(42);
+                self.string(name)?;
+                self.u32(*item_distribution);
+            }
+            WorldEvent::JoinParty { response } => {
+                self.u16(43);
+                self.u32(*response);
+            }
         }
         Ok(())
     }
@@ -2913,6 +3225,7 @@ impl<'a> Reader<'a> {
                 skill_id: self.u32()?,
                 ctrl_pressed: self.bool()?,
                 shift_pressed: self.bool()?,
+                expected: self.expected_target()?,
             },
             6 => Command::TargetSelect {
                 object_id: self.u32()?,
@@ -2930,6 +3243,7 @@ impl<'a> Reader<'a> {
             },
             13 => Command::UseItem {
                 object_id: self.u32()?,
+                expected: self.expected_target()?,
             },
             14 => Command::RequestItemList,
             15 => Command::Raw {
@@ -2975,12 +3289,32 @@ impl<'a> Reader<'a> {
                 object_id: self.u32()?,
                 expected_move_tick_ms: self.u64()?,
             },
+            26 => Command::AnswerPartyInvite {
+                generation: self.u32()?,
+                offer_id: self.u32()?,
+                inviter_name: self.string()?,
+                response: self.u32()?,
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестная команда {other}"
                 )));
             }
         })
+    }
+
+    fn expected_target(&mut self) -> Result<Option<ExpectedTarget>, ControlError> {
+        if self.client_flags & CLIENT_FLAG_TARGETED_ACTIONS == 0 {
+            return Ok(None);
+        }
+        if !self.bool()? {
+            return Ok(None);
+        }
+        Ok(Some(ExpectedTarget {
+            generation: self.u32()?,
+            object_id: self.u32()?,
+            incarnation: self.u32()?,
+        }))
     }
 
     fn actor(&mut self) -> Result<Actor, ControlError> {
@@ -3514,6 +3848,13 @@ impl<'a> Reader<'a> {
             41 => WorldEvent::PartyMemberUpdate {
                 member: self.party_member()?,
             },
+            42 => WorldEvent::AskJoinParty {
+                name: self.string()?,
+                item_distribution: self.u32()?,
+            },
+            43 => WorldEvent::JoinParty {
+                response: self.u32()?,
+            },
             other => {
                 return Err(ControlError::InvalidPayload(format!(
                     "неизвестное событие мира {other}"
@@ -3709,8 +4050,15 @@ mod tests {
     use super::*;
 
     fn roundtrip(message: ControlMessage) {
-        let frame = message.encode_frame(0, 7).expect("кадр кодируется");
-        let (header, decoded) = ControlMessage::decode_frame(&frame).expect("кадр разбирается");
+        roundtrip_with_flags(message, 0);
+    }
+
+    fn roundtrip_with_flags(message: ControlMessage, client_flags: u32) {
+        let frame = message
+            .encode_frame_with_flags(0, 7, client_flags)
+            .expect("кадр кодируется");
+        let (header, decoded) = ControlMessage::decode_frame_with_flags(&frame, client_flags)
+            .expect("кадр разбирается");
         assert_eq!(header.magic, CONTROL_MAGIC);
         assert_eq!(header.version, CONTROL_VERSION);
         assert_eq!(header.seq, 7);
@@ -3864,6 +4212,7 @@ mod tests {
                 skill_id: 1177,
                 ctrl_pressed: true,
                 shift_pressed: false,
+                expected: None,
             },
             Command::TargetSelect { object_id: 44 },
             Command::TargetCancel,
@@ -3877,7 +4226,10 @@ mod tests {
                 z: 3,
                 heading: 4,
             },
-            Command::UseItem { object_id: 55 },
+            Command::UseItem {
+                object_id: 55,
+                expected: None,
+            },
             Command::RequestItemList,
             Command::Raw {
                 stream: 2,
@@ -3917,6 +4269,12 @@ mod tests {
                 generation: 3,
                 object_id: 7,
                 expected_move_tick_ms: 0x1_0000_0002,
+            },
+            Command::AnswerPartyInvite {
+                generation: 3,
+                offer_id: 2,
+                inviter_name: "Leader".to_owned(),
+                response: 1,
             },
         ] {
             roundtrip(ControlMessage::Command {
@@ -4824,8 +5182,10 @@ mod tests {
             | AGENT_CAP_PARTY
             | AGENT_CAP_ACTOR_CP_CLASS
             | AGENT_CAP_ACTOR_POSITION
-            | AGENT_CAP_STOP_MOVEMENT;
-        assert_eq!(all.count_ones(), 17);
+            | AGENT_CAP_STOP_MOVEMENT
+            | AGENT_CAP_PARTY_ACTIONS
+            | AGENT_CAP_TARGETED_ACTIONS;
+        assert_eq!(all.count_ones(), 19);
     }
 
     #[test]
@@ -4948,6 +5308,7 @@ mod tests {
             (Status::Transport, Some("ERR-GL-105")),
             (Status::LaunchFailed, Some("ERR-GL-106")),
             (Status::Busy, Some("ERR-GL-107")),
+            (Status::TargetMismatch, Some("ERR-GL-108")),
         ];
         let mut codes = Vec::new();
         for (status, code) in expected {
@@ -5019,6 +5380,109 @@ mod tests {
         match bare {
             ControlMessage::Error { message, .. } => assert_eq!(message, "ERR-GL-107"),
             other => panic!("ожидался Error, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expected_target_is_encoded_only_with_flag() {
+        let target = ExpectedTarget {
+            generation: 4,
+            object_id: 0x105f_e2c5,
+            incarnation: 3,
+        };
+        let skill = ControlMessage::Command {
+            session_id: 1,
+            command_id: 9,
+            command: Command::UseSkill {
+                skill_id: 1177,
+                ctrl_pressed: false,
+                shift_pressed: true,
+                expected: Some(target),
+            },
+        };
+        roundtrip_with_flags(skill.clone(), CLIENT_FLAG_TARGETED_ACTIONS);
+
+        // Старый формат не содержит полей адресата и остаётся прежним.
+        let legacy = ControlMessage::Command {
+            session_id: 1,
+            command_id: 9,
+            command: Command::UseSkill {
+                skill_id: 1177,
+                ctrl_pressed: false,
+                shift_pressed: true,
+                expected: None,
+            },
+        };
+        let extended = skill
+            .encode_frame_with_flags(0, 1, CLIENT_FLAG_TARGETED_ACTIONS)
+            .unwrap();
+        let plain = legacy.encode_frame(0, 1).unwrap();
+        assert!(extended.len() > plain.len());
+        assert_eq!(
+            ControlMessage::decode_frame_with_flags(&extended, 0)
+                .expect_err("старый декодер не должен читать расширенный кадр")
+                .to_string()
+                .contains("осталось"),
+            true
+        );
+        assert!(skill.encode_frame(0, 1).is_err());
+
+        let item = ControlMessage::Command {
+            session_id: 1,
+            command_id: 10,
+            command: Command::UseItem {
+                object_id: 55,
+                expected: Some(target),
+            },
+        };
+        roundtrip_with_flags(item, CLIENT_FLAG_TARGETED_ACTIONS);
+    }
+
+    #[test]
+    fn party_action_frames_roundtrip() {
+        roundtrip(ControlMessage::PartyInvite {
+            session_id: 1,
+            generation: 3,
+            offer_id: 2,
+            inviter_name: "Leader".to_owned(),
+            item_distribution: 0,
+            observed_tick_ms: 0x1_0000_0002,
+            replaces_offer_id: 1,
+        });
+        roundtrip(ControlMessage::PartyInviteClosed {
+            session_id: 1,
+            generation: 3,
+            offer_id: 2,
+            reason: PartyInviteCloseReason::CompositionChanged,
+        });
+        roundtrip(ControlMessage::PartyActionResult {
+            session_id: 1,
+            generation: 3,
+            command_id: 7,
+            offer_id: 2,
+            transmitted: false,
+            reason: Some(PartyActionReason::InviterMismatch),
+        });
+        roundtrip(ControlMessage::PartyActionResult {
+            session_id: 1,
+            generation: 3,
+            command_id: 7,
+            offer_id: 2,
+            transmitted: true,
+            reason: None,
+        });
+        for event in [
+            WorldEvent::AskJoinParty {
+                name: "Leader".to_owned(),
+                item_distribution: 0,
+            },
+            WorldEvent::JoinParty { response: 1 },
+        ] {
+            roundtrip(ControlMessage::SessionEvent {
+                session_id: 1,
+                revision: 1,
+                event: SessionEvent::World(event),
+            });
         }
     }
 }
